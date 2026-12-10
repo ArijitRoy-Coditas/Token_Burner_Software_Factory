@@ -1,0 +1,269 @@
+"""The native agent loop (SPEC §8.2).
+
+One job = one conversation. Each step calls the model with the role's tools
+(native tool mode), executes any tool calls through the registry, and ends when
+the model calls ``finish`` with arguments that validate against the role's output
+model. Up to 2 finish repairs are allowed; a ``ContextTooLargeForProvider`` is
+caught and the context trimmed before retrying; a step with no tool call gets a
+reminder. The whole conversation is written to a redacted JSONL transcript.
+"""
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ValidationError
+
+from factory import secrets
+from factory.engines.base import AgentJob, AgentResult, AgentStatus
+from factory.engines.prompts import append_common_blocks
+from factory.llm.client import (
+    ChatResponse,
+    ContextTooLargeForProvider,
+    LLMClient,
+    Message,
+    ModelUnavailable,
+    ToolCall,
+    trim_tool_results,
+)
+from factory.llm.pricing import estimate_prompt_tokens
+from factory.runstore import atomic_write_json
+from factory.tools.context import ToolContext
+from factory.tools.registry import Registry, tool_schemas
+
+MAX_REPAIRS = 2  # finish-argument repairs before giving up (§8.2)
+MAX_DENIALS = 5  # denied tool calls in one job before the job errors (§8.4)
+TRIM_THRESHOLD = 0.7  # trim when estimated tokens exceed this fraction of context (§8.2)
+TRIM_KEEP_LAST = 6
+MAX_TOOL_RESULT_CHARS = 16000
+NUDGE = "You did not call a tool. Use a tool or call finish."
+
+ContextFactory = Callable[[AgentJob], ToolContext]
+
+
+@dataclass
+class _State:
+    repairs: int = 0
+    denials: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    messages: list[Message] = field(default_factory=list)
+
+
+class _Transcript:
+    """Appends one redacted JSON record per message to the job's transcript file."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self.path is None:
+            return
+        line = json.dumps(secrets.redact_obj(record), ensure_ascii=False)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+class NativeEngine:
+    """Runs agent jobs with our own loop (SPEC §8.2)."""
+
+    def __init__(
+        self,
+        client: LLMClient,
+        context_factory: ContextFactory,
+        *,
+        registry: Registry | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.client = client
+        self.context_factory = context_factory
+        self.registry = registry or Registry()
+        self._clock = clock
+
+    def run(self, job: AgentJob) -> AgentResult:
+        start = self._clock()
+        ctx = self.context_factory(job)
+        transcript = _Transcript(job.transcript_path)
+        schemas = tool_schemas(job.tools, job.output_model)
+        system = append_common_blocks(
+            job.system_prompt, job.tools, read_file_max_lines=ctx.read_file_max_lines
+        )
+        state = _State(messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": job.user_prompt},
+        ])
+        for message in state.messages:
+            transcript.write(message)
+
+        context_tokens = self._context_tokens(job.model)
+        steps = 0
+        while steps < job.max_steps:
+            try:
+                resp = self._chat(job, state.messages, schemas)
+            except ContextTooLargeForProvider:
+                if trim_tool_results(state.messages, TRIM_KEEP_LAST) == 0:
+                    return self._result(job, "error", None, steps, state, start,
+                                        "context too large for the provider and nothing to trim")
+                continue
+            except ModelUnavailable as exc:
+                return self._result(job, "error", None, steps, state, start, str(exc))
+            steps += 1
+            self._account(state, resp)
+            state.messages.append(resp.message)
+            transcript.write(resp.message)
+
+            if resp.tool_calls:
+                result = self._handle_calls(job, ctx, state, resp.tool_calls, transcript, steps, start)
+                if result is not None:
+                    return result
+            else:
+                nudge: Message = {"role": "user", "content": NUDGE}
+                state.messages.append(nudge)
+                transcript.write(nudge)
+            self._maybe_trim(state.messages, schemas, context_tokens)
+        return self._result(job, "budget_exceeded", None, steps, state, start,
+                            f"reached max_steps ({job.max_steps}) without finishing")
+
+    # -- steps ---------------------------------------------------------------
+
+    def _chat(self, job: AgentJob, messages: list[Message], schemas: list[dict[str, Any]]) -> ChatResponse:
+        return self.client.chat(
+            job.model, messages, schemas, "native",
+            role=job.role, run_id=job.run_id, task=job.task_id, station=job.role,
+        )
+
+    def _handle_calls(
+        self, job: AgentJob, ctx: ToolContext, state: _State, calls: list[ToolCall],
+        transcript: _Transcript, steps: int, start: float,
+    ) -> AgentResult | None:
+        finished = False
+        output: BaseModel | None = None
+        for call in calls:
+            outcome = self.registry.execute(call, ctx)
+            if outcome.is_finish:
+                obj, error = _validate_finish(job.output_model, outcome.finish_args or {})
+                if error is not None:
+                    state.repairs += 1
+                    content = f"Your finish arguments are invalid:\n{error}\nFix them and call finish again."
+                else:
+                    finished = True
+                    output = obj
+                    content = "finish accepted."
+            else:
+                content = outcome.content
+                if outcome.denied:
+                    state.denials += 1
+            self._append_tool_result(state.messages, call, content, transcript)
+
+        if finished:
+            self._write_output(job, output)
+            return self._result(job, "done", output, steps, state, start, None)
+        if state.repairs > MAX_REPAIRS:
+            return self._result(job, "invalid_output", None, steps, state, start,
+                                f"finish arguments still invalid after {MAX_REPAIRS} repairs")
+        if state.denials >= MAX_DENIALS:
+            return self._result(job, "error", None, steps, state, start,
+                                f"too many denied tool calls ({state.denials})")
+        return None
+
+    def _append_tool_result(
+        self, messages: list[Message], call: ToolCall, content: str, transcript: _Transcript
+    ) -> None:
+        message: Message = {"role": "tool", "tool_call_id": call.id, "content": _truncate(content)}
+        messages.append(message)
+        transcript.write(message)
+
+    # -- bookkeeping ---------------------------------------------------------
+
+    def _account(self, state: _State, resp: ChatResponse) -> None:
+        state.tokens_in += resp.tokens_in
+        state.tokens_out += resp.tokens_out
+        state.cost_usd += resp.cost_usd
+
+    def _context_tokens(self, model: str) -> int:
+        cfg = self.client.config.models.get(model)
+        return cfg.context if cfg else 8000
+
+    def _maybe_trim(self, messages: list[Message], schemas: list[dict[str, Any]], context_tokens: int) -> None:
+        """Replace the oldest tool results until the estimate is back under 70% (§8.2)."""
+        budget = int(context_tokens * TRIM_THRESHOLD)
+        if estimate_prompt_tokens(messages, schemas) <= budget:
+            return
+        protected = set(range(max(0, len(messages) - TRIM_KEEP_LAST), len(messages)))
+        labels = _call_labels(messages)
+        for i, message in enumerate(messages):
+            if i in protected or message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.startswith("[trimmed:"):
+                continue
+            label = labels.get(message.get("tool_call_id"), "tool")
+            messages[i] = {**message, "content": f"[trimmed: {label}]"}
+            if estimate_prompt_tokens(messages, schemas) <= budget:
+                return
+
+    def _write_output(self, job: AgentJob, output: BaseModel | None) -> None:
+        if job.output_path is not None and output is not None:
+            atomic_write_json(job.output_path, output)
+
+    def _result(
+        self, job: AgentJob, status: AgentStatus, output: BaseModel | None, steps: int,
+        state: _State, start: float, error: str | None,
+    ) -> AgentResult:
+        return AgentResult(
+            status=status,
+            output=output,
+            transcript_path=job.transcript_path or Path(),
+            steps=steps,
+            tokens_in=state.tokens_in,
+            tokens_out=state.tokens_out,
+            cost_usd=state.cost_usd,
+            duration_s=self._clock() - start,
+            error=error,
+        )
+
+
+# --- helpers ----------------------------------------------------------------
+
+
+def _validate_finish(
+    output_model: type[BaseModel] | None, args: dict[str, Any]
+) -> tuple[BaseModel | None, str | None]:
+    """(instance, None) on success, (None, error text) on a validation failure."""
+    if output_model is None:
+        return None, None
+    try:
+        return output_model.model_validate(args), None
+    except ValidationError as exc:
+        return None, _format_validation(exc)
+
+
+def _format_validation(exc: ValidationError) -> str:
+    lines = []
+    for error in exc.errors():
+        loc = ".".join(str(part) for part in error["loc"]) or "(root)"
+        msg = str(error["msg"]).removeprefix("Value error, ")
+        lines.append(f"- {loc}: {msg}")
+    return "\n".join(lines)
+
+
+def _call_labels(messages: list[Message]) -> dict[Any, str]:
+    labels: dict[Any, str] = {}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            labels[call.get("id")] = str(function.get("name", "tool"))
+    return labels
+
+
+def _truncate(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n… (truncated, {len(text) - limit} more characters)"

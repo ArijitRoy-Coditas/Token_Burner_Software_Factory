@@ -23,6 +23,7 @@ class AgentJob:
     max_steps: int
     output_model: type[BaseModel] | None  # pydantic model the final answer must match
     output_path: Path | None
+    transcript_path: Path | None = None  # where the engine writes the step-by-step transcript
 
     @property
     def read_only(self) -> bool:

@@ -8,12 +8,17 @@ comes in M2.
 """
 
 import os
+import re
 import shlex
 import signal
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from factory.models import Commands
 
 
 @dataclass
@@ -32,6 +37,47 @@ class CommandResult:
 def tail(text: str, max_lines: int) -> str:
     lines = text.splitlines()
     return "\n".join(lines[-max_lines:])
+
+
+# --- commands.json policy (SPEC §10.2) ------------------------------------
+# Named commands are run with shlex.split (no shell), but a command string is
+# still validated at preflight: anything that fetches the network, escalates, or
+# pipes into a shell is rejected before any agent can run it.
+_DANGEROUS = (
+    (re.compile(r"\bcurl\b"), "curl"),
+    (re.compile(r"\bwget\b"), "wget"),
+    (re.compile(r"\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r"), "rm -rf"),
+    (re.compile(r"\bsudo\b"), "sudo"),
+    (re.compile(r"\bssh\b"), "ssh"),
+    (re.compile(r"\bscp\b"), "scp"),
+    (re.compile(r"\bgit\s+push\b"), "git push"),
+    (re.compile(r"\|\s*sh\b"), "|sh"),
+    (re.compile(r"\|\s*bash\b"), "| bash"),
+)
+
+
+def dangerous_reason(command: str) -> str | None:
+    """Why ``command`` is rejected for commands.json, or None if it is allowed."""
+    for pattern, label in _DANGEROUS:
+        if pattern.search(command):
+            return f"contains {label!r}, which is not allowed in commands.json"
+    return None
+
+
+def validate_commands(commands: "Commands") -> list[str]:
+    """Reject dangerous command strings in a commands.json (§10.2). Returns errors."""
+    named = (
+        ("build", commands.build), ("test", commands.test),
+        ("test_single", commands.test_single), ("lint", commands.lint), ("start", commands.start),
+    )
+    errors: list[str] = []
+    for field, value in named:
+        if value and (reason := dangerous_reason(value)):
+            errors.append(f"commands.json {field}: {reason}")
+    for i, cmd in enumerate(commands.install):
+        if reason := dangerous_reason(cmd):
+            errors.append(f"commands.json install[{i}]: {reason}")
+    return errors
 
 
 def _kill_group(proc: subprocess.Popen[str]) -> None:
