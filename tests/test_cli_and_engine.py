@@ -26,15 +26,6 @@ def test_doctor_reports_config_errors_with_exit_2(monkeypatch: pytest.MonkeyPatc
     assert "FACTORY_MAIN_KEY" in result.output and "FACTORY_SECOND_KEY" in result.output
 
 
-def test_doctor_does_not_pass_until_checks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FACTORY_MAIN_KEY", "main-key-value-123")
-    monkeypatch.setenv("FACTORY_SECOND_KEY", "second-key-value-456")
-    result = runner.invoke(app, ["doctor", "--config", str(ROOT / "factory.yaml.example")])
-    assert result.exit_code == 2
-    assert "config OK" in result.output
-    assert "checks not implemented yet" in result.output
-
-
 @pytest.mark.parametrize(
     "args",
     [["answer", "r", "Q1", "B"], ["stop", "r"], ["status", "r"], ["dashboard", "--run", "r"],

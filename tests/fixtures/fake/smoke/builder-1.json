@@ -1,0 +1,7 @@
+{
+  "content": null,
+  "tool_calls": [
+    {"name": "read_file", "arguments": {"path": "src/app.py"}}
+  ],
+  "usage": {"prompt_tokens": 120, "completion_tokens": 15}
+}

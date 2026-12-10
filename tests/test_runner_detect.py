@@ -1,0 +1,60 @@
+"""Runner and build detection by heuristics (SPEC §11.6, AC-1.5)."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from factory.gates.runner import RUNNERS, detect, detect_build, detect_runner
+
+
+def _write(repo: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    return repo
+
+
+@pytest.mark.parametrize("files,runner", [
+    ({"pyproject.toml": "[project.optional-dependencies]\ndev = ['pytest>=8']"}, "pytest"),
+    ({"requirements-dev.txt": "pytest==8.0\n"}, "pytest"),
+    ({"tests/conftest.py": ""}, "pytest"),
+    ({"package.json": json.dumps({"devDependencies": {"jest": "^29"}})}, "jest"),
+    ({"package.json": json.dumps({"devDependencies": {"vitest": "^1"}})}, "vitest"),
+    ({"pom.xml": "<project/>"}, "maven"),
+    ({"build.gradle.kts": ""}, "gradle"),
+    ({"go.mod": "module x"}, "go"),
+    ({"README.md": "hi"}, "generic"),
+    ({"package.json": "{not json"}, "generic"),
+    ({"requirements.txt": "mypytestlib\nflask\n"}, "generic"),
+])
+def test_detect_runner(tmp_path: Path, files: dict[str, str], runner: str) -> None:
+    assert detect_runner(_write(tmp_path, files)) == runner
+
+
+@pytest.mark.parametrize("files,build", [
+    ({"package.json": json.dumps({"scripts": {"build": "tsc"}})}, "npm run build"),
+    ({"package.json": json.dumps({"scripts": {"build": "tsc"}}), "yarn.lock": ""}, "yarn run build"),
+    ({"package.json": json.dumps({"scripts": {"build": "tsc"}}), "pnpm-lock.yaml": ""}, "pnpm run build"),
+    ({"package.json": json.dumps({"scripts": {"test": "jest"}})}, None),
+    ({"pom.xml": "<project/>"}, "mvn -q -B -DskipTests compile"),
+    ({"build.gradle": "", "gradlew": ""}, "./gradlew assemble --console=plain"),
+    ({"go.mod": "module x"}, "go build ./..."),
+    ({"pyproject.toml": ""}, None),
+])
+def test_detect_build(tmp_path: Path, files: dict[str, str], build: str | None) -> None:
+    assert detect_build(_write(tmp_path, files)) == build
+
+
+def test_runner_commands_match_spec_table() -> None:
+    assert RUNNERS["pytest"].test == "pytest -q --junitxml=.factory/junit.xml"
+    assert RUNNERS["jest"].env == {"JEST_JUNIT_OUTPUT_DIR": ".factory"}
+    assert RUNNERS["go"].test == "go test ./... -json"
+    assert RUNNERS["generic"].test is None
+    for adapter in RUNNERS.values():
+        assert adapter.test_single is None or "{path}" in adapter.test_single
+
+
+def test_detect_combines(tmp_path: Path) -> None:
+    detected = detect(_write(tmp_path, {"go.mod": "module x"}))
+    assert detected.runner == "go" and detected.build == "go build ./..."

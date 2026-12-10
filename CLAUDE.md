@@ -30,3 +30,6 @@ factory doctor --repo <path>
 factory run --ticket <file> --repo <path>
 factory eval --label <name>
 ```
+
+## Start of every session
+Read PROGRESS.md first. Update it at the end of every milestone.

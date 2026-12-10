@@ -1,0 +1,495 @@
+"""Model client: §9.1 request/accounting and the §9.2 retry/fallback table (httpx mocked)."""
+
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from factory.events import read_events
+from factory.llm.cache import ResponseCache
+from factory.llm.client import (
+    EMPTY_REMINDER,
+    RETRY_AFTER_MAX_S,
+    ModelUnavailable,
+    parse_retry_after,
+    trim_tool_results,
+)
+from factory.runstore import RunStore
+from llm_helpers import MAIN_KEY, SECOND_KEY, Router, completion, make_client, make_config, ok, status
+
+RUN_ID = "20261212-143005-pricing-a3f9"
+MESSAGES = [{"role": "system", "content": "sys"}, {"role": "user", "content": "do it"}]
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_MAIN_KEY", MAIN_KEY)
+    monkeypatch.setenv("TEST_SECOND_KEY", SECOND_KEY)
+
+
+def _chat(client, role: str = "builder", run_id: str | None = RUN_ID, messages=None, tools=None, model="strong"):
+    return client.chat(model, list(messages or MESSAGES), tools, "native", role, run_id, task="T1", station="build")
+
+
+def _events(tmp_path: Path, type_: str | None = None):
+    events = read_events(RunStore(tmp_path / "home", RUN_ID).events_jsonl)
+    return [e for e in events if type_ is None or e.type == type_]
+
+
+# --- §9.1 request and accounting -------------------------------------------
+
+
+def test_request_shape_and_auth_header(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    tools = [{"type": "function", "function": {"name": "finish", "parameters": {"type": "object"}}}]
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client, tools=tools)
+    request = router.requests[0]
+    assert str(request.url) == "https://main.test/v1/chat/completions"
+    assert request.headers["Authorization"] == f"Bearer {MAIN_KEY}"
+    body = router.bodies()[0]
+    assert body["model"] == "vendor/large"
+    assert body["temperature"] == 0.2
+    assert body["max_tokens"] == 4096
+    assert body["tools"] == tools
+    assert response.content == "hello" and response.model == "strong"
+
+
+@pytest.mark.parametrize("role,temperature", [("analyst", 0.4), ("tester", 0.4), ("mapper", 0.2), ("reviewer", 0.2)])
+def test_temperature_by_role(tmp_path: Path, role: str, temperature: float) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        _chat(client, role=role)
+    assert router.bodies()[0]["temperature"] == temperature
+
+
+def test_max_tokens_from_model_config(tmp_path: Path) -> None:
+    router = Router(second_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        _chat(client, model="other")
+    assert router.bodies()[0]["max_tokens"] == 1000
+    assert str(router.requests[0].url) == "https://second.test/v1/chat/completions"
+
+
+def test_tool_calls_are_parsed(tmp_path: Path) -> None:
+    calls = [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}},
+             {"id": "c2", "type": "function", "function": {"name": "finish", "arguments": {"status": "done"}}}]
+    router = Router(main_test=[ok(content=None, tool_calls=calls)])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert [(c.id, c.name) for c in response.tool_calls] == [("c1", "read_file"), ("c2", "finish")]
+    assert json.loads(response.tool_calls[1].arguments) == {"status": "done"}
+    assert response.message["tool_calls"][1]["function"]["arguments"] == '{"status": "done"}'
+    assert not response.empty
+
+
+def test_tokens_and_cost_from_usage(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(usage={"prompt_tokens": 1000, "completion_tokens": 200})])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert (response.tokens_in, response.tokens_out, response.estimated) == (1000, 200, False)
+    assert response.cost_usd == pytest.approx((1000 * 2.0 + 200 * 10.0) / 1_000_000)
+    [event] = _events(tmp_path, "model_call")
+    assert (event.tokens_in, event.tokens_out, event.model, event.task, event.role) == (1000, 200, "strong", "T1", "builder")
+    assert event.detail["estimated"] is False
+
+
+def test_tokens_estimated_when_usage_missing(tmp_path: Path) -> None:
+    messages = [{"role": "system", "content": "s" * 40}, {"role": "user", "content": "u" * 41}]
+    router = Router(main_test=[ok(content="x" * 10)])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client, messages=messages)
+    assert response.estimated is True
+    assert response.tokens_in == math.ceil(81 / 4)
+    assert response.tokens_out == math.ceil(10 / 4)
+    assert response.cost_usd == pytest.approx((21 * 2.0 + 3 * 10.0) / 1_000_000)
+    [event] = _events(tmp_path, "model_call")
+    assert event.detail["estimated"] is True and event.tokens_in == 21
+
+
+def test_partial_usage_estimates_the_missing_part(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content="abcd", usage={"prompt_tokens": 77})])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert (response.tokens_in, response.tokens_out, response.estimated) == (77, 1, True)
+
+
+def test_json_mode_is_an_extension_point(tmp_path: Path) -> None:
+    with make_client(make_config(tmp_path), Router(main_test=[ok()])) as client:
+        with pytest.raises(NotImplementedError):
+            client.chat("strong", MESSAGES, None, "json", "builder", None)
+
+
+def test_no_events_without_run_id(tmp_path: Path) -> None:
+    with make_client(make_config(tmp_path), Router(main_test=[ok()])) as client:
+        _chat(client, run_id=None)
+    assert not (tmp_path / "home" / "runs").exists()
+
+
+def test_key_never_written_to_events(tmp_path: Path) -> None:
+    router = Router(main_test=[status(500, text=f"echo {MAIN_KEY}"), ok()])
+    with make_client(make_config(tmp_path), router, sleeps=[]) as client:
+        _chat(client)
+    text = RunStore(tmp_path / "home", RUN_ID).events_jsonl.read_text()
+    assert MAIN_KEY not in text and "[REDACTED]" in text
+
+
+# --- §9.2 HTTP 429 ---------------------------------------------------------
+
+
+def test_429_honours_retry_after(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(429, {"Retry-After": "7"}), ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = _chat(client)
+    assert response.content == "hello"
+    assert sleeps == [7.0]
+    [retry] = _events(tmp_path, "retry")
+    assert retry.detail["reason"] == "rate_limit" and retry.detail["wait_s"] == 7.0
+    assert retry.model == "strong"
+
+
+def test_429_retry_after_is_capped(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(429, {"Retry-After": "86400"}), ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        _chat(client)
+    assert sleeps == [RETRY_AFTER_MAX_S]
+
+
+def test_429_without_retry_after_backs_off_with_jitter(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(429), status(429), ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        _chat(client)
+    assert len(sleeps) == 2
+    for wait, base in zip(sleeps, (2, 4)):
+        assert base <= wait < base + 1
+    assert len(_events(tmp_path, "retry")) == 2
+
+
+def test_429_exhaustion_falls_back_after_five_retries(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(429)], second_test=[ok(content="from other")])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = _chat(client)
+    assert router.hosts() == ["main.test"] * 6 + ["second.test"]
+    assert [math.floor(s) for s in sleeps] == [2, 4, 8, 16, 32]
+    assert response.model == "other" and response.content == "from other"
+    [fallback] = _events(tmp_path, "fallback")
+    assert fallback.detail["from"] == "strong" and fallback.detail["to"] == "other"
+    assert "429" in fallback.detail["reason"]
+    assert len(_events(tmp_path, "retry")) == 5
+
+
+def test_rate_limit_error_in_http_200_body_is_retried(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    gateway_error = httpx.Response(200, json={"error": {"code": 429, "message": "slow down"}})
+    router = Router(main_test=[gateway_error, ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        assert _chat(client).content == "hello"
+    assert len(sleeps) == 1
+
+
+# --- §9.2 HTTP 5xx, timeouts, connection errors -----------------------------
+
+
+def test_5xx_then_success(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(503), ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = _chat(client)
+    assert response.content == "hello" and response.model == "strong"
+    assert len(sleeps) == 1 and 2 <= sleeps[0] < 3
+    [retry] = _events(tmp_path, "retry")
+    assert retry.detail["reason"] == "server" and "503" in retry.detail["error"]
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError("refused"), httpx.ReadTimeout("slow")])
+def test_connection_errors_and_timeouts_are_retried(tmp_path: Path, error: Exception) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[error, ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        assert _chat(client).content == "hello"
+    assert len(sleeps) == 1
+
+
+def test_invalid_json_body_is_retried_like_5xx(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[httpx.Response(200, text="<html>bad gateway</html>"), ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        assert _chat(client).content == "hello"
+    assert len(sleeps) == 1
+
+
+def test_5xx_exhaustion_falls_back_after_three_retries(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(500)], second_test=[ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = _chat(client)
+    assert router.hosts() == ["main.test"] * 4 + ["second.test"]
+    assert [math.floor(s) for s in sleeps] == [2, 4, 8]
+    assert response.model == "other"
+
+
+def test_all_fallbacks_exhausted_raises_model_unavailable(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(500)], second_test=[status(502)])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        with pytest.raises(ModelUnavailable) as info:
+            _chat(client)
+    assert info.value.models == ["strong", "other"]
+    assert len(info.value.reasons) == 2
+    assert router.hosts() == ["main.test"] * 4 + ["second.test"] * 4
+    assert len(_events(tmp_path, "fallback")) == 1
+    assert len(_events(tmp_path, "retry")) == 6
+
+
+# --- §9.2 other failures ----------------------------------------------------
+
+
+def test_other_4xx_falls_back_without_retrying(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(401, text="bad key")], second_test=[ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        assert _chat(client).model == "other"
+    assert sleeps == [] and router.hosts() == ["main.test", "second.test"]
+
+
+def test_missing_key_falls_back_and_names_only_the_variable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TEST_MAIN_KEY")
+    monkeypatch.delenv("TEST_SECOND_KEY")
+    router = Router(main_test=[ok()], second_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        with pytest.raises(ModelUnavailable) as info:
+            _chat(client)
+    assert "TEST_MAIN_KEY" in str(info.value) and router.requests == []
+
+
+def _history_with_tool_results(n: int) -> list[dict]:
+    messages = list(MESSAGES)
+    for i in range(n):
+        messages.append({"role": "assistant", "content": None, "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": f'{{"path": "f{i}.py"}}'}}]})
+        messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "x" * 1000})
+    return messages
+
+
+def test_context_length_400_trims_and_retries_once(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    too_long = status(400, text='{"error": {"message": "This model\'s maximum context length is 8192 tokens"}}')
+    router = Router(main_test=[too_long, ok()])
+    messages = _history_with_tool_results(5)
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = client.chat("strong", messages, None, "native", "builder", RUN_ID)
+    assert response.model == "strong" and sleeps == []
+    assert messages[3]["content"] == '[trimmed: read_file {"path": "f0.py"}]'
+    assert messages[-1]["content"] == "x" * 1000  # the last 6 messages stay
+    sent = router.bodies()[1]["messages"]
+    assert sum(m["content"].startswith("[trimmed:") for m in sent if m["role"] == "tool") == 2
+    [retry] = _events(tmp_path, "retry")
+    assert retry.detail == {"reason": "context_length", "wait_s": 0.0, "trimmed": 2}
+
+
+def test_context_length_with_nothing_to_trim_falls_back(tmp_path: Path) -> None:
+    router = Router(main_test=[status(400, text="context_length_exceeded")], second_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        assert _chat(client).model == "other"
+    assert router.hosts() == ["main.test", "second.test"]
+
+
+def test_empty_reply_is_retried_once_with_reminder(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content=""), ok(content="done")])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert response.content == "done"
+    second = router.bodies()[1]["messages"]
+    assert second[-1] == {"role": "user", "content": EMPTY_REMINDER}
+    assert len(second) == len(MESSAGES) + 1
+    [retry] = _events(tmp_path, "retry")
+    assert retry.detail["reason"] == "empty_response"
+    assert len(_events(tmp_path, "model_call")) == 2
+
+
+def test_second_empty_reply_is_returned(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content=None, usage={"prompt_tokens": 5, "completion_tokens": 1})])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert response.empty and len(router.requests) == 2
+    assert response.tokens_in == 10  # both billed attempts are counted
+
+
+# --- helpers ----------------------------------------------------------------
+
+
+def test_parse_retry_after() -> None:
+    now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    later = (now + timedelta(seconds=30)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    assert parse_retry_after("12", now) == 12.0
+    assert parse_retry_after("1.5", now) == 1.5
+    assert parse_retry_after(later, now) == pytest.approx(30.0)
+    assert parse_retry_after("garbage", now) is None
+    assert parse_retry_after(None, now) is None
+    assert parse_retry_after("-3", now) == 0.0
+
+
+def test_trim_tool_results_keeps_prompts_and_tail() -> None:
+    messages = _history_with_tool_results(4)
+    assert trim_tool_results(messages, keep_last=6) == 1
+    assert messages[:2] == MESSAGES
+    assert trim_tool_results(messages, keep_last=6) == 0  # already trimmed
+
+
+# --- §9.3 cache -------------------------------------------------------------
+
+
+def test_cache_is_off_by_default(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        assert client.cache is None
+        _chat(client)
+        _chat(client)
+    assert len(router.requests) == 2
+
+
+def test_cache_replays_identical_prompts(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content="first"), ok(content="second")])
+    config = make_config(tmp_path, cache={"enabled": True})
+    with make_client(config, router) as client:
+        first = _chat(client)
+        again = _chat(client)
+        different = _chat(client, messages=[*MESSAGES, {"role": "user", "content": "more"}])
+    assert (first.content, again.content, different.content) == ("first", "first", "second")
+    assert again.cached and again.tokens_in == 0
+    assert len(router.requests) == 2
+    assert list((tmp_path / "home" / "cache").glob("*.json"))
+
+
+def test_cache_dir_override(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(make_config(tmp_path), router, cache=ResponseCache(tmp_path / "c")) as client:
+        _chat(client)
+        assert _chat(client).cached
+    assert len(router.requests) == 1
+
+
+# --- reasoning models -------------------------------------------------------
+
+
+def _truncated(reasoning: str = "Let me think about this carefully...") -> httpx.Response:
+    """A reasoning model that spent all of max_tokens thinking."""
+    return httpx.Response(200, json=completion(content=None, finish_reason="length", reasoning=reasoning))
+
+
+def test_reasoning_field_is_ignored(tmp_path: Path) -> None:
+    body = completion(content="answer", reasoning="private chain of thought " * 20)
+    body["choices"][0]["message"]["reasoning_content"] = "more thoughts"
+    router = Router(main_test=[httpx.Response(200, json=body)])
+    with make_client(make_config(tmp_path), router) as client:
+        response = _chat(client)
+    assert response.content == "answer"
+    assert response.message == {"role": "assistant", "content": "answer"}
+    assert response.tokens_out == math.ceil(len("answer") / 4)  # estimate ignores the reasoning
+
+
+def test_truncated_empty_reply_retries_with_double_max_tokens(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(second_test=[_truncated(), ok(content="done")])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        response = _chat(client, model="other")  # max_tokens 1000, context 8000
+    assert response.content == "done" and response.model == "other"
+    assert [b["max_tokens"] for b in router.bodies()] == [1000, 2000]
+    assert router.bodies()[1]["messages"] == MESSAGES  # no reminder, no reasoning sent back
+    assert sleeps == []
+    [retry] = _events(tmp_path, "retry")
+    assert retry.detail == {"reason": "length", "wait_s": 0.0, "max_tokens": 2000, "previous_max_tokens": 1000}
+    assert len(_events(tmp_path, "model_call")) == 2  # the truncated reply was billed too
+
+
+def test_grown_max_tokens_is_capped_by_context(tmp_path: Path) -> None:
+    router = Router(main_test=[_truncated(), ok(content="done")])
+    with make_client(make_config(tmp_path), router) as client:
+        _chat(client)  # strong: default 4096, context 8000
+    prompt_tokens = math.ceil(len("sys" + "do it") / 4)
+    assert [b["max_tokens"] for b in router.bodies()] == [4096, 8000 - prompt_tokens]
+
+
+def test_truncated_twice_falls_back(tmp_path: Path) -> None:
+    router = Router(second_test=[_truncated()], main_test=[ok(content="from strong")])
+    config = make_config(tmp_path, default={"model": "other", "fallbacks": ["strong"]})
+    with make_client(config, router) as client:
+        response = _chat(client, model="other")
+    assert response.model == "strong"
+    assert router.hosts() == ["second.test", "second.test", "main.test"]
+    [fallback] = _events(tmp_path, "fallback")
+    assert "finish_reason=length" in fallback.detail["reason"]
+
+
+def test_truncated_without_room_to_grow_falls_back(tmp_path: Path) -> None:
+    models = {
+        "strong": {"provider": "main", "id": "vendor/large", "context": 1000, "max_tokens": 1000},
+        "other": {"provider": "second", "id": "vendor2/x", "context": 8000},
+    }
+    router = Router(main_test=[_truncated()], second_test=[ok()])
+    with make_client(make_config(tmp_path, models=models), router) as client:
+        assert _chat(client).model == "other"
+    assert router.hosts() == ["main.test", "second.test"]
+    assert _events(tmp_path, "retry") == []
+
+
+def test_empty_reply_without_length_still_gets_reminder(tmp_path: Path) -> None:
+    router = Router(main_test=[httpx.Response(200, json=completion(content=None, reasoning="hmm")), ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        _chat(client)
+    assert router.bodies()[1]["messages"][-1] == {"role": "user", "content": EMPTY_REMINDER}
+    assert router.bodies()[1]["max_tokens"] == 4096
+
+
+# --- ping (doctor) ----------------------------------------------------------
+
+
+def test_ping_ok_and_failure_does_not_retry(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[ok(content="OK")], second_test=[status(503)])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        good = client.ping("strong")
+        bad = client.ping("other")
+    assert good.ok and "OK" in good.detail
+    assert not bad.ok and "503" in bad.detail
+    assert sleeps == [] and router.hosts() == ["main.test", "second.test"]
+    body = router.bodies()[0]
+    assert body["max_tokens"] == 256
+    assert body["messages"] == [{"role": "user", "content": "Reply with the word OK"}]
+
+
+@pytest.mark.parametrize("content,passes", [
+    ("OK", True), ("Ok.", True), ("ok", True), ("Sure — OK!", True),
+    ("hello", False), ("token", False), ("", False), (None, False),
+])
+def test_ping_passes_only_if_reply_contains_ok(tmp_path: Path, content: str | None, passes: bool) -> None:
+    router = Router(main_test=[ok(content=content)])
+    with make_client(make_config(tmp_path), router) as client:
+        result = client.ping("strong")
+    assert result.ok is passes
+    if not passes:
+        assert ("does not contain OK" in result.detail) or ("empty reply" in result.detail)
+
+
+def test_ping_reasoning_model_gets_one_doubled_retry(tmp_path: Path) -> None:
+    router = Router(main_test=[_truncated(), ok(content="OK", reasoning="The user wants OK.")])
+    with make_client(make_config(tmp_path), router) as client:
+        result = client.ping("strong")
+    assert result.ok
+    assert [b["max_tokens"] for b in router.bodies()] == [256, 512]
+
+
+def test_ping_reasoning_model_still_truncated_fails(tmp_path: Path) -> None:
+    router = Router(main_test=[_truncated()])
+    with make_client(make_config(tmp_path), router) as client:
+        result = client.ping("strong")
+    assert not result.ok
+    assert "finish_reason=length at max_tokens 512" in result.detail
+    assert len(router.requests) == 2

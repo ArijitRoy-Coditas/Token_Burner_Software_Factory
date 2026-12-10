@@ -499,6 +499,7 @@ home: ./.factory                 # factory_home: workspace, runs, cache
 providers:                       # any OpenAI-compatible endpoint
   main:
     type: openai                 # openai (any OpenAI-compatible endpoint) | fake (FakeLLM, no base_url/key)
+                                 # a fake provider may set scenario: <name> (tests/fixtures/fake/<name>/, §9.4)
     base_url: https://api.example.com/v1
     api_key_env: FACTORY_MAIN_KEY        # key read from env, never written in this file
     requests_per_minute: 30
@@ -704,7 +705,7 @@ Key = sha256(model id + messages + tools). Stored under `<factory_home>/cache/`.
 
 ### 9.4 FakeLLM
 
-A provider with `type: fake` loads scripted responses from `tests/fixtures/fake/<scenario>/<role>-<n>.json`. Unknown calls return a `finish` with a minimal valid output for the role. Used by NFR-9 and the factory's own tests.
+A provider with `type: fake` loads scripted responses from `tests/fixtures/fake/<scenario>/<role>-<n>.json` (`scenario` is set on the provider; without it every call is unknown). Unknown calls return a `finish` with a minimal valid output for the role. Used by NFR-9 and the factory's own tests.
 
 ---
 
@@ -1109,3 +1110,22 @@ Choices made in M0 beyond the text above. Later milestones follow them.
 - **Shared finding model:** integrity `violations`, secrets `findings` and standards `blocked`/`warnings` all use `Finding {rule, file, line, message}`.
 - **Unique temp files:** atomic writes use `<name>.<random>.tmp` in the same directory (not a fixed `state.json.tmp`), then fsync, rename and fsync the directory.
 - **AC-0 rule:** `AnalystOutput` rejects any criterion with id `AC-0`; only code adds it.
+
+### 23.2 M1 implementation notes
+
+Choices made in M1 (model client, doctor) beyond the text above.
+
+- **Retry counts:** "after 5 tries" / "after 3 tries" (§9.2) means retries after the first request, one per backoff value: a model gets at most 6 requests on 429 and 4 on 5xx/timeout/connection errors. 429 and 5xx retries are counted separately. Jitter is 0–1 s, added to backoff only.
+- **Retry-After** is honoured as seconds or an HTTP date, capped at 120 s so one header cannot stall a run.
+- **Other HTTP 4xx** (401, 403, 404, a 400 not about context length) and a missing API key move to the next fallback at once, without retries. A non-JSON body or a body without `choices` counts as a 5xx. An `{"error": {...}}` body sent with HTTP 200 (some gateways) is classified by its `code`.
+- **Context length:** the client trims every tool result older than the last 6 messages (`trim_tool_results`, the aggressive form of §8.2 trimming) **in the caller's message list**, so the history stays short, then retries once; if nothing can be trimmed, it falls back at once.
+- **Reasoning models:** a separate reasoning field in the reply (`reasoning`, `reasoning_content`, `thinking`) is ignored: only `content` and `tool_calls` are kept, sent back in the history or counted in token estimates.
+- **Truncated empty reply:** no content, no tool call and `finish_reason: length` (the model spent `max_tokens` thinking) is retried once, with no wait, with double `max_tokens`, capped by the model's `context` minus the estimated prompt tokens (`retry` event, `reason: length`, `detail.max_tokens`). If it cannot grow or is truncated again, next model.
+- **Empty reply** (any other): retried once with the reminder as an extra user message (not saved in the history); a second empty reply is returned to the caller, which counts it as a step.
+- **Fallback chain:** the requested model, then `default.fallbacks` in order (duplicates dropped). A model whose `tool_mode` is not `native` is skipped with a fallback event, since json mode is not built.
+- **Events:** the client writes `model_call` (one per answered request, `model` = logical name, `detail` has `model_id`, `provider`, `estimated`, `rate_wait_ms`), `retry` (`detail.reason` ∈ `rate_limit, server, context_length, length, empty_response`) and `fallback` (`from`, `to`, `reason`) to `runs/<run_id>/events.jsonl`; `run_id` None (doctor) writes nothing. The agent loop must not write a second `model_call`. `ChatResponse` tokens and cost sum every billed request of the call.
+- **Rate limiter:** the bucket holds one token, so requests are spaced 60/rpm seconds apart (no burst). A concurrency slot is held only during the HTTP request, not during backoff sleeps.
+- **Cache:** a hit returns tokens and cost 0 and `cached: true`; empty replies are not cached; doctor pings never use it.
+- **Doctor:** pings each model used by `default` or `roles` with "Reply with the word OK" (`max_tokens` 256, room for reasoning models; no backoff retries, no fallback, no cache; a truncated empty reply gets the one doubled retry above). A model passes only if its reply contains the word OK (case-insensitive, whole word). Unused models are listed as skipped. Checks are `ok`, `warn`, `skip` or `fail`; exit 0 only with no `fail`. `opencode` and `docker` are required only when an engine or `sandbox.mode` uses them; `gitleaks`, `opencode` and Playwright browsers are otherwise warnings. `github.enabled: true` fails doctor until the token check (AC-1.4) is built in M10.
+- **Doctor `--repo`:** runs in a throwaway `git clone --local` (committed files only; the source is never touched), with the scrubbed env (§10.3) and `HOME=<factory_home>/sandbox_home` so package caches warm up for runs. Build must exit 0. Tests pass on exit 0; a non-zero exit that still produced results (JUnit files, or failing tests in `go test -json`) is a warning, because a red baseline is allowed (§11.2). The generic runner has no test command by heuristics, so that check is a warning. A fresh clone has no `node_modules`, so JS repos may fail the smoke check until an install step exists.
+- **Commands** run through `sandbox/commands.py` `execute()`: `shlex.split`, no shell, own process group killed whole on timeout, output tail kept.

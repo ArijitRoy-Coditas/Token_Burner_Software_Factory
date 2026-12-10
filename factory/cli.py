@@ -1,8 +1,7 @@
 """`factory` command line (SPEC §19).
 
-M0: every command is a stub, except that `doctor` already validates factory.yaml
-(AC-1.1). Model pings, binaries and the repo smoke check come in M1; until then
-doctor exits 2 even with a valid config, so scripts never read a pass.
+`doctor` runs the FR-1 preflight checks (M1); the other commands are stubs
+until their milestones.
 """
 
 from pathlib import Path
@@ -13,6 +12,8 @@ from rich.console import Console
 from rich.markup import escape
 
 from factory.config import ConfigError, load_config
+from factory.llm.client import LLMClient
+from factory.stations.preflight import Check, passed, run_doctor
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
@@ -41,20 +42,37 @@ def doctor(
     repo: Annotated[Path | None, typer.Option(help="Target repo for the smoke check.")] = None,
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
-    """Preflight checks (FR-1): config, models, binaries, repo smoke check."""
+    """Preflight checks (FR-1): config, models, binaries, repo smoke check.
+    Exits 0 only when every check passes, else 2."""
     try:
-        load_config(config)
+        cfg = load_config(config)
     except ConfigError as exc:
         console.print(f"[red]{escape(str(config))}: {len(exc.errors)} problem(s)[/red]")
         for error in exc.errors:
             console.print(f"  - {escape(error)}")
         raise typer.Exit(EXIT_CONFIG)
     console.print(f"[green]config OK[/green] ({escape(str(config))})")
-    console.print(
-        "[red]doctor: checks not implemented yet (model pings, binaries, repo smoke check); "
-        "preflight has NOT passed.[/red]"
-    )
+    with LLMClient(cfg) as client:
+        checks = run_doctor(cfg, client, repo)
+    for check in checks:
+        _print_check(check)
+    if passed(checks):
+        console.print("[green]doctor: all checks passed[/green]")
+        raise typer.Exit(EXIT_OK)
+    failed = sum(c.status == "fail" for c in checks)
+    console.print(f"[red]doctor: {failed} check(s) failed[/red]")
     raise typer.Exit(EXIT_CONFIG)
+
+
+_STATUS_STYLE = {"ok": "green", "warn": "yellow", "skip": "dim", "fail": "red"}
+
+
+def _print_check(check: Check) -> None:
+    style = _STATUS_STYLE[check.status]
+    first, *rest = check.detail.splitlines() or [""]
+    console.print(f"[{style}]{check.status.upper():4}[/{style}] {escape(check.name)}: {escape(first)}")
+    for line in rest:
+        console.print(f"       {escape(line)}", highlight=False)
 
 
 @app.command("setup-repo")

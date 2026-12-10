@@ -4,6 +4,7 @@ home: ./.factory                 # factory_home: workspace, runs, cache
 providers:                       # any OpenAI-compatible endpoint
   main:
     type: openai                 # openai (any OpenAI-compatible endpoint) | fake (FakeLLM, no base_url/key)
+                                 # a fake provider may set scenario: <name> (tests/fixtures/fake/<name>/, §9.4)
     base_url: https://api.example.com/v1
     api_key_env: FACTORY_MAIN_KEY        # key read from env, never written in this file
     requests_per_minute: 30

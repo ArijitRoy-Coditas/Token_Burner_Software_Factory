@@ -11,10 +11,11 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from factory import secrets
-from factory.models import Role
+from factory.models import ROLES, Role
 
 Positive = Annotated[int, Field(ge=1)]
 NonNegative = Annotated[int, Field(ge=0)]
+ScenarioName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
 
 
 class _Section(BaseModel):
@@ -27,6 +28,7 @@ class ProviderConfig(_Section):
     api_key_env: str | None = None
     requests_per_minute: Positive = 30
     max_concurrent: Positive = 1
+    scenario: ScenarioName | None = None  # type fake only: tests/fixtures/fake/<scenario>/ (§9.4)
 
     @model_validator(mode="after")
     def _openai_needs_endpoint(self) -> "ProviderConfig":
@@ -34,6 +36,8 @@ class ProviderConfig(_Section):
             missing = [f for f in ("base_url", "api_key_env") if not getattr(self, f)]
             if missing:
                 raise ValueError(f"type 'openai' requires {' and '.join(missing)}")
+            if self.scenario is not None:
+                raise ValueError("scenario is only valid for type 'fake'")
         return self
 
 
@@ -158,6 +162,15 @@ class FactoryConfig(_Section):
     def engine_for_role(self, role: Role) -> EngineName:
         override = self._role(role)
         return override.engine if override and override.engine else self.default.engine
+
+    def used_models(self) -> list[str]:
+        """Models referenced by default (model + fallbacks) or any role, in order."""
+        names = [self.default.model, *self.default.fallbacks]
+        names += [self.model_for_role(role) for role in ROLES]  # type: ignore[arg-type]
+        return list(dict.fromkeys(names))
+
+    def uses_engine(self, engine: EngineName) -> bool:
+        return any(self.engine_for_role(role) == engine for role in ROLES)  # type: ignore[arg-type]
 
     def home_path(self, cwd: Path | None = None) -> Path:
         """factory_home, resolved relative to the working directory."""
