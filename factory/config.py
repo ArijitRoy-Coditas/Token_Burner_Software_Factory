@@ -1,0 +1,285 @@
+"""Load and validate factory.yaml (SPEC §7).
+
+Validation collects ALL problems (AC-1.1) and checks env vars only through
+``secrets.is_set``: this module never reads a secret value.
+"""
+
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from factory import secrets
+from factory.models import Role
+
+Positive = Annotated[int, Field(ge=1)]
+NonNegative = Annotated[int, Field(ge=0)]
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProviderConfig(_Section):
+    type: Literal["openai", "fake"] = "openai"
+    base_url: str | None = None
+    api_key_env: str | None = None
+    requests_per_minute: Positive = 30
+    max_concurrent: Positive = 1
+
+    @model_validator(mode="after")
+    def _openai_needs_endpoint(self) -> "ProviderConfig":
+        if self.type == "openai":
+            missing = [f for f in ("base_url", "api_key_env") if not getattr(self, f)]
+            if missing:
+                raise ValueError(f"type 'openai' requires {' and '.join(missing)}")
+        return self
+
+
+class ModelConfig(_Section):
+    provider: str
+    id: str
+    context: Positive
+    max_tokens: Positive | None = None
+    tool_mode: Literal["native", "json"] = "native"
+    price_in: Annotated[float, Field(ge=0)] = 0.0  # USD per million tokens
+    price_out: Annotated[float, Field(ge=0)] = 0.0
+
+
+EngineName = Literal["native", "opencode"]
+
+
+class DefaultConfig(_Section):
+    model: str
+    fallbacks: list[str] = []
+    engine: EngineName = "native"
+
+
+class RoleConfig(_Section):
+    model: str | None = None
+    engine: EngineName | None = None
+
+
+class RolesConfig(_Section):
+    mapper: RoleConfig | None = None
+    analyst: RoleConfig | None = None
+    tester: RoleConfig | None = None
+    planner: RoleConfig | None = None
+    builder: RoleConfig | None = None
+    reviewer: RoleConfig | None = None
+    fixer: RoleConfig | None = None
+
+
+class LimitsConfig(_Section):
+    max_parallel_agents: Positive = 1
+    run_max_minutes: Positive = 120
+    run_max_tokens: Positive = 2_000_000
+    builder_max_steps: Positive = 40
+    agent_max_steps: Positive = 15
+    task_max_builder_runs: Positive = 5
+    review_max_rounds: NonNegative = 2
+    final_gate_max_cycles: NonNegative = 3
+    ci_fix_max_cycles: NonNegative = 2
+    max_questions: NonNegative = 3
+    question_timeout_minutes: Positive = 10
+    tool_output_max_lines: Positive = 200
+    read_file_max_lines: Positive = 400
+    command_timeout_seconds: Positive = 600
+
+
+class StatusConfig(_Section):
+    every_seconds: Positive = 180
+    post_to_github_issue: bool = False
+
+
+class UiChecksConfig(_Section):
+    enabled: bool = True
+    start_timeout_seconds: Positive = 120
+
+
+class GitHubConfig(_Section):
+    enabled: bool = False
+    upstream: str | None = None
+    fork: bool = True
+    setup_token_env: str | None = None
+    run_token_env: str | None = None
+    pr_base: str = "main"
+    auto_merge: bool = False
+    commit_artifacts: bool = False
+    wait_for_ci_minutes: Positive = 20
+    ticket_from_issue: int | None = None
+
+    @model_validator(mode="after")
+    def _enabled_needs_fields(self) -> "GitHubConfig":
+        if self.enabled:
+            missing = [f for f in ("upstream", "run_token_env") if not getattr(self, f)]
+            if missing:
+                raise ValueError(f"enabled github requires {' and '.join(missing)}")
+        return self
+
+
+class CacheConfig(_Section):
+    enabled: bool = False
+
+
+class SandboxConfig(_Section):
+    mode: Literal["local", "docker"] = "local"
+    docker_image: str | None = None
+
+    @model_validator(mode="after")
+    def _docker_needs_image(self) -> "SandboxConfig":
+        if self.mode == "docker" and not self.docker_image:
+            raise ValueError("mode 'docker' requires docker_image")
+        return self
+
+
+class FactoryConfig(_Section):
+    team: Annotated[str, Field(min_length=1)]
+    home: Path = Path("./.factory")
+    providers: Annotated[dict[str, ProviderConfig], Field(min_length=1)]
+    models: Annotated[dict[str, ModelConfig], Field(min_length=1)]
+    default: DefaultConfig
+    roles: RolesConfig = Field(default_factory=RolesConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    status: StatusConfig = Field(default_factory=StatusConfig)
+    ui_checks: UiChecksConfig = Field(default_factory=UiChecksConfig)
+    github: GitHubConfig = Field(default_factory=GitHubConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    def _role(self, role: Role) -> RoleConfig | None:
+        return getattr(self.roles, role)
+
+    def model_for_role(self, role: Role) -> str:
+        override = self._role(role)
+        return override.model if override and override.model else self.default.model
+
+    def engine_for_role(self, role: Role) -> EngineName:
+        override = self._role(role)
+        return override.engine if override and override.engine else self.default.engine
+
+    def home_path(self, cwd: Path | None = None) -> Path:
+        """factory_home, resolved relative to the working directory."""
+        return ((cwd or Path.cwd()) / self.home).resolve()
+
+    def env_var_names(self) -> list[str]:
+        """Every configured ``*_env`` name (for redaction)."""
+        names = [p.api_key_env for p in self.providers.values() if p.api_key_env]
+        names += [n for n in (self.github.setup_token_env, self.github.run_token_env) if n]
+        return names
+
+
+class ConfigError(Exception):
+    """factory.yaml is missing or invalid. ``errors`` lists every problem found."""
+
+    def __init__(self, errors: list[str]):
+        super().__init__("\n".join(errors))
+        self.errors = errors
+
+
+def load_config(path: Path, *, require_setup_token: bool = False) -> FactoryConfig:
+    """Read, validate and return the config. Raises ConfigError with all problems."""
+    raw = _read_yaml(Path(path))
+    config, errors = validate_config(raw, require_setup_token=require_setup_token)
+    if config is None:
+        raise ConfigError(errors)
+    secrets.register_names(config.env_var_names())
+    return config
+
+
+def validate_config(
+    raw: Any, *, require_setup_token: bool = False
+) -> tuple[FactoryConfig | None, list[str]]:
+    """Return (config, []) if valid, else (None, every error found)."""
+    if not isinstance(raw, dict):
+        return None, ["factory.yaml: top level must be a mapping"]
+    errors: list[str] = []
+    config: FactoryConfig | None = None
+    try:
+        config = FactoryConfig.model_validate(raw)
+    except ValidationError as exc:
+        errors += [_format_error(e) for e in exc.errors()]
+    errors += _check_references(raw)
+    errors += _check_env(raw, require_setup_token)
+    return (config if not errors else None), errors
+
+
+def _read_yaml(path: Path) -> Any:
+    if not path.is_file():
+        raise ConfigError([f"{path}: file not found (copy factory.yaml.example)"])
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError([f"{path}: invalid YAML: {exc}"]) from exc
+
+
+def _format_error(error: Any) -> str:
+    loc = ".".join(str(part) for part in error["loc"]) or "factory.yaml"
+    msg = str(error["msg"]).removeprefix("Value error, ")
+    return f"{loc}: {msg}"
+
+
+def _mapping(raw: Any, key: str) -> dict[str, Any]:
+    value = raw.get(key) if isinstance(raw, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _used_models(raw: dict[str, Any]) -> list[tuple[str, Any]]:
+    """(location, model name) for every model reference in default and roles."""
+    default = _mapping(raw, "default")
+    refs: list[tuple[str, Any]] = []
+    if "model" in default:
+        refs.append(("default.model", default["model"]))
+    fallbacks = default.get("fallbacks")
+    if isinstance(fallbacks, list):
+        refs += [(f"default.fallbacks.{i}", name) for i, name in enumerate(fallbacks)]
+    for role, settings in _mapping(raw, "roles").items():
+        if isinstance(settings, dict) and settings.get("model") is not None:
+            refs.append((f"roles.{role}.model", settings["model"]))
+    return refs
+
+
+def _check_references(raw: dict[str, Any]) -> list[str]:
+    providers = _mapping(raw, "providers")
+    models = _mapping(raw, "models")
+    errors: list[str] = []
+    for name, model in models.items():
+        provider = model.get("provider") if isinstance(model, dict) else None
+        if isinstance(provider, str) and provider not in providers:
+            errors.append(f"models.{name}.provider: unknown provider '{provider}'")
+    for loc, name in _used_models(raw):
+        if isinstance(name, str) and name not in models:
+            errors.append(f"{loc}: unknown model '{name}'")
+    return errors
+
+
+def _missing_env(loc: str, name: Any) -> list[str]:
+    if isinstance(name, str) and name and not secrets.is_set(name):
+        return [f"{loc}: environment variable {name} is not set"]
+    return []
+
+
+def _check_env(raw: dict[str, Any], require_setup_token: bool) -> list[str]:
+    """Every ``*_env`` of an enabled feature must be set (checked with is_set only)."""
+    providers = _mapping(raw, "providers")
+    models = _mapping(raw, "models")
+    used_providers: dict[str, None] = {}
+    for _, name in _used_models(raw):
+        model = models.get(name) if isinstance(name, str) else None
+        if isinstance(model, dict) and isinstance(model.get("provider"), str):
+            used_providers[model["provider"]] = None
+    errors: list[str] = []
+    for name in used_providers:
+        provider = providers.get(name)
+        if isinstance(provider, dict) and provider.get("type", "openai") != "fake":
+            errors += _missing_env(f"providers.{name}.api_key_env", provider.get("api_key_env"))
+    github = _mapping(raw, "github")
+    if github.get("enabled") is True:
+        errors += _missing_env("github.run_token_env", github.get("run_token_env"))
+    if require_setup_token:
+        name = github.get("setup_token_env")
+        if not name:
+            errors.append("github.setup_token_env: required to fork the repo")
+        errors += _missing_env("github.setup_token_env", name)
+    return errors

@@ -227,7 +227,7 @@ received_at: <ISO time>
 
 ### 6.2 `repo_map.md` and `commands.json`
 
-`repo_map.md` must use exactly these headings, in this order. The Mapper agent's part stays under 3,000 tokens; the active standards packs (§22) are appended by **code** under Rules after the agent finishes, and the Baseline section is filled by **code** in the baseline station:
+`repo_map.md` must contain these headings, in this order; extra headings are allowed. The Mapper agent's part stays under 3,000 tokens; the active standards packs (§22) are appended by **code** under Rules after the agent finishes, and the Baseline section is filled by **code** in the baseline station:
 
 ```
 # Repo map
@@ -274,7 +274,7 @@ received_at: <ISO time>
 
 ### 6.3 `spec.md` and `acceptance.json`
 
-`spec.md` sections, in order:
+`spec.md` must contain these sections, in this order; extra headings are allowed:
 
 ```
 # Spec: <title>
@@ -1092,3 +1092,20 @@ Resolved after the pre-build review. The sections above already include these; t
 | 11 | Attempts, rounds, commits | One counter (builder runs, max 5); squash merge = one commit per task | §12, §7 |
 | 12 | Dependencies never installable | `request_dependency` tool, checked and installed by code during the builder run; reviewer may ask removal | §8.4, §10.5 |
 | 13 | Contract gaps | Agent output models, commands.json fields, retry/fallback events, review rules, config `type`/`max_tokens`/`home`, unique run_id | §6, §7 |
+
+
+### 23.1 M0 implementation notes
+
+Choices made in M0 beyond the text above. Later milestones follow them.
+
+- **Headings:** `repo_map.md` and `spec.md` must contain their required headings (§6.2, §6.3) in order; extra headings are allowed.
+- **Input checks (contracts):** every model rejects unknown fields; hidden test `target_path` must be relative without `..`, and `stored_as` must equal `files/` + `target_path`; each UI step and expectation must carry the selector/value its kind needs (`count` takes an integer); a task `check` is `build`, `test`, `lint` or `test_single:<arg>` with `<arg>` matching the §10.2 pattern `^[\w./@:\[\]#,=-]+$`; AC-0 must be `non_functional` with `source_quote` null.
+- **Plan checks (beyond §6.5):** every `covers` id must exist in `acceptance.json`; planner tasks may not use kind `fix` or `merge_fix`.
+- **Rejected dependencies (§6.7):** the blocking issue must name the exact package as a whole word (case-insensitive), not as a substring.
+- **Input checks (config):** an `openai` provider needs `base_url` and `api_key_env`; `github.enabled` needs `upstream` and `run_token_env`; `sandbox.mode: docker` needs `docker_image`; unknown keys are errors; only providers used by `default`/`roles` must have their key set.
+- **Extra redaction rules:** besides configured `*_env` values, values of any env var named `*_KEY`, `*_TOKEN`, `*_SECRET` or `*_PASSWORD` are redacted; values under 6 characters are not redacted by value; `sk-…` API keys are an extra secrets pattern (`factory/secrets.py` `SECRET_PATTERNS`, shared with the secrets gate). In nested objects (event `detail`), the whole value under a secret-looking key (`api_key`, `token`, `secret`, `password`, `authorization`, case-insensitive, e.g. `access_token`, `X-Api-Key`) is redacted.
+- **Redaction needs the config:** any process that writes events or transcripts must call `load_config` first, so redaction knows every configured `*_env` name.
+- **Result field names:** final-gate UI results are `{check_id, viewport, passed, failed_expectations, screenshot, a11y_violations: [{id, impact, description}], skipped, warning}`; hidden test results are `{name, passed, message, covers}` with `message` cut to 300 characters by the model.
+- **Shared finding model:** integrity `violations`, secrets `findings` and standards `blocked`/`warnings` all use `Finding {rule, file, line, message}`.
+- **Unique temp files:** atomic writes use `<name>.<random>.tmp` in the same directory (not a fixed `state.json.tmp`), then fsync, rename and fsync the directory.
+- **AC-0 rule:** `AnalystOutput` rejects any criterion with id `AC-0`; only code adds it.

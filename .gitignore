@@ -1,0 +1,13 @@
+.env
+.env.*
+factory.yaml
+/runs/
+/workspace/
+.factory/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+/build/

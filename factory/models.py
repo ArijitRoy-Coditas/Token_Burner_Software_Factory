@@ -1,0 +1,939 @@
+"""Pydantic models for every file contract in SPEC §6, plus the validation
+functions code runs on agent output: plan (§6.5), fix tasks (§11.7 step 7),
+source quotes (§6.3) and review dependency decisions (§6.7).
+
+Every model forbids unknown fields, so a misnamed field (``depends`` instead
+of ``depends_on``) is reported to the agent instead of silently defaulting.
+"""
+
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
+from pathlib import PurePosixPath
+from typing import Annotated, Any, Literal, get_args
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class Contract(BaseModel):
+    """Base for all file contracts."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        validate_by_name=True,
+        validate_by_alias=True,
+        serialize_by_alias=True,
+    )
+
+
+# --- shared types ---------------------------------------------------------
+
+Role = Literal["mapper", "analyst", "tester", "planner", "builder", "reviewer", "fixer"]
+ROLES: tuple[str, ...] = get_args(Role)
+
+RUN_ID_PATTERN = r"^\d{8}-\d{6}-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{4}$"
+AC_ID_PATTERN = r"^AC-\d+$"
+TASK_ID_PATTERN = r"^T\d+$"
+
+AcId = Annotated[str, Field(pattern=AC_ID_PATTERN)]
+TaskId = Annotated[str, Field(pattern=TASK_ID_PATTERN)]
+NonEmpty = Annotated[str, Field(min_length=1)]
+
+
+def _check_relpath(value: str) -> str:
+    path = PurePosixPath(value)
+    if (
+        not value.strip()
+        or path.is_absolute()
+        or value.startswith("\\")
+        or re.match(r"^[A-Za-z]:", value)
+        or ".." in path.parts
+    ):
+        raise ValueError(f"must be a relative path without '..': {value!r}")
+    return value
+
+
+RelPath = Annotated[str, AfterValidator(_check_relpath)]
+
+
+def _duplicates(ids: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    dups: list[str] = []
+    for i in ids:
+        if i in seen and i not in dups:
+            dups.append(i)
+        seen.add(i)
+    return dups
+
+
+def _require_unique(ids: Iterable[str], what: str) -> None:
+    dups = _duplicates(ids)
+    if dups:
+        raise ValueError(f"duplicate {what}: {', '.join(dups)}")
+
+
+# --- §6.1 ticket.md metadata ----------------------------------------------
+
+
+class TicketMeta(Contract):
+    source: Literal["file", "github_issue"]
+    source_ref: str
+    received_at: datetime
+
+
+# --- §6.2 repo_map.md and commands.json -----------------------------------
+
+REPO_MAP_HEADINGS: tuple[str, ...] = (
+    "# Repo map",
+    "## Stack",
+    "## Layout",
+    "## Commands",
+    "## Conventions",
+    "## Rules",
+    "## Key files",
+    "## Test auth",
+    "## Baseline",
+)
+
+Runner = Literal["pytest", "jest", "vitest", "maven", "gradle", "go", "generic"]
+STANDARD_ENTRY_PATTERN = r"^[a-z0-9][a-z0-9-]*:(full|guidance)$"
+
+
+def _top_headings(markdown: str) -> list[str]:
+    """Level 1 and 2 headings, ignoring fenced code blocks."""
+    headings: list[str] = []
+    in_fence = False
+    for line in markdown.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and re.match(r"^#{1,2} \S", line):
+            headings.append(line.rstrip())
+    return headings
+
+
+def _in_order(found: Sequence[str], required: Sequence[str]) -> bool:
+    """True if every required heading appears in ``found``, in order. Extras are allowed."""
+    remaining = iter(found)
+    return all(any(heading == r for heading in remaining) for r in required)
+
+
+def check_repo_map_headings(markdown: str) -> list[str]:
+    """repo_map.md must contain the §6.2 headings, in order; extra headings are allowed."""
+    found = _top_headings(markdown)
+    if _in_order(found, REPO_MAP_HEADINGS):
+        return []
+    return [
+        "repo_map_md must contain these headings in this order: "
+        f"{list(REPO_MAP_HEADINGS)}; found: {found}"
+    ]
+
+
+class UiAuthCookie(Contract):
+    kind: Literal["cookie"]
+    name: NonEmpty
+    value: str
+    domain: NonEmpty
+
+
+class UiAuthRoute(Contract):
+    kind: Literal["route"]
+    path: Annotated[str, Field(pattern=r"^/")]
+
+
+class UiAuthEnv(Contract):
+    kind: Literal["env"]
+    vars: Annotated[dict[str, str], Field(min_length=1)]
+
+
+UiAuth = Annotated[UiAuthCookie | UiAuthRoute | UiAuthEnv, Field(discriminator="kind")]
+
+
+def _check_test_single(value: str | None) -> str | None:
+    if value is not None and "{path}" not in value:
+        raise ValueError("test_single must contain {path}")
+    return value
+
+
+def _check_regex(value: str | None) -> str | None:
+    if value is not None:
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"not a valid regex: {exc}") from exc
+    return value
+
+
+TestSingleCommand = Annotated[str | None, AfterValidator(_check_test_single)]
+ReadyRegex = Annotated[str | None, AfterValidator(_check_regex)]
+
+
+class Commands(Contract):
+    """commands.json. The runner adapter owns ``test``/``test_single`` for known runners."""
+
+    build: str | None = None
+    test: str | None = None
+    test_single: TestSingleCommand = None
+    lint: str | None = None
+    start: str | None = None
+    start_url: str | None = None
+    start_ready_regex: ReadyRegex = None
+    runner: Runner
+    standards: list[Annotated[str, Field(pattern=STANDARD_ENTRY_PATTERN)]] = []
+    ui_auth: UiAuth | None = None
+
+
+# --- §6.3 spec.md and acceptance.json -------------------------------------
+
+SPEC_HEADINGS: tuple[str, ...] = (
+    "## Goal",
+    "## Users and scenarios",
+    "## Functional behaviour",
+    "## API / data changes",
+    "## UI changes",
+    "## Rules that apply",
+    "## Out of scope",
+    "## Assumptions",
+)
+
+AcType = Literal["api", "ui", "logic", "non_functional"]
+PLAN_COVERED_AC_TYPES: tuple[str, ...] = ("api", "logic", "ui")
+
+
+def check_spec_headings(markdown: str) -> list[str]:
+    """spec.md must have '# Spec: <title>' followed by the §6.3 sections, in order;
+    extra headings are allowed."""
+    found = _top_headings(markdown)
+    titles = [i for i, h in enumerate(found) if re.match(r"^# Spec: \S", h)]
+    if titles and _in_order(found[titles[0] + 1 :], SPEC_HEADINGS):
+        return []
+    return [
+        "spec_md must have the heading '# Spec: <title>' followed by these "
+        f"headings in this order: {list(SPEC_HEADINGS)}; found: {found}"
+    ]
+
+
+class AcceptanceCriterion(Contract):
+    id: AcId
+    statement: NonEmpty
+    type: AcType
+    source_quote: str | None
+    how_to_verify: NonEmpty
+
+    @model_validator(mode="after")
+    def _quote_rules(self) -> "AcceptanceCriterion":
+        if self.id == "AC-0":
+            if self.type != "non_functional" or self.source_quote is not None:
+                raise ValueError("AC-0 must have type 'non_functional' and source_quote null")
+            return self
+        if self.source_quote is None:
+            raise ValueError(f"{self.id}: source_quote may be null only for AC-0")
+        if self.source_quote is not None and not self.source_quote.strip():
+            raise ValueError(f"{self.id}: source_quote must not be empty")
+        return self
+
+
+class Acceptance(Contract):
+    criteria: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
+
+    @field_validator("criteria")
+    @classmethod
+    def _unique_ids(cls, criteria: list[AcceptanceCriterion]) -> list[AcceptanceCriterion]:
+        _require_unique((c.id for c in criteria), "acceptance criterion ids")
+        return criteria
+
+
+def normalise_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def check_source_quotes(criteria: Iterable[AcceptanceCriterion], ticket_text: str) -> list[str]:
+    """Each non-null source_quote must be a substring of the ticket after
+    whitespace normalisation (§6.3, AC-3.3). Returns repair messages."""
+    haystack = normalise_whitespace(ticket_text)
+    errors: list[str] = []
+    for c in criteria:
+        if c.source_quote is not None and normalise_whitespace(c.source_quote) not in haystack:
+            errors.append(
+                f"{c.id}: source_quote is not copied exactly from the ticket: {c.source_quote!r}"
+            )
+    return errors
+
+
+# --- §6.4 hidden tests ----------------------------------------------------
+
+Viewport = Literal["phone", "desktop"]
+VIEWPORT_SIZES: dict[str, tuple[int, int]] = {"phone": (390, 844), "desktop": (1440, 900)}
+
+
+class HiddenTestFile(Contract):
+    target_path: RelPath
+    stored_as: RelPath
+    covers: Annotated[list[AcId], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _stored_as_mirrors_target(self) -> "HiddenTestFile":
+        if self.stored_as != f"files/{self.target_path}":
+            raise ValueError(f"stored_as must be 'files/{self.target_path}', not {self.stored_as!r}")
+        return self
+
+
+class RedCheck(Contract):
+    ran: bool = False
+    unexpected_passes: list[str] = []
+    broken: list[str] = []
+
+
+class HiddenTestManifest(Contract):
+    files: list[HiddenTestFile] = []
+    red_check: RedCheck = Field(default_factory=RedCheck)
+
+    @field_validator("files")
+    @classmethod
+    def _unique_targets(cls, files: list[HiddenTestFile]) -> list[HiddenTestFile]:
+        _require_unique((f.target_path for f in files), "target_path")
+        return files
+
+
+# action -> (needs selector, needs value)
+_STEP_NEEDS: dict[str, tuple[bool, bool]] = {
+    "goto": (False, True),
+    "click": (True, False),
+    "fill": (True, True),
+    "press": (False, True),
+    "wait_for": (True, False),
+}
+
+# expectation type -> (needs selector, needs value)
+_EXPECT_NEEDS: dict[str, tuple[bool, bool]] = {
+    "visible": (True, False),
+    "hidden": (True, False),
+    "text": (True, True),
+    "count": (True, True),
+    "url": (False, True),
+    "no_horizontal_scroll": (False, False),
+    "no_console_errors": (False, False),
+}
+
+
+def _check_needs(kind: str, needs: tuple[bool, bool], selector: Any, value: Any) -> None:
+    need_selector, need_value = needs
+    if need_selector and not selector:
+        raise ValueError(f"'{kind}' needs a selector")
+    if need_value and value is None:
+        raise ValueError(f"'{kind}' needs a value")
+
+
+class UiStep(Contract):
+    action: Literal["goto", "click", "fill", "press", "wait_for"]
+    selector: str | None = None
+    value: str | None = None
+
+    @model_validator(mode="after")
+    def _fields_for_action(self) -> "UiStep":
+        _check_needs(self.action, _STEP_NEEDS[self.action], self.selector, self.value)
+        return self
+
+
+class UiExpectation(Contract):
+    type: Literal[
+        "visible", "hidden", "text", "count", "url", "no_horizontal_scroll", "no_console_errors"
+    ]
+    selector: str | None = None
+    value: str | int | None = None
+
+    @model_validator(mode="after")
+    def _fields_for_type(self) -> "UiExpectation":
+        _check_needs(self.type, _EXPECT_NEEDS[self.type], self.selector, self.value)
+        if self.type == "count" and (not isinstance(self.value, int) or isinstance(self.value, bool)):
+            raise ValueError("'count' needs an integer value")
+        if self.type in ("text", "url") and not isinstance(self.value, str):
+            raise ValueError(f"'{self.type}' needs a string value")
+        return self
+
+
+class UiCheck(Contract):
+    id: Annotated[str, Field(pattern=r"^UI-\d+$")]
+    covers: Annotated[list[AcId], Field(min_length=1)]
+    path: Annotated[str, Field(pattern=r"^/")]
+    viewports: Annotated[list[Viewport], Field(min_length=1)]
+    steps: list[UiStep] = []
+    expect: Annotated[list[UiExpectation], Field(min_length=1)]
+    auth: bool = False
+
+    @field_validator("viewports")
+    @classmethod
+    def _unique_viewports(cls, viewports: list[str]) -> list[str]:
+        _require_unique(viewports, "viewports")
+        return viewports
+
+
+class UiChecks(Contract):
+    checks: list[UiCheck] = []
+
+    @field_validator("checks")
+    @classmethod
+    def _unique_ids(cls, checks: list[UiCheck]) -> list[UiCheck]:
+        _require_unique((c.id for c in checks), "UI check ids")
+        return checks
+
+
+# --- §6.5 plan.json -------------------------------------------------------
+
+TaskKind = Literal["contract", "feature", "test", "fix", "merge_fix"]
+PLANNER_FORBIDDEN_KINDS: tuple[str, ...] = ("fix", "merge_fix")  # fixer and merge code only
+TEST_ARG_PATTERN = r"[\w./@:\[\]#,=-]+"  # §10.2 test_single argument
+CHECK_PATTERN = rf"^(?:build|test|lint|test_single:{TEST_ARG_PATTERN})$"
+MAX_PLAN_TASKS = 12
+MAX_FIX_TASKS_PER_CYCLE = 6
+MAX_TOTAL_TASKS = 20
+
+
+class Task(Contract):
+    id: TaskId
+    title: NonEmpty
+    kind: TaskKind
+    description: NonEmpty
+    files_hint: list[str] = []
+    depends_on: list[TaskId] = []
+    covers: list[AcId] = []
+    check: Annotated[str, Field(pattern=CHECK_PATTERN)]
+    parallel_safe: bool = False
+
+
+class Plan(Contract):
+    tasks: list[Task]
+
+
+def _task_number(task_id: str) -> int:
+    return int(task_id[1:])
+
+
+def find_cycle(tasks: Sequence[Task]) -> list[str] | None:
+    """Return one dependency cycle as [a, b, ..., a], or None. Unknown ids are ignored."""
+    deps = {t.id: [d for d in t.depends_on] for t in tasks}
+    state: dict[str, int] = {}  # 1 = on stack, 2 = done
+    stack: list[str] = []
+
+    def visit(node: str) -> list[str] | None:
+        state[node] = 1
+        stack.append(node)
+        for dep in deps.get(node, []):
+            if dep not in deps:
+                continue
+            if state.get(dep) == 1:
+                return stack[stack.index(dep) :] + [dep]
+            if dep not in state and (cycle := visit(dep)):
+                return cycle
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for task_id in deps:
+        if task_id not in state and (cycle := visit(task_id)):
+            return cycle
+    return None
+
+
+def _ancestors(task_id: str, deps: Mapping[str, list[str]]) -> set[str]:
+    seen: set[str] = set()
+    todo = list(deps.get(task_id, []))
+    while todo:
+        dep = todo.pop()
+        if dep not in seen:
+            seen.add(dep)
+            todo.extend(deps.get(dep, []))
+    return seen
+
+
+def _check_dependencies(tasks: Sequence[Task], allowed: set[str], scope: str) -> list[str]:
+    errors: list[str] = []
+    for t in tasks:
+        for dep in t.depends_on:
+            if dep == t.id:
+                errors.append(f"{t.id} depends on itself")
+            elif dep not in allowed:
+                errors.append(f"{t.id} depends on {dep}, which is not {scope}")
+    cycle = find_cycle(tasks)
+    if cycle:
+        errors.append(f"dependency cycle: {' -> '.join(cycle)}")
+    return errors
+
+
+def validate_plan(
+    plan: Plan, criteria: Acceptance | Sequence[AcceptanceCriterion]
+) -> list[str]:
+    """Code validation of plan.json (§6.5, AC-5.2). Returns repair messages."""
+    if isinstance(criteria, Acceptance):
+        criteria = criteria.criteria
+    tasks = plan.tasks
+    errors: list[str] = []
+    if not 1 <= len(tasks) <= MAX_PLAN_TASKS:
+        errors.append(f"plan must have 1 to {MAX_PLAN_TASKS} tasks, it has {len(tasks)}")
+    dups = _duplicates(t.id for t in tasks)
+    if dups:
+        errors.append(f"duplicate task ids: {', '.join(dups)}")
+    for t in tasks:
+        if t.kind in PLANNER_FORBIDDEN_KINDS:
+            errors.append(f"{t.id}: the planner may not create tasks of kind '{t.kind}'")
+    errors += _check_dependencies(tasks, {t.id for t in tasks}, "a task in this plan")
+    known = {c.id for c in criteria}
+    for t in tasks:
+        unknown = [ac for ac in t.covers if ac not in known]
+        if unknown:
+            errors.append(f"{t.id} covers {', '.join(unknown)}, not in acceptance.json")
+    covered = {ac for t in tasks for ac in t.covers}
+    for c in criteria:
+        if c.type in PLAN_COVERED_AC_TYPES and c.id not in covered:
+            errors.append(f"{c.id} ({c.type}) is not covered by any task")
+    errors += _check_contract_rule(tasks)
+    return errors
+
+
+def _check_contract_rule(tasks: Sequence[Task]) -> list[str]:
+    """If any task is a contract, every other task depends on it (directly or transitively)."""
+    contracts = [t.id for t in tasks if t.kind == "contract"]
+    if not contracts:
+        return []
+    deps = {t.id: list(t.depends_on) for t in tasks}
+    errors: list[str] = []
+    for t in tasks:
+        if t.kind == "contract":
+            continue
+        missing = [c for c in contracts if c not in _ancestors(t.id, deps)]
+        if missing:
+            errors.append(f"{t.id} must depend on contract task {', '.join(missing)}")
+    return errors
+
+
+def validate_fix_tasks(new_tasks: Sequence[Task], existing_tasks: Sequence[Task]) -> list[str]:
+    """Code validation of fixer output (§11.7 step 7). AC coverage is not required."""
+    errors: list[str] = []
+    if len(new_tasks) > MAX_FIX_TASKS_PER_CYCLE:
+        errors.append(
+            f"at most {MAX_FIX_TASKS_PER_CYCLE} fix tasks per cycle, got {len(new_tasks)}"
+        )
+    total = len(existing_tasks) + len(new_tasks)
+    if total > MAX_TOTAL_TASKS:
+        errors.append(f"at most {MAX_TOTAL_TASKS} tasks in total, this would make {total}")
+    last = max((_task_number(t.id) for t in existing_tasks), default=0)
+    expected = [f"T{last + i}" for i in range(1, len(new_tasks) + 1)]
+    actual = [t.id for t in new_tasks]
+    if actual != expected:
+        errors.append(f"fix task ids must continue from T{last}: expected {expected}, got {actual}")
+    for t in new_tasks:
+        if t.kind != "fix":
+            errors.append(f"{t.id} must have kind 'fix', not '{t.kind}'")
+    errors += _check_dependencies(new_tasks, set(actual), "a new fix task")
+    return errors
+
+
+# --- §6.6 builder_report.json ---------------------------------------------
+
+
+class CheckRun(Contract):
+    command: str
+    exit_code: int
+
+
+class DependencyRequest(Contract):
+    name: NonEmpty
+    version: str | None = None
+    installed: bool
+
+
+class BuilderOutput(Contract):
+    """The builder's ``finish`` arguments: §6.6 minus code-filled fields."""
+
+    status: Literal["done", "blocked"]
+    summary: str
+    files_changed: list[str] = []
+    tests_added: list[str] = []
+    checks_run: list[CheckRun] = []
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def _blocked_needs_notes(self) -> "BuilderOutput":
+        if self.status == "blocked" and not self.notes.strip():
+            raise ValueError("status 'blocked' requires notes explaining why")
+        return self
+
+
+class BuilderReport(BuilderOutput):
+    """builder_report.json: the builder output plus fields code fills in."""
+
+    dependencies_requested: list[DependencyRequest] = []
+
+
+# --- §6.7 review.json -----------------------------------------------------
+
+
+class ReviewIssue(Contract):
+    severity: Literal["blocking", "minor"]
+    file: str | None = None
+    line: Annotated[int, Field(ge=0)] | None = None
+    rule: str | None = None
+    message: NonEmpty
+
+    def mentions(self, name: str) -> bool:
+        """True if the exact package name appears as a whole word (case-insensitive):
+        'zod' matches "remove zod." but not "zodiac", "zod-mini" or "@types/zod"."""
+        text = " ".join(x for x in (self.message, self.rule, self.file) if x)
+        pattern = rf"(?<![\w@/.-]){re.escape(name)}(?![\w@/-]|\.\w)"
+        return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+class DependencyDecision(Contract):
+    name: NonEmpty
+    approved: bool
+    reason: str = ""
+
+
+class Review(Contract):
+    verdict: Literal["approve", "changes"]
+    issues: list[ReviewIssue] = []
+    dependency_decisions: list[DependencyDecision] = []
+
+    @model_validator(mode="after")
+    def _verdict_rules(self) -> "Review":
+        blocking = [i for i in self.issues if i.severity == "blocking"]
+        errors: list[str] = []
+        if self.verdict == "changes" and not blocking:
+            errors.append("verdict 'changes' requires at least one blocking issue")
+        if self.verdict == "approve" and blocking:
+            errors.append(f"verdict 'approve' must have no blocking issues, found {len(blocking)}")
+        for d in self.dependency_decisions:
+            if d.approved:
+                continue
+            if self.verdict != "changes":
+                errors.append(f"dependency '{d.name}' is rejected, so verdict must be 'changes'")
+            if not any(i.mentions(d.name) for i in blocking):
+                errors.append(f"rejected dependency '{d.name}' needs a blocking issue naming it")
+        if errors:
+            raise ValueError("; ".join(errors))
+        return self
+
+
+ReviewOutput = Review
+
+
+def check_dependency_decisions(review: Review, installed: Iterable[str]) -> list[str]:
+    """dependency_decisions must list every installed dependency (§6.7)."""
+    decided = {d.name for d in review.dependency_decisions}
+    return [
+        f"dependency_decisions must include installed dependency '{name}'"
+        for name in installed
+        if name not in decided
+    ]
+
+
+# --- §6.8 gate results ----------------------------------------------------
+
+HIDDEN_MESSAGE_MAX_CHARS = 300
+
+
+class Finding(Contract):
+    """One integrity violation, secrets finding or standards finding."""
+
+    rule: str
+    file: str
+    line: int | None = None
+    message: str = ""
+
+
+class GateCheck(Contract):
+    name: NonEmpty
+    passed: bool
+    duration_s: float | None = None
+    passing: int | None = None
+    total: int | None = None
+    newly_failing: list[str] = []
+    output_tail: str | None = None
+    lost: list[str] = []
+    violations: list[Finding] = []
+    findings: list[Finding] = []
+    blocked: list[Finding] = []
+    warnings: list[Finding] = []
+
+
+class InstalledDependency(Contract):
+    name: NonEmpty
+    version: str | None = None
+
+
+class GateResult(Contract):
+    """gate.json (task gate)."""
+
+    passed: bool
+    checks: list[GateCheck] = []
+    dependencies_installed: list[InstalledDependency] = []
+    feedback_for_builder: str = ""
+
+
+class HiddenTestResult(Contract):
+    """Per hidden test. ``message`` is the JUnit message only, cut to 300 chars:
+    hidden test source, stack traces and code frames never go in here."""
+
+    name: str
+    passed: bool
+    message: str | None = None
+    covers: list[AcId] = []
+
+    @field_validator("message")
+    @classmethod
+    def _truncate(cls, message: str | None) -> str | None:
+        return None if message is None else message[:HIDDEN_MESSAGE_MAX_CHARS]
+
+
+class A11yViolation(Contract):
+    id: str
+    impact: Literal["serious", "critical"]
+    description: str = ""
+
+
+class UiCheckResult(Contract):
+    check_id: Annotated[str, Field(pattern=r"^UI-\d+$")]
+    viewport: Viewport
+    passed: bool
+    failed_expectations: list[str] = []
+    screenshot: str | None = None
+    a11y_violations: list[A11yViolation] = []
+    skipped: bool = False
+    warning: str | None = None
+
+
+class FinalGateResult(GateResult):
+    """final_gate-<n>.json."""
+
+    hidden_tests: list[HiddenTestResult] = []
+    ui: list[UiCheckResult] = []
+
+
+# --- §6.9 state.json ------------------------------------------------------
+
+Phase = Literal[
+    "preflight", "intake", "mapping", "analysing", "planning", "building",
+    "final_gate", "shipping", "ci_wait", "done", "failed", "stopped",
+]
+TaskStatus = Literal[
+    "pending", "running", "gate_failed", "in_review", "changes_requested",
+    "approved", "merged", "failed", "skipped",
+]
+Count = Annotated[int, Field(ge=0)]
+
+
+class TaskState(Contract):
+    id: TaskId
+    title: str
+    status: TaskStatus = "pending"
+    builder_runs: Count = 0
+    review_rounds: Count = 0
+    branch: str | None = None
+    commit: str | None = None
+
+
+class TesterState(Contract):
+    status: Literal["pending", "running", "done", "failed"] = "pending"
+    files: Count = 0
+    ui_checks: Count = 0
+
+
+class SuiteCounts(Contract):
+    baseline_passing: Count = 0
+    passing: Count = 0
+    total: Count = 0
+
+
+class HiddenCounts(Contract):
+    passing: Count = 0
+    total: Count = 0
+
+
+class TokenCounts(Contract):
+    in_: Count = Field(default=0, alias="in")
+    out: Count = 0
+
+
+class RunState(Contract):
+    run_id: Annotated[str, Field(pattern=RUN_ID_PATTERN)]
+    team: str
+    phase: Phase = "preflight"
+    station: str | None = None
+    current_task: str | None = None
+    tasks: list[TaskState] = []
+    tester: TesterState = Field(default_factory=TesterState)
+    tests: SuiteCounts = Field(default_factory=SuiteCounts)
+    hidden: HiddenCounts = Field(default_factory=HiddenCounts)
+    commits: Count = 0
+    tokens: TokenCounts = Field(default_factory=TokenCounts)
+    cost_usd: Annotated[float, Field(ge=0)] = 0.0
+    final_gate_cycles: Count = 0
+    ci_fix_cycles: Count = 0
+    open_questions: list[str] = []
+    stuck_on: str | None = None
+    started_at: datetime
+    updated_at: datetime
+
+
+# --- §6.10 events.jsonl ---------------------------------------------------
+
+EventType = Literal[
+    "phase_change", "model_call", "retry", "fallback", "tool_call", "tool_denied",
+    "gate_result", "review", "dependency", "commit", "merge", "question", "answer",
+    "decision", "budget_warning", "budget_exceeded", "error", "status_report",
+]
+EVENT_TYPES: tuple[str, ...] = get_args(EventType)
+
+
+class Event(Contract):
+    ts: datetime
+    run_id: str
+    station: str | None = None
+    task: str | None = None
+    role: str | None = None
+    type: EventType
+    model: str | None = None
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    cost_usd: float | None = None
+    duration_ms: int | None = None
+    detail: dict[str, Any] = {}
+
+
+# --- §6.11 and §6.12 questions --------------------------------------------
+
+Options = Annotated[list[NonEmpty], Field(min_length=2, max_length=3)]
+
+
+def _check_options(options: list[str], default: str) -> None:
+    _require_unique(options, "options")
+    if default not in options:
+        raise ValueError(f"default {default!r} must be one of the options {options}")
+
+
+class Question(Contract):
+    """An agent's blocking question (§6.12)."""
+
+    question: NonEmpty
+    options: Options
+    default: str
+
+    @model_validator(mode="after")
+    def _default_in_options(self) -> "Question":
+        _check_options(self.options, self.default)
+        return self
+
+
+class QuestionRecord(Contract):
+    """One line of questions.jsonl."""
+
+    id: Annotated[str, Field(pattern=r"^Q\d+$")]
+    asked_at: datetime
+    station: str
+    question: NonEmpty
+    options: Options
+    default: str
+    deadline: datetime
+
+    @model_validator(mode="after")
+    def _default_in_options(self) -> "QuestionRecord":
+        _check_options(self.options, self.default)
+        return self
+
+
+class AnswerRecord(Contract):
+    """One line of answers.jsonl."""
+
+    id: Annotated[str, Field(pattern=r"^Q\d+$")]
+    answer: str
+    by: Literal["operator", "timeout"]
+    at: datetime
+
+
+# --- §6.12 agent output models (``finish`` arguments) ---------------------
+
+
+class MapperCommands(Contract):
+    """The part of commands.json the Mapper fills. test/test_single: generic runner only."""
+
+    build: str | None = None
+    lint: str | None = None
+    start: str | None = None
+    start_url: str | None = None
+    start_ready_regex: ReadyRegex = None
+    ui_auth: UiAuth | None = None
+    test: str | None = None
+    test_single: TestSingleCommand = None
+
+
+class MapperOutput(Contract):
+    repo_map_md: NonEmpty
+    commands: MapperCommands = Field(default_factory=MapperCommands)
+    notes: str = ""
+
+    @field_validator("repo_map_md")
+    @classmethod
+    def _headings(cls, md: str) -> str:
+        errors = check_repo_map_headings(md)
+        if errors:
+            raise ValueError(errors[0])
+        return md
+
+
+class AnalystOutput(Contract):
+    spec_md: NonEmpty
+    acceptance: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
+    assumptions: list[str] = []
+    blocking_question: Question | None = None
+
+    @field_validator("spec_md")
+    @classmethod
+    def _headings(cls, md: str) -> str:
+        errors = check_spec_headings(md)
+        if errors:
+            raise ValueError(errors[0])
+        return md
+
+    @field_validator("acceptance")
+    @classmethod
+    def _criteria(cls, criteria: list[AcceptanceCriterion]) -> list[AcceptanceCriterion]:
+        _require_unique((c.id for c in criteria), "acceptance criterion ids")
+        if any(c.id == "AC-0" for c in criteria):
+            raise ValueError("do not include AC-0: the factory adds it")
+        return criteria
+
+
+class TesterFile(Contract):
+    target_path: RelPath
+    covers: Annotated[list[AcId], Field(min_length=1)]
+
+
+class TesterOutput(Contract):
+    files: list[TesterFile] = []
+    ui_checks: list[UiCheck] = []
+    notes: str = ""
+
+
+PlannerOutput = Plan
+
+
+class TesterRecheckOutput(Contract):
+    decision: Literal["keep", "rewritten"]
+    reason: NonEmpty
+
+
+class FixerOutput(Contract):
+    tasks: list[Task] = []
+    suspect_hidden_tests: list[str] = []
+    notes: str = ""
+
+
+ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
+    "mapper": MapperOutput,
+    "analyst": AnalystOutput,
+    "tester": TesterOutput,
+    "tester_recheck": TesterRecheckOutput,
+    "planner": PlannerOutput,
+    "builder": BuilderOutput,
+    "reviewer": ReviewOutput,
+    "fixer": FixerOutput,
+}

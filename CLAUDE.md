@@ -24,7 +24,7 @@ This repo is a **software factory**: a Python program that runs a team of AI age
 ## Commands
 
 ```
-uv sync            # or: pip install -e ".[dev]"
+uv sync --extra dev   # or: pip install -e ".[dev]"
 pytest -q
 factory doctor --repo <path>
 factory run --ticket <file> --repo <path>
