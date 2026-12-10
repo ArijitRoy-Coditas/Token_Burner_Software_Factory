@@ -57,6 +57,7 @@ software-factory/
     orchestrator.py           # state machine over stations (§5)
     scheduler.py              # task DAG execution, parallelism (§12)
     budgets.py                # budget tracking + enforcement
+    install.py                # dependency install step + worktree links (§10.5)
     questions.py              # ask-human channel (§16)
     llm/
       client.py               # chat(), retries, fallback, cost (§9)
@@ -116,8 +117,11 @@ software-factory/
 
 ```
 <factory_home>/                      # config `home`, default ./.factory (relative to the working directory)
+  sandbox_home/                      # HOME of every subprocess (§10.3)
+  caches/                            # package caches shared by all runs and worktrees (npm, pnpm, yarn, pip, uv, poetry, go, gradle, maven; §10.3)
   workspace/<run_id>/
     repo/                            # the factory's OWN clone of --repo (git clone --local); branch factory/<run_id> (the "run branch"). The source repo is never modified.
+                                     # dependencies are installed here once per run (node_modules/, .venv/; §10.5); every worktree below symlinks them
     wt/_tester/                      # read-only worktree pinned at the base commit, for the Tester
     wt/<task_id>/                    # git worktree per task, branch factory/<run_id>/<task_id>
     gate/                            # throwaway worktree for the final gate (hidden tests copied in here only)
@@ -159,7 +163,7 @@ software-factory/
 | 0 | preflight | code | factory.yaml | (checks only: config, models, binaries) | FR-1 |
 | 1 | intake | code | ticket file or GitHub issue; --repo | ticket.md, workspace clone | FR-11 |
 | 2 | mapper | code + agent (read-only) | repo | repo_map.md, commands.json | FR-2 |
-| 2b | baseline | code | commands.json | baseline.json (build/test/lint results before any change); fills repo_map Baseline | FR-1, FR-8 |
+| 2b | baseline | code | commands.json | runs the install step (§10.5) on `repo/`, then baseline.json (build/test/lint results before any change); fills repo_map Baseline | FR-1, FR-8 |
 | 3 | analyst | agent (read-only) | ticket.md, repo_map.md | spec.md, acceptance.json, decisions.md | FR-3 |
 | 4 | tester | agent (writes only hidden_tests/) | spec.md, acceptance.json, repo_map.md | hidden_tests/* | FR-4 |
 | 5 | planner | agent (read-only) | spec.md, acceptance.json, repo_map.md | plan.json | FR-5 |
@@ -247,6 +251,7 @@ received_at: <ISO time>
 
 ```json
 {
+  "install": ["npm ci --no-audit --no-fund"],
   "build": "npm run build",
   "test": "npx jest --ci --reporters=default --reporters=jest-junit",
   "test_single": "npx jest --ci --reporters=default --reporters=jest-junit {path}",
@@ -259,6 +264,21 @@ received_at: <ISO time>
   "ui_auth": null
 }
 ```
+
+`install` is a list of commands run in order by the install step (§10.5); **code fills it from lockfiles** (`gates/runner.py` `detect_install`), never the Mapper:
+
+| Found (first match per ecosystem; a full-stack repo gets both) | `install` |
+| --- | --- |
+| `package.json` + `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+| `package.json` + `yarn.lock` | `yarn install --frozen-lockfile` |
+| `package.json` + `bun.lock` / `bun.lockb` | `bun install --frozen-lockfile` |
+| `package.json` + `package-lock.json` / `npm-shrinkwrap.json` | `npm ci --no-audit --no-fund` |
+| `package.json`, no lockfile | `npm install --no-package-lock --no-audit --no-fund` (writes no lockfile) |
+| `uv.lock` | `uv sync --frozen --all-extras` |
+| `poetry.lock` | `poetry install --no-interaction --all-extras` |
+| `Pipfile.lock` | `pipenv install --dev --deploy` |
+| `requirements*.txt`, no Python lockfile | `python3 -m venv .venv`, then `.venv/bin/python -m pip install --disable-pip-version-check -q -r <each requirements*.txt>` |
+| Maven, Gradle, Go, anything else | none (the build fetches dependencies into the shared caches) |
 
 `runner` is one of `pytest, jest, vitest, maven, gradle, go, generic`. **The runner adapter (§11.6) owns the exact `test` and `test_single` strings** for known runners, so baseline, builders and every gate run the identical command and produce the same test IDs. The Mapper agent only fills `build`, `lint`, `start*`, `ui_auth` and, for `generic`, `test` and `test_single`. `test_single` must contain `{path}`. `standards` lists active standards packs (§22.3).
 
@@ -504,6 +524,7 @@ providers:                       # any OpenAI-compatible endpoint
     api_key_env: FACTORY_MAIN_KEY        # key read from env, never written in this file
     requests_per_minute: 30
     max_concurrent: 2
+    tokens_per_minute: 8000      # optional (e.g. Groq free tier); omit for no token limit
   second:
     base_url: https://api.other.com/v1
     api_key_env: FACTORY_SECOND_KEY
@@ -573,7 +594,7 @@ sandbox:
   docker_image: null
 ```
 
-Validation rules: every model's provider exists; `type: fake` providers need no `base_url`/`api_key_env`; every role's model exists; every `*_env` variable is set when its feature is enabled (checked through `secrets.is_set`, never by reading values); `max_parallel_agents ≥ 1`. **A config with one provider, one model and no `roles` block is valid** (NFR-2).
+Validation rules: every model's provider exists; `requests_per_minute`, `max_concurrent` and `tokens_per_minute` (if set) are ≥ 1; `type: fake` providers need no `base_url`/`api_key_env`; every role's model exists; every `*_env` variable is set when its feature is enabled (checked through `secrets.is_set`, never by reading values); `max_parallel_agents ≥ 1`. **A config with one provider, one model and no `roles` block is valid** (NFR-2).
 
 ---
 
@@ -683,6 +704,8 @@ def chat(model: str, messages: list, tools: list | None, mode: str, role: str, r
 
 - Resolves logical model → provider, id, settings.
 - Acquires the provider's rate-limit token (token bucket refilled at `requests_per_minute`) and concurrency slot (`max_concurrent`).
+- If the provider sets `tokens_per_minute`: waits until the request's estimate — estimated prompt tokens (4 chars ≈ 1 token, messages + tool schemas) + the request's `max_tokens` — fits next to the tokens used in the last 60 s (sliding window, FIFO like the bucket). After the reply, the estimate is replaced by the actual `usage` (`prompt_tokens + completion_tokens`, estimated if absent); a request that failed counts its estimated prompt only. A request larger than the whole limit waits for an empty window and is sent anyway. The wait is included in `model_call` `detail.rate_wait_ms`.
+- **`max_tokens` cap** (provider with `tokens_per_minute`): before sending, `max_tokens` is lowered to `tokens_per_minute − estimated prompt tokens` if larger (never raised), so one request always fits the limit (some providers, e.g. Groq, reject a request whose prompt + `max_tokens` exceeds it). The cap never goes below 512. If the prompt alone leaves less than 512, nothing is sent: `chat()` raises `ContextTooLargeForProvider` (model, provider, prompt estimate, limit) at once, with no retry or fallback, and writes an `error` event (`detail.reason: context_too_large_for_provider`). The agent loop (§8.2) catches it, trims the context and calls again.
 - Sends `POST {base_url}/chat/completions` with `temperature` 0.2 (mapper, builder, planner, reviewer, fixer) or 0.4 (analyst, tester), `max_tokens` from config or 4096.
 - Records tokens from `usage`; if absent, estimates with 4 chars ≈ 1 token and marks `estimated: true`.
 - Computes cost from `price_in`/`price_out` (per million tokens).
@@ -728,6 +751,7 @@ Execution: `subprocess.run(shlex.split(command), cwd=workdir, env=scrubbed_env, 
 ### 10.3 Environment and secrets
 
 - Subprocess env is built from an allowlist: `PATH`, `HOME` (set to `<factory_home>/sandbox_home`), `LANG`, `LC_ALL`, `TERM=dumb`, `CI=true`, plus `JAVA_HOME`, `GOPATH`, `NODE_OPTIONS` if set. Everything else (all API keys, GitHub tokens) is removed.
+- Added by code (`sandbox/env.py`): package-manager cache variables pointing under `<factory_home>/caches/` (`npm_config_cache`, `npm_config_store_dir` (pnpm), `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `POETRY_CACHE_DIR`, `GOMODCACHE`, `GOCACHE`, `GRADLE_USER_HOME`, `MAVEN_OPTS=-Dmaven.repo.local=…`) plus `POETRY_VIRTUALENVS_IN_PROJECT=true` and `PIPENV_VENV_IN_PROJECT=1`, so every run and worktree shares one download cache and virtualenvs land in `.venv`. For a command's workdir, its `.venv/bin` and `node_modules/.bin` (if present) go first on `PATH`; with a `.venv`, `VIRTUAL_ENV` is set and `PYTHONPATH` is `<workdir>/src` (if it exists) then `<workdir>`, because the shared venv may hold an editable install of the project pointing at `repo/`, and the worktree's code must win.
 - **One secrets accessor:** `factory/secrets.py` is the only module that reads `*_env` values from the process environment. It exposes `get(name)` (used only by `llm/client.py`, `vcs/github.py` and `engines/opencode.py`), `is_set(name)` (used by `config.py`, returns a bool) and `redaction_values()` (used by the event and transcript writers).
 - Keys are loaded into the orchestrator's environment from a file **outside** the factory home and every workspace (e.g. `~/.config/factory/secrets.env`, mode 600) by the operator's shell, never from a `.env` inside the repo.
 - The event writer and transcript writer redact any value of a configured `*_env` variable and any secrets-pattern match, replacing it with `[REDACTED]`.
@@ -744,8 +768,12 @@ Local mode protects against **accidents and test cheating** by a model that is t
 
 ### 10.5 Dependencies
 
+**Install step (code, once per run).** At the start of the baseline station, the orchestrator (`factory/install.py`) runs the `commands.json.install` commands (§6.2) in order on the factory clone `workspace/<run_id>/repo/`, with the scrubbed env and shared caches (§10.3) and `command_timeout_seconds` per command, stopping at the first failure. It writes a `dependency` event (`detail.action: "install"`, the commands, and the failing command's exit code and output tail). A failed install does not stop the run: the baseline records what works and the ratchet handles a red baseline. Before installing it adds `/node_modules` and `/.venv` (no trailing slash, so symlinks match too) to `repo/.git/info/exclude`, which all worktrees share. Every worktree the factory creates (`wt/<task_id>`, `wt/_tester`, `red/`, `gate/`) gets symlinks to `repo/node_modules` and `repo/.venv` right after `git worktree add`, unless the worktree already has that name (e.g. a committed `node_modules`). Only the top-level dirs are linked (nested workspace `node_modules` are not). The links resolve outside the worktree, so the path policy (§10.1) already blocks agent reads and writes through them. Installs run with the network on, also in docker mode (§10.7).
+
+**Requested dependencies.**
+
 - During its run, a Builder calls `request_dependency(name, version?, reason)`.
-- The orchestrator checks it **by code**: the package exists in the registry; it is not forbidden by an active standards pack (e.g. another UI library); it is not already present. If accepted, the orchestrator installs it in the worktree with the ecosystem's add command (e.g. `npm install <name>@<version>`) and returns the result to the Builder, so the Builder can use it immediately and the gate sees it.
+- The orchestrator checks it **by code**: the package exists in the registry; it is not forbidden by an active standards pack (e.g. another UI library); it is not already present. If accepted, the orchestrator installs it in the worktree with the ecosystem's add command (e.g. `npm install <name>@<version>`) and returns the result to the Builder, so the Builder can use it immediately and the gate sees it. Because `node_modules`/`.venv` are shared links, it first replaces that worktree's link with its own copy, so the clone and other worktrees are unaffected.
 - The Reviewer later sees every installed dependency (`gate.json.dependencies_installed`) and may reject one; the orchestrator then uninstalls it with the ecosystem's remove command and records it, and the Builder gets the review feedback on its next run.
 - Optional (scope guard): typosquatting check — reject names within edit distance 1 of a more popular package already in the manifest.
 
@@ -810,7 +838,7 @@ Scan **only files changed in `<base>..HEAD`** (copied to a temp dir): `gitleaks 
 | go | `go.mod` | `go test ./... -json` | `go test -json -run {path} ./...` | parse JSON stream |
 | generic | fallback | Mapper's `test` | Mapper's `test_single` | exit code + count regex |
 
-Before each run the adapter deletes old JUnit files so results are never stale.
+Before each run the adapter deletes old JUnit files so results are never stale. Commands run with the workdir env of §10.3, so `pytest` resolves to the installed `.venv/bin/pytest` when the install step created one.
 
 These commands are written into `commands.json.test` by the adapter (the Mapper never overrides them). If `jest-junit` is not installed, fall back to `--json --outputFile=.factory/jest.json` and parse that. `.factory/` is added to `.git/info/exclude` in every worktree.
 
@@ -830,7 +858,7 @@ These commands are written into `commands.json.test` by the adapter (the Mapper 
 ## 12. Scheduler, worktrees and merging
 
 - **Run branch:** `factory/<run_id>` created from the base branch in `workspace/<run_id>/repo`.
-- **Task worktree:** `git worktree add wt/<task_id> -b factory/<run_id>/<task_id> <run branch HEAD at task start>`.
+- **Task worktree:** `git worktree add wt/<task_id> -b factory/<run_id>/<task_id> <run branch HEAD at task start>`, then link `node_modules`/`.venv` from `repo/` (§10.5; same for `wt/_tester`, `red/` and `gate/`).
 - **Ready set:** as defined in §5.3.
 - **Execution:** a thread pool of size `max_parallel_agents`. With 1, tasks run strictly in topological order.
 - **Commits inside a task:** the orchestrator commits the worktree before every gate run (§11.1): `builder(<task_id>): <title> [run <n>]`. These stay on the task branch as the trail. Agents never call git.
@@ -1127,5 +1155,13 @@ Choices made in M1 (model client, doctor) beyond the text above.
 - **Rate limiter:** the bucket holds one token, so requests are spaced 60/rpm seconds apart (no burst). A concurrency slot is held only during the HTTP request, not during backoff sleeps.
 - **Cache:** a hit returns tokens and cost 0 and `cached: true`; empty replies are not cached; doctor pings never use it.
 - **Doctor:** pings each model used by `default` or `roles` with "Reply with the word OK" (`max_tokens` 256, room for reasoning models; no backoff retries, no fallback, no cache; a truncated empty reply gets the one doubled retry above). A model passes only if its reply contains the word OK (case-insensitive, whole word). Unused models are listed as skipped. Checks are `ok`, `warn`, `skip` or `fail`; exit 0 only with no `fail`. `opencode` and `docker` are required only when an engine or `sandbox.mode` uses them; `gitleaks`, `opencode` and Playwright browsers are otherwise warnings. `github.enabled: true` fails doctor until the token check (AC-1.4) is built in M10.
-- **Doctor `--repo`:** runs in a throwaway `git clone --local` (committed files only; the source is never touched), with the scrubbed env (§10.3) and `HOME=<factory_home>/sandbox_home` so package caches warm up for runs. Build must exit 0. Tests pass on exit 0; a non-zero exit that still produced results (JUnit files, or failing tests in `go test -json`) is a warning, because a red baseline is allowed (§11.2). The generic runner has no test command by heuristics, so that check is a warning. A fresh clone has no `node_modules`, so JS repos may fail the smoke check until an install step exists.
+- **Doctor `--repo`:** runs in a throwaway `git clone --local` (committed files only; the source is never touched), with the scrubbed env (§10.3) and `HOME=<factory_home>/sandbox_home` so package caches warm up for runs. Build must exit 0. Tests pass on exit 0; a non-zero exit that still produced results (JUnit files, or failing tests in `go test -json`) is a warning, because a red baseline is allowed (§11.2). The generic runner has no test command by heuristics, so that check is a warning. Before the build it runs the install step (§10.5) with the detected `install` commands in the throwaway clone (`repo install`: `skip` with nothing to install, `fail` on a failing command), using the shared caches so runs start warm.
 - **Commands** run through `sandbox/commands.py` `execute()`: `shlex.split`, no shell, own process group killed whole on timeout, output tail kept.
+
+### 23.3 Pre-M2 items
+
+Small items done between M1 and M2.
+
+- **Install step** (§6.2 `install`, §10.3, §10.5, §11.6, §12): `install` is a list because the `requirements*.txt` case needs two commands without a shell. Beyond "from lockfiles", two non-lockfile cases are covered: `package.json` without a lockfile (`npm install --no-package-lock`, so the clone stays clean) and `requirements*.txt`. A `pyproject.toml` with neither a lockfile nor requirements gets no install; commands then use whatever `pytest` is on the operator's `PATH`. `factory/install.py` provides `install_dependencies` and `link_dependency_dirs`; the orchestrator (M4) calls them, and the §10.5 copy-before-add for requested dependencies is built with `request_dependency`.
+- **Token rate limit** (§7, §9.1): `llm/ratelimit.py` `TokenWindow`; `ProviderLimiter.acquire(tokens)` yields a `Permit` (`waited`, `record(actual)`). The concurrency slot is held while waiting for the window, as for the bucket. The doubled-`max_tokens` retry (§23.2) reserves its larger estimate like any request, and its growth is capped by `tokens_per_minute − prompt` as well as the context.
+- **`max_tokens` cap** (§9.1): the cap is applied to every request, including fake providers (so agent-loop tests can trigger `ContextTooLargeForProvider`) and doctor pings (a ping that cannot fit fails its check with the error text). A request that asks for less than 512 tokens (e.g. a 256-token ping) is still sent if its own `max_tokens` fits; the error needs room below `min(512, max_tokens)`. `ContextTooLargeForProvider` skips fallbacks on purpose: the caller trims and the next call starts again from the requested model.

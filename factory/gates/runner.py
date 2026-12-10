@@ -1,8 +1,8 @@
 """Test runner adapters (SPEC §11.6): detection and commands.
 
-M1 holds only what `factory doctor --repo` needs (AC-1.5): detect the runner
-and build command by heuristics, with no agent. JUnit parsing and the gate
-runners come in M3.
+M1 holds only what `factory doctor --repo` needs (AC-1.5): detect the runner,
+build and install commands by heuristics, with no agent. JUnit parsing and the
+gate runners come in M3.
 """
 
 import json
@@ -59,6 +59,7 @@ _PY_DEP_FILES = ("pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "tox.ini"
 class Detected:
     commands: RunnerCommands
     build: str | None
+    install: tuple[str, ...] = ()
 
     @property
     def runner(self) -> Runner:
@@ -140,5 +141,49 @@ def detect_build(repo: Path) -> str | None:
     return None
 
 
+# Install commands (SPEC §6.2 ``install``, §10.5): first lockfile wins per ecosystem.
+_JS_LOCKFILES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("pnpm-lock.yaml",), "pnpm install --frozen-lockfile"),
+    (("yarn.lock",), "yarn install --frozen-lockfile"),
+    (("bun.lock", "bun.lockb"), "bun install --frozen-lockfile"),
+    (("package-lock.json", "npm-shrinkwrap.json"), "npm ci --no-audit --no-fund"),
+)
+_JS_NO_LOCKFILE = "npm install --no-package-lock --no-audit --no-fund"
+_PY_LOCKFILES: tuple[tuple[str, str], ...] = (
+    ("uv.lock", "uv sync --frozen --all-extras"),
+    ("poetry.lock", "poetry install --no-interaction --all-extras"),
+    ("Pipfile.lock", "pipenv install --dev --deploy"),
+)
+VENV_CREATE = "python3 -m venv .venv"
+
+
+def _js_install(repo: Path) -> list[str]:
+    if not (repo / "package.json").is_file():
+        return []
+    for names, command in _JS_LOCKFILES:
+        if any((repo / name).is_file() for name in names):
+            return [command]
+    return [_JS_NO_LOCKFILE]  # writes no lockfile, so the clone stays clean
+
+
+def _py_install(repo: Path) -> list[str]:
+    for name, command in _PY_LOCKFILES:
+        if (repo / name).is_file():
+            return [command]
+    requirements = sorted(p.name for p in repo.glob("requirements*.txt") if p.is_file())
+    if not requirements:
+        return []
+    files = " ".join(f"-r {name}" for name in requirements)
+    return [VENV_CREATE, f".venv/bin/python -m pip install --disable-pip-version-check -q {files}"]
+
+
+def detect_install(repo: Path) -> list[str]:
+    """Commands that install a fresh clone's dependencies into ``node_modules``
+    and ``.venv``, run in order. Empty when nothing needs installing (Maven,
+    Gradle and Go fetch dependencies during the build)."""
+    repo = Path(repo)
+    return _js_install(repo) + _py_install(repo)
+
+
 def detect(repo: Path) -> Detected:
-    return Detected(RUNNERS[detect_runner(repo)], detect_build(repo))
+    return Detected(RUNNERS[detect_runner(repo)], detect_build(repo), tuple(detect_install(repo)))

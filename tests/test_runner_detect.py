@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory.gates.runner import RUNNERS, detect, detect_build, detect_runner
+from factory.gates.runner import RUNNERS, detect, detect_build, detect_install, detect_runner
 
 
 def _write(repo: Path, files: dict[str, str]) -> Path:
@@ -58,3 +58,32 @@ def test_runner_commands_match_spec_table() -> None:
 def test_detect_combines(tmp_path: Path) -> None:
     detected = detect(_write(tmp_path, {"go.mod": "module x"}))
     assert detected.runner == "go" and detected.build == "go build ./..."
+
+
+PIP = ".venv/bin/python -m pip install --disable-pip-version-check -q"
+
+
+@pytest.mark.parametrize("files,install", [
+    ({"package.json": "{}", "pnpm-lock.yaml": "", "package-lock.json": ""}, ["pnpm install --frozen-lockfile"]),
+    ({"package.json": "{}", "yarn.lock": ""}, ["yarn install --frozen-lockfile"]),
+    ({"package.json": "{}", "bun.lockb": ""}, ["bun install --frozen-lockfile"]),
+    ({"package.json": "{}", "package-lock.json": ""}, ["npm ci --no-audit --no-fund"]),
+    ({"package.json": "{}"}, ["npm install --no-package-lock --no-audit --no-fund"]),
+    ({"package-lock.json": ""}, []),  # a lockfile without package.json is not a JS project
+    ({"pyproject.toml": "", "uv.lock": "", "requirements.txt": ""}, ["uv sync --frozen --all-extras"]),
+    ({"pyproject.toml": "", "poetry.lock": ""}, ["poetry install --no-interaction --all-extras"]),
+    ({"Pipfile": "", "Pipfile.lock": ""}, ["pipenv install --dev --deploy"]),
+    ({"requirements.txt": "", "requirements-dev.txt": ""},
+     ["python3 -m venv .venv", f"{PIP} -r requirements-dev.txt -r requirements.txt"]),
+    ({"pyproject.toml": "[project]\nname='x'"}, []),  # no lockfile, no requirements: nothing
+    ({"pom.xml": "<project/>"}, []),
+    ({"go.mod": "module x"}, []),
+    ({"build.gradle": ""}, []),
+])
+def test_detect_install(tmp_path: Path, files: dict[str, str], install: list[str]) -> None:
+    assert detect_install(_write(tmp_path, files)) == install
+
+
+def test_detect_install_full_stack_repo(tmp_path: Path) -> None:
+    repo = _write(tmp_path, {"package.json": "{}", "package-lock.json": "", "uv.lock": ""})
+    assert detect(repo).install == ("npm ci --no-audit --no-fund", "uv sync --frozen --all-extras")

@@ -12,6 +12,8 @@ from factory.events import read_events
 from factory.llm.cache import ResponseCache
 from factory.llm.client import (
     EMPTY_REMINDER,
+    MIN_MAX_TOKENS,
+    ContextTooLargeForProvider,
     RETRY_AFTER_MAX_S,
     ModelUnavailable,
     parse_retry_after,
@@ -493,3 +495,151 @@ def test_ping_reasoning_model_still_truncated_fails(tmp_path: Path) -> None:
     assert not result.ok
     assert "finish_reason=length at max_tokens 512" in result.detail
     assert len(router.requests) == 2
+
+
+# --- tokens_per_minute (§9.1) ------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def _tpm_client(tmp_path: Path, router: Router, clock: _Clock, tpm: int):
+    from factory.llm.client import LLMClient
+    from factory.llm.ratelimit import RateLimiter
+
+    providers = {
+        "main": {"base_url": "https://main.test/v1", "api_key_env": "TEST_MAIN_KEY",
+                 "requests_per_minute": 6000, "tokens_per_minute": tpm},
+    }
+    models = {"strong": {"provider": "main", "id": "vendor/large", "context": 8000, "max_tokens": 1000}}
+    config = make_config(tmp_path, providers=providers, models=models,
+                         default={"model": "strong", "fallbacks": []})
+    return LLMClient(config, transport=httpx.MockTransport(router), sleep=clock.sleep, clock=clock,
+                     limiter=RateLimiter(clock=clock, sleep=clock.sleep))
+
+
+def test_tpm_waits_for_prompt_plus_max_tokens(tmp_path: Path) -> None:
+    clock = _Clock()
+    router = Router(main_test=[ok(content="a", usage={"prompt_tokens": 900, "completion_tokens": 600})])
+    with _tpm_client(tmp_path, router, clock, tpm=2000) as client:
+        _chat(client)  # estimate ~1000 (max_tokens) fits; actual 1500 is recorded
+        assert clock.slept == []
+        _chat(client)  # 1500 used + 1000+ estimate > 2000: wait for the window
+    assert len(router.requests) == 2
+    assert clock.slept and clock.slept[-1] == pytest.approx(60.0, abs=0.1)
+    waits = [e.detail["rate_wait_ms"] for e in _events(tmp_path, "model_call")]
+    assert waits[0] == 0 and waits[1] == pytest.approx(60_000, abs=100)
+
+
+def test_tpm_counts_actual_usage_not_the_estimate(tmp_path: Path) -> None:
+    clock = _Clock()
+    router = Router(main_test=[ok(content="a", usage={"prompt_tokens": 10, "completion_tokens": 5})])
+    with _tpm_client(tmp_path, router, clock, tpm=2100) as client:
+        _chat(client)
+        _chat(client)  # 15 used + ~1000 estimate fits: no wait
+    assert max(clock.slept, default=0) < 1  # only the 10 ms rpm spacing
+
+
+def test_tpm_failed_request_counts_its_prompt_only(tmp_path: Path) -> None:
+    clock = _Clock()
+    long_prompt = [{"role": "user", "content": "x" * 2000}]  # ~500 tokens
+    router = Router(main_test=[status(400, text="bad request"), ok(content="a")])
+    with _tpm_client(tmp_path, router, clock, tpm=2000) as client:
+        with pytest.raises(ModelUnavailable):
+            _chat(client, messages=long_prompt)
+        _chat(client, messages=long_prompt)  # 500 (failed prompt) + 1500 estimate = 2000: fits
+    assert max(clock.slept, default=0) < 1  # only the 10 ms rpm spacing
+
+
+# --- max_tokens cap from tokens_per_minute (§9.1) ---------------------------
+
+
+def _cap_config(tmp_path: Path, tpm: int | None, max_tokens: int | None = None):
+    main = {"base_url": "https://main.test/v1", "api_key_env": "TEST_MAIN_KEY"}
+    if tpm is not None:
+        main["tokens_per_minute"] = tpm
+    strong = {"provider": "main", "id": "vendor/large", "context": 128000}
+    if max_tokens is not None:
+        strong["max_tokens"] = max_tokens
+    return make_config(
+        tmp_path,
+        providers={"main": main, "second": {"base_url": "https://second.test/v1", "api_key_env": "TEST_SECOND_KEY"}},
+        models={"strong": strong, "other": {"provider": "second", "id": "vendor2/x", "context": 8000}},
+    )
+
+
+def _prompt(tokens: int) -> list[dict[str, str]]:
+    return [{"role": "user", "content": "x" * (tokens * 4)}]  # 4 chars per estimated token
+
+
+def test_cap_fits_prompt_plus_max_tokens_in_tpm(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=8000), router) as client:
+        _chat(client, messages=_prompt(5000))  # default max_tokens 4096 > 8000 - 5000
+    assert router.bodies()[0]["max_tokens"] == 3000
+
+
+def test_no_tpm_no_cap(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None), router) as client:
+        _chat(client, messages=_prompt(30000))
+    assert router.bodies()[0]["max_tokens"] == 4096
+
+
+def test_cap_never_raises_max_tokens(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=8000, max_tokens=1000), router) as client:
+        _chat(client, messages=_prompt(100))
+    assert router.bodies()[0]["max_tokens"] == 1000
+
+
+def test_cap_down_to_the_minimum_is_still_sent(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=8000), router) as client:
+        _chat(client, messages=_prompt(8000 - MIN_MAX_TOKENS))
+    assert router.bodies()[0]["max_tokens"] == MIN_MAX_TOKENS
+
+
+def test_prompt_too_large_for_tpm_is_not_sent(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()], second_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=8000), router) as client:
+        with pytest.raises(ContextTooLargeForProvider) as info:
+            _chat(client, messages=_prompt(8000 - MIN_MAX_TOKENS + 1))
+    assert router.requests == []  # not sent, and no fallback tried: the caller trims and retries
+    exc = info.value
+    assert (exc.model, exc.provider, exc.tokens_per_minute, exc.needed) == ("strong", "main", 8000, MIN_MAX_TOKENS)
+    assert "Trim the context" in str(exc)
+    [event] = _events(tmp_path, "error")
+    assert event.model == "strong" and event.detail["reason"] == "context_too_large_for_provider"
+    assert event.detail["prompt_tokens"] == exc.prompt_tokens and event.task == "T1"
+
+
+def test_small_request_below_minimum_is_sent_if_it_fits(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=8000, max_tokens=256), router) as client:
+        _chat(client, messages=_prompt(7600))  # 400 left: enough for the 256 asked
+    assert router.bodies()[0]["max_tokens"] == 256
+
+
+def test_grown_max_tokens_respects_tpm(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content=None, finish_reason="length"), ok(content="done")])
+    with make_client(_cap_config(tmp_path, tpm=3000, max_tokens=1000), router) as client:
+        _chat(client, messages=_prompt(1500))  # doubling wants 2000; only 1500 fits
+    assert [b["max_tokens"] for b in router.bodies()] == [1000, 1500]
+
+
+def test_ping_reports_tpm_too_small(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content="OK")])
+    with make_client(_cap_config(tmp_path, tpm=100), router) as client:
+        result = client.ping("strong")
+    assert not result.ok and "tokens_per_minute" in result.detail and router.requests == []

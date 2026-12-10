@@ -196,6 +196,15 @@ def test_bad_standards_entries(entry: str) -> None:
         m.Commands(runner="pytest", standards=[entry])
 
 
+def test_install_is_code_owned_list() -> None:
+    commands = m.Commands(runner="pytest", install=["python3 -m venv .venv", ".venv/bin/python -m pip install -r requirements.txt"])
+    assert len(commands.install) == 2 and m.Commands(runner="go").install == []
+    with pytest.raises(ValidationError):
+        m.Commands(runner="pytest", install=[""])
+    with pytest.raises(ValidationError):  # the Mapper never sets install
+        m.MapperCommands(install=["npm ci"])
+
+
 def test_bad_ready_regex() -> None:
     with pytest.raises(ValidationError, match="regex"):
         m.Commands(runner="pytest", start_ready_regex="(unclosed")

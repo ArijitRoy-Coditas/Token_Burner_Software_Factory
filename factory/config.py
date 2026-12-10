@@ -28,6 +28,7 @@ class ProviderConfig(_Section):
     api_key_env: str | None = None
     requests_per_minute: Positive = 30
     max_concurrent: Positive = 1
+    tokens_per_minute: Positive | None = None  # optional; prompt + max_tokens must fit in the last 60 s (§9.1)
     scenario: ScenarioName | None = None  # type fake only: tests/fixtures/fake/<scenario>/ (§9.4)
 
     @model_validator(mode="after")

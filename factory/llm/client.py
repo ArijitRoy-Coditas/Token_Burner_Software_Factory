@@ -22,6 +22,12 @@ A separate reasoning field in the reply (``reasoning``, ``reasoning_content``,
 ``thinking``) is ignored: it is never content, never sent back in the history.
 - Every model failed: raise ``ModelUnavailable``.
 
+Provider ``tokens_per_minute`` (§9.1): ``max_tokens`` is capped so the estimated
+prompt + ``max_tokens`` fits the limit (never below MIN_MAX_TOKENS). If the prompt
+alone leaves less than that, nothing is sent: ``ContextTooLargeForProvider`` is
+raised at once (an ``error`` event, no fallback) so the agent loop can trim the
+context and call again.
+
 Every retry, fallback and answered request is an event in the run's
 events.jsonl. The API key is read per request with ``secrets.get`` and only
 ever placed in the Authorization header.
@@ -54,6 +60,7 @@ Message = dict[str, Any]
 Tools = list[dict[str, Any]] | None
 
 DEFAULT_MAX_TOKENS = 4096
+MIN_MAX_TOKENS = 512  # smallest max_tokens the tokens_per_minute cap leaves a request
 RATE_LIMIT_BACKOFF_S = (2, 4, 8, 16, 32)
 SERVER_BACKOFF_S = (2, 4, 8)
 JITTER_MAX_S = 1.0
@@ -80,6 +87,23 @@ class ModelUnavailable(Exception):
         super().__init__("all models unavailable: " + "; ".join(reasons))
         self.models = models
         self.reasons = reasons
+
+
+class ContextTooLargeForProvider(Exception):
+    """The prompt leaves too little of the provider's ``tokens_per_minute`` for a reply.
+    Not sent and not retried: the caller must trim the context and call again."""
+
+    def __init__(self, model: str, provider: str, prompt_tokens: int, tokens_per_minute: int, needed: int):
+        super().__init__(
+            f"model {model!r}: estimated prompt of {prompt_tokens} tokens leaves "
+            f"{tokens_per_minute - prompt_tokens} of provider {provider!r}'s tokens_per_minute "
+            f"{tokens_per_minute}; a reply needs at least {needed}. Trim the context and retry."
+        )
+        self.model = model
+        self.provider = provider
+        self.prompt_tokens = prompt_tokens
+        self.tokens_per_minute = tokens_per_minute
+        self.needed = needed
 
 
 @dataclass
@@ -287,6 +311,18 @@ def _parse_body(
 # --- client -----------------------------------------------------------------
 
 
+def _tokens_used(usage: dict[str, Any] | None, prompt_estimate: int, message: Message) -> tuple[int, int, bool]:
+    """(tokens_in, tokens_out, estimated): reported ``usage``, else 4-chars estimates."""
+    usage = usage or {}
+    tokens_in, tokens_out = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    estimated = not isinstance(tokens_in, int) or not isinstance(tokens_out, int)
+    if not isinstance(tokens_in, int):
+        tokens_in = prompt_estimate
+    if not isinstance(tokens_out, int):
+        tokens_out = estimate_completion_tokens(message)
+    return tokens_in, tokens_out, estimated
+
+
 class LLMClient:
     """OpenAI-compatible chat client over every provider in the config."""
 
@@ -352,6 +388,13 @@ class LLMClient:
         for i, name in enumerate(chain):
             try:
                 return self._call_model(name, messages, tools, call, max_tokens)
+            except ContextTooLargeForProvider as exc:
+                self._emit("error", call, name, {
+                    "reason": "context_too_large_for_provider", "provider": exc.provider,
+                    "prompt_tokens": exc.prompt_tokens, "tokens_per_minute": exc.tokens_per_minute,
+                    "needed": exc.needed, "error": str(exc),
+                })
+                raise
             except _ModelFailed as exc:
                 reasons.append(f"{name}: {exc}")
                 if i + 1 < len(chain):
@@ -378,7 +421,7 @@ class LLMClient:
             if reply.truncated_empty and (grown := self._grown_max_tokens(cfg, limit, messages, None)):
                 limit = grown
                 reply = self._attempt(model, cfg, messages, None, "ping", limit, PING_TIMEOUT_S)
-        except _Failure as exc:
+        except (_Failure, ContextTooLargeForProvider) as exc:
             return PingResult(model, False, str(exc), self._ms_since(start))
         content = reply.message.get("content") or ""
         if _PING_OK_RE.search(content):
@@ -452,12 +495,30 @@ class LLMClient:
         self._emit_retry(call, name, "length", 0.0, {"max_tokens": grown, "previous_max_tokens": limit})
         return grown
 
-    @staticmethod
-    def _grown_max_tokens(cfg: ModelConfig, limit: int, sent: list[Message], tools: Tools) -> int | None:
-        """Double ``limit``, capped by the context left after the prompt; None if it cannot grow."""
-        room = cfg.context - estimate_prompt_tokens(sent, tools)
+    def _grown_max_tokens(self, cfg: ModelConfig, limit: int, sent: list[Message], tools: Tools) -> int | None:
+        """Double ``limit``, capped by the context (and tokens_per_minute) left after the
+        prompt; None if it cannot grow."""
+        prompt = estimate_prompt_tokens(sent, tools)
+        room = cfg.context - prompt
+        tpm = self.config.providers[cfg.provider].tokens_per_minute
+        if tpm is not None:
+            room = min(room, tpm - prompt)
         grown = min(limit * 2, room)
         return grown if grown > limit else None
+
+    def _capped_max_tokens(self, name: str, cfg: ModelConfig, messages: list[Message], tools: Tools,
+                           limit: int) -> int:
+        """``limit`` capped so prompt + max_tokens fits the provider's tokens_per_minute.
+        Raises ContextTooLargeForProvider when the room left is below MIN_MAX_TOKENS
+        (or below ``limit``, if a request asks for less than that)."""
+        tpm = self.config.providers[cfg.provider].tokens_per_minute
+        if tpm is None:
+            return limit
+        prompt = estimate_prompt_tokens(messages, tools)
+        needed = min(MIN_MAX_TOKENS, limit)
+        if tpm - prompt < needed:
+            raise ContextTooLargeForProvider(name, cfg.provider, prompt, tpm, needed)
+        return min(limit, tpm - prompt)
 
     def _retry_wait(self, failure: _Failure, retries: dict[str, int]) -> float | None:
         """Seconds to wait before the next try, or None when retries are used up."""
@@ -483,6 +544,8 @@ class LLMClient:
         timeout: float | None,
     ) -> _Reply:
         provider = self.config.providers[cfg.provider]
+        limit = max_tokens or cfg.max_tokens or DEFAULT_MAX_TOKENS
+        max_tokens = self._capped_max_tokens(name, cfg, messages, tools, limit)
         if provider.type == "fake":
             start = self._clock()
             message, usage = self._fakes[cfg.provider].reply(role, messages, tools)
@@ -491,7 +554,7 @@ class LLMClient:
             "model": cfg.id,
             "messages": messages,
             "temperature": temperature_for(role),
-            "max_tokens": max_tokens or cfg.max_tokens or DEFAULT_MAX_TOKENS,
+            "max_tokens": max_tokens,
         }
         if tools:
             payload["tools"] = tools
@@ -504,40 +567,44 @@ class LLMClient:
             key = secrets.get(provider.api_key_env)
         except secrets.SecretNotSet as exc:
             raise _Failure("client", f"API key not set ({provider.api_key_env})") from exc
-        limiter = self._limits.for_provider(name, provider.requests_per_minute, provider.max_concurrent)
+        limiter = self._limits.for_provider(
+            name, provider.requests_per_minute, provider.max_concurrent, provider.tokens_per_minute
+        )
         url = provider.base_url.rstrip("/") + "/chat/completions"
-        with limiter.acquire() as waited:
-            start = self._clock()
+        prompt_tokens = estimate_prompt_tokens(payload["messages"], payload.get("tools"))
+        with limiter.acquire(prompt_tokens + payload["max_tokens"]) as permit:
+            used = prompt_tokens  # a failed request counts its prompt only
             try:
-                response = self._http.post(
-                    url,
-                    json=payload,
-                    headers={"Authorization": f"Bearer {key}"},
-                    timeout=timeout or REQUEST_TIMEOUT_S,
-                )
-            except httpx.TimeoutException as exc:
-                raise _Failure("server", f"timeout: {type(exc).__name__}") from exc
-            except httpx.TransportError as exc:
-                raise _Failure("server", f"connection error: {type(exc).__name__}") from exc
-            duration_ms = self._ms_since(start)
-        retry_after = parse_retry_after(response.headers.get("Retry-After"))
-        if not response.is_success:
-            raise _classify_status(response.status_code, response.text, retry_after)
-        message, usage, finish_reason = _parse_body(response, retry_after)
-        return _Reply(message, usage, duration_ms, int(waited * 1000), finish_reason)
+                start = self._clock()
+                try:
+                    response = self._http.post(
+                        url,
+                        json=payload,
+                        headers={"Authorization": f"Bearer {key}"},
+                        timeout=timeout or REQUEST_TIMEOUT_S,
+                    )
+                except httpx.TimeoutException as exc:
+                    raise _Failure("server", f"timeout: {type(exc).__name__}") from exc
+                except httpx.TransportError as exc:
+                    raise _Failure("server", f"connection error: {type(exc).__name__}") from exc
+                duration_ms = self._ms_since(start)
+                retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                if not response.is_success:
+                    raise _classify_status(response.status_code, response.text, retry_after)
+                message, usage, finish_reason = _parse_body(response, retry_after)
+                used = sum(_tokens_used(usage, prompt_tokens, message)[:2])
+            finally:
+                permit.record(used)
+        return _Reply(message, usage, duration_ms, int(permit.waited * 1000), finish_reason)
 
     # -- accounting, cache, events ----------------------------------------------
 
     def _account(
         self, name: str, cfg: ModelConfig, sent: list[Message], tools: Tools, reply: _Reply, call: _Call
     ) -> ChatResponse:
-        usage = reply.usage or {}
-        tokens_in, tokens_out = usage.get("prompt_tokens"), usage.get("completion_tokens")
-        estimated = not isinstance(tokens_in, int) or not isinstance(tokens_out, int)
-        if not isinstance(tokens_in, int):
-            tokens_in = estimate_prompt_tokens(sent, tools)
-        if not isinstance(tokens_out, int):
-            tokens_out = estimate_completion_tokens(reply.message)
+        tokens_in, tokens_out, estimated = _tokens_used(
+            reply.usage, estimate_prompt_tokens(sent, tools), reply.message
+        )
         cost = cost_usd(cfg, tokens_in, tokens_out)
         call.spent_in += tokens_in
         call.spent_out += tokens_out

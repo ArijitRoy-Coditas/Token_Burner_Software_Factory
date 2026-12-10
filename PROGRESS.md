@@ -4,12 +4,13 @@
 - M0 skeleton, config, contracts, secrets — tag m0-done
 - M1 model client, rate limiter, retries/fallback, cache, FakeLLM, doctor — tag m1-done
   - includes reasoning-model handling (Groq gpt-oss-120b) and strict doctor ping
-- Decisions beyond SPEC are recorded in SPEC.md §23.1 (M0) and §23.2 (M1)
+- Pre-M2: dependency install step (factory/install.py, doctor runs it), tokens_per_minute window, max_tokens capped to fit tokens_per_minute (min 512) with ContextTooLargeForProvider for the agent loop to trim and retry (SPEC §9.1, §23.3)
+- Decisions beyond SPEC are recorded in SPEC.md §23.1 (M0), §23.2 (M1) and §23.3 (pre-M2 items)
 
 ## Pending small items (do before or during M2)
-- [ ] Dependency install step: commands.json `install` from lockfiles, run once per run on the factory clone by orchestrator code, node_modules/.venv symlinked into worktrees, shared package caches under <home>/caches via sandbox/env.py. Update SPEC §6.2, §10.3, §11.6, §12 + tests. (Tick if already done.)
-- [ ] rg fallback: tools/search.py falls back to `git grep -n -I -E` when rg is missing.
-- [ ] Rate limiter: add tokens_per_minute per provider (Groq free = 8K TPM).
+- [x] Dependency install step: commands.json `install` from lockfiles, run once per run on the factory clone by orchestrator code, node_modules/.venv symlinked into worktrees, shared package caches under <home>/caches via sandbox/env.py. Update SPEC §6.2, §10.3, §11.6, §12 + tests. Done: factory/install.py, detect_install, doctor runs it; orchestrator wiring in M4 (SPEC §10.5, §23.3).
+- [ ] rg fallback: tools/search.py falls back to `git grep -n -I -E` when rg is missing. (Skipped: rg is installed.)
+- [x] Rate limiter: add tokens_per_minute per provider (Groq free = 8K TPM). Done: TokenWindow in llm/ratelimit.py (SPEC §7, §9.1, §23.3).
 
 ## Next
 - M2 tools, sandbox, native agent loop (prompt in BUILD_PLAN.md), on Opus.

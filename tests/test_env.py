@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from factory.sandbox.commands import execute
-from factory.sandbox.env import scrubbed_env
+from factory.sandbox.env import CACHE_DIRS, scrubbed_env
 
 SOURCE = {
     "PATH": "/usr/bin:/bin",
@@ -62,3 +62,32 @@ def test_execute_reports_missing_command_and_timeout(tmp_path: Path) -> None:
 def test_execute_keeps_the_tail(tmp_path: Path) -> None:
     result = execute(f"{sys.executable} -c 'print(*range(50), sep=chr(10))'", tmp_path, {}, timeout=30, max_lines=3)
     assert result.output.splitlines() == ["47", "48", "49"]
+
+
+def test_package_caches_are_shared_under_caches_dir(tmp_path: Path) -> None:
+    caches = tmp_path / "home" / "caches"
+    env = scrubbed_env(tmp_path / "sandbox_home", source=SOURCE, caches=caches)
+    assert caches.is_dir()
+    for name in CACHE_DIRS:
+        assert Path(env[name]).parent in (caches, caches / "go"), name
+    assert env["npm_config_cache"] == str(caches / "npm") and env["UV_CACHE_DIR"] == str(caches / "uv")
+    assert env["MAVEN_OPTS"] == f"-Dmaven.repo.local={caches / 'maven'}"
+    assert env["POETRY_VIRTUALENVS_IN_PROJECT"] == "true"
+    assert "sk-main-secret-value-123" not in env.values()
+
+
+def test_workdir_tools_come_first_on_path(tmp_path: Path) -> None:
+    work = tmp_path / "wt"
+    (work / ".venv" / "bin").mkdir(parents=True)
+    (work / "node_modules" / ".bin").mkdir(parents=True)
+    (work / "src").mkdir()
+    env = scrubbed_env(tmp_path / "home", source=SOURCE, workdir=work)
+    assert env["PATH"].split(":") == [str(work / ".venv" / "bin"), str(work / "node_modules" / ".bin"), "/usr/bin", "/bin"]
+    assert env["VIRTUAL_ENV"] == str(work / ".venv")
+    assert env["PYTHONPATH"] == f"{work / 'src'}:{work}"  # worktree code wins over an editable install
+
+
+def test_workdir_without_installs_changes_nothing(tmp_path: Path) -> None:
+    (tmp_path / "wt").mkdir()
+    env = scrubbed_env(tmp_path / "home", source=SOURCE, workdir=tmp_path / "wt")
+    assert env["PATH"] == "/usr/bin:/bin" and "VIRTUAL_ENV" not in env and "PYTHONPATH" not in env

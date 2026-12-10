@@ -126,8 +126,9 @@ def _git_repo(path: Path, files: dict[str, str]) -> Path:
     return path
 
 
-def _use(monkeypatch: pytest.MonkeyPatch, build: str | None, test: str | None, junit: str | None = None) -> None:
-    detected = Detected(RunnerCommands("pytest", test, None, junit_glob=junit), build)
+def _use(monkeypatch: pytest.MonkeyPatch, build: str | None, test: str | None, junit: str | None = None,
+         install: tuple[str, ...] = ()) -> None:
+    detected = Detected(RunnerCommands("pytest", test, None, junit_glob=junit), build, install)
     monkeypatch.setattr(preflight, "detect", lambda repo: detected)
 
 
@@ -140,8 +141,43 @@ def test_repo_smoke_runs_in_a_throwaway_clone(tmp_path: Path, monkeypatch: pytes
     write = f"{PY} -c \"open('built.txt','w').write('x')\""
     _use(monkeypatch, build=write, test=f"{PY} -c \"import os; assert os.path.exists('a.txt')\"")
     checks = check_repo(FactoryConfig.model_validate(_fake_raw(tmp_path)), repo)
-    assert _status(checks) == {"repo": "ok", "repo runner": "ok", "repo build": "ok", "repo tests": "ok"}
+    assert _status(checks) == {"repo": "ok", "repo runner": "ok", "repo install": "skip",
+                               "repo build": "ok", "repo tests": "ok"}
     assert not (repo / "built.txt").exists() and not (repo / ".factory").exists()  # source untouched
+
+
+def test_repo_install_runs_before_build_with_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _git_repo(tmp_path / "src", {"a.txt": "a"})
+    # "install" a fake venv tool and record the cache env; the build then finds the tool on PATH
+    tool = ".venv/bin/hello"
+    install = (
+        f"{PY} -c \"import os; os.makedirs('.venv/bin'); open('{tool}','w').write('#!/bin/sh\\necho hi\\n'); os.chmod('{tool}', 0o755)\"",
+        f"{PY} -c \"import os; open('cache.txt','w').write(os.environ['npm_config_cache'])\"",
+    )
+    _use(monkeypatch, build="hello", test=f"{PY} -c pass", install=install)
+    config = FactoryConfig.model_validate(_fake_raw(tmp_path))
+    seen: dict[str, str] = {}
+    real_build_check = preflight._build_check
+
+    def spy(detected, run):  # type: ignore[no-untyped-def]
+        seen["cache"] = run(f"{PY} -c \"print(open('cache.txt').read())\"").output.strip()
+        return real_build_check(detected, run)
+
+    monkeypatch.setattr(preflight, "_build_check", spy)
+    checks = check_repo(config, repo)
+    assert _status(checks)["repo install"] == "ok" and _status(checks)["repo build"] == "ok", checks
+    assert seen["cache"] == str(config.home_path() / "caches" / "npm")
+
+
+def test_repo_install_failure_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _git_repo(tmp_path / "src", {"a.txt": "a"})
+    marker = tmp_path / "second-ran"
+    install = (f"{PY} -c \"raise SystemExit('no network')\"", f"touch {marker}")
+    _use(monkeypatch, build=None, test=f"{PY} -c pass", install=install)
+    checks = check_repo(FactoryConfig.model_validate(_fake_raw(tmp_path)), repo)
+    check = next(c for c in checks if c.name == "repo install")
+    assert check.status == "fail" and "no network" in check.detail and not passed(checks)
+    assert not marker.exists()  # stops at the first failing command
 
 
 def test_repo_build_failure_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,7 +208,8 @@ def test_broken_test_command_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_generic_repo_warns_without_test_command(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "src", {"README.md": "hi"})
     checks = check_repo(FactoryConfig.model_validate(_fake_raw(tmp_path)), repo)
-    assert _status(checks) == {"repo": "ok", "repo runner": "warn", "repo build": "skip", "repo tests": "warn"}
+    assert _status(checks) == {"repo": "ok", "repo runner": "warn", "repo install": "skip",
+                               "repo build": "skip", "repo tests": "warn"}
     assert passed(checks)
 
 

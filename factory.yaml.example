@@ -9,6 +9,7 @@ providers:                       # any OpenAI-compatible endpoint
     api_key_env: FACTORY_MAIN_KEY        # key read from env, never written in this file
     requests_per_minute: 30
     max_concurrent: 2
+    tokens_per_minute: 8000      # optional (e.g. Groq free tier); omit for no token limit
   second:
     base_url: https://api.other.com/v1
     api_key_env: FACTORY_SECOND_KEY

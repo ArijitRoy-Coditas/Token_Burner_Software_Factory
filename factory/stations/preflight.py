@@ -5,9 +5,10 @@
   optional ones (gitleaks, opencode, Playwright browsers).
 - AC-1.4: GitHub token check; the GitHub adapter comes in M10, so an enabled
   GitHub config fails here until then instead of passing unchecked.
-- AC-1.5 (``--repo``): detect runner and build by heuristics (no agent), then run
-  build and test once in a throwaway ``git clone --local``; the source repo is
-  never touched and nothing is stored.
+- AC-1.5 (``--repo``): detect runner, install and build by heuristics (no
+  agent), then run install, build and test once in a throwaway ``git clone
+  --local``; the source repo is never touched and nothing is stored (package
+  caches under ``<factory_home>/caches`` warm up for runs).
 
 A check is ``ok``, ``warn`` (reported, not a failure), ``skip`` or ``fail``.
 Doctor passes only when no check fails.
@@ -26,6 +27,7 @@ from typing import Literal
 from factory import secrets
 from factory.config import FactoryConfig
 from factory.gates.runner import Detected, detect
+from factory.install import install_dependencies
 from factory.llm.client import LLMClient
 from factory.sandbox.commands import CommandResult, execute, tail
 from factory.sandbox.env import scrubbed_env
@@ -146,6 +148,18 @@ def _tests_ran(detected: Detected, clone: Path, result: CommandResult) -> bool:
     return False
 
 
+def _install_check(detected: Detected, clone: Path, env: dict[str, str], config: FactoryConfig) -> Check:
+    if not detected.install:
+        return Check("repo install", "skip", "no lockfile or requirements file: nothing to install")
+    limits = config.limits
+    result = install_dependencies(clone, list(detected.install), env,
+                                  limits.command_timeout_seconds, limits.tool_output_max_lines)
+    failed = result.failed
+    if failed is None:
+        return Check("repo install", "ok", "; ".join(f"`{c}`" for c in detected.install) + ": exit 0")
+    return Check("repo install", "fail", _failure_detail(failed))
+
+
 def _build_check(detected: Detected, run: Callable[[str], CommandResult]) -> Check:
     if not detected.build:
         return Check("repo build", "skip", "no build step detected")
@@ -178,6 +192,7 @@ def check_repo(config: FactoryConfig, repo: Path) -> list[Check]:
     if not (repo / ".git").exists():
         return [Check("repo", "fail", f"{repo}: not a git repository")]
     sandbox_home = config.home_path() / "sandbox_home"
+    caches = config.home_path() / "caches"
     timeout = config.limits.command_timeout_seconds
     with tempfile.TemporaryDirectory(prefix="factory-doctor-") as tmp:
         clone = Path(tmp) / "repo"
@@ -185,7 +200,8 @@ def check_repo(config: FactoryConfig, repo: Path) -> list[Check]:
         if not cloned.ok:
             return [Check("repo", "fail", _failure_detail(cloned))]
         detected = detect(clone)
-        env = scrubbed_env(sandbox_home, extra=detected.commands.env)
+        install = _install_check(detected, clone, scrubbed_env(sandbox_home, caches=caches), config)
+        env = scrubbed_env(sandbox_home, extra=detected.commands.env, caches=caches, workdir=clone)
         (clone / ".factory").mkdir(exist_ok=True)
 
         def run(command: str) -> CommandResult:
@@ -195,6 +211,7 @@ def check_repo(config: FactoryConfig, repo: Path) -> list[Check]:
         checks = [
             Check("repo", "ok", f"{repo} (smoke check in a throwaway clone)"),
             Check("repo runner", runner_status, detected.runner),
+            install,
             _build_check(detected, run),
             _test_check(detected, clone, run),
         ]

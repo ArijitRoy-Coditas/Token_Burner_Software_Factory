@@ -168,8 +168,10 @@ ReadyRegex = Annotated[str | None, AfterValidator(_check_regex)]
 
 
 class Commands(Contract):
-    """commands.json. The runner adapter owns ``test``/``test_single`` for known runners."""
+    """commands.json. The runner adapter owns ``test``/``test_single`` for known runners;
+    code owns ``install`` (from lockfiles, run in order once per run, §10.5)."""
 
+    install: list[NonEmpty] = []
     build: str | None = None
     test: str | None = None
     test_single: TestSingleCommand = None
