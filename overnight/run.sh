@@ -98,7 +98,7 @@ run_phase() {
     out="$LOGS/$m-$phase-$tries.json"; err="$LOGS/$m-$phase-$tries.err"
     status "$m $phase: start (try $tries, model $model)"
     if claude -p "$(prompt_for "$m" "$phase")" \
-        --model "$model" --permission-mode acceptEdits \
+        --model "$model" --effort high --permission-mode acceptEdits \
         --allowedTools "${ALLOWED[@]}" --disallowedTools "${DENIED[@]}" \
         --max-turns 300 --output-format json >"$out" 2>"$err" \
        && ! grep -q '"is_error": *true' "$out"; then
