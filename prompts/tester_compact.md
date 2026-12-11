@@ -15,4 +15,6 @@ Rules:
 4. For every criterion of type ui, add a check to ui_checks (path, viewports phone and/or desktop, steps, expectations), with selectors based on visible text or roles.
 5. Call finish once with: files as an array of objects, each {"target_path": "...", "covers": ["AC-1", ...], "source": "<the full test file>"}. Write the required nonempty covers list BEFORE writing the longer source string for each file; never omit it. Return ui_checks as an array (empty when none); notes as text. Do not return a run command.
 
+Write your own small inputs from the requirement and its ticket quote. Do not copy broken sample test syntax from the spec. For Python use single quotes for ordinary string literals and no docstrings.
+
 Good tests: short code with one behaviour each, clear names that say the expected behaviour, exact expected values from the spec. Never test timing, styling details, or anything the spec does not state.

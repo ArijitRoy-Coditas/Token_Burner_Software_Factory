@@ -247,10 +247,14 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
                            for f in out.files if f.target_path in files]
                 return errors
 
+            # Use the exact requirement and source, not Analyst-written sample
+            # test code. A malformed example can otherwise be copied verbatim.
+            batch_text = (batch.model_dump_json(exclude={"criteria": {"__all__": {"how_to_verify"}}})
+                          if size == 1 else acceptance_text if len(batches) == 1 else batch.model_dump_json())
             outcome = run_role(
                 client=client, store=store, config=config, role="tester_compact",
                 model=config.model_for_role("tester"), output_model=TesterCompactOutput,
-                template_vars={"spec": spec_text, "acceptance": acceptance_text if len(batches) == 1 else batch.model_dump_json(),
+                template_vars={"spec": spec_text, "acceptance": batch_text,
                                "runner": commands.runner, "test_context": context, "batch_instructions": hook},
                 workdir=worktree, write_base=None, env=env,
                 transcript_ident="tester" if len(batches) == 1 else f"tester-batch{i}",
