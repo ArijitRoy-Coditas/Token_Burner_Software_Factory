@@ -1,17 +1,23 @@
-"""Test runner adapters (SPEC §11.6): detection and commands.
+"""Test runner adapters (SPEC §11.6): detection, commands, running and parsing.
 
-M1 holds only what `factory doctor --repo` needs (AC-1.5): detect the runner,
-build and install commands by heuristics, with no agent. JUnit parsing and the
-gate runners come in M3.
+Detection and the command table (M1) feed `factory doctor --repo` (AC-1.5).
+M3 adds: writing the adapter's ``test``/``test_single`` into commands.json,
+running build/lint/test through the sandbox, parsing JUnit XML / ``go -json`` /
+jest JSON to ``classname::name`` test ids, a generic failure-count fallback, and
+recording ``baseline.json`` (§11.2) for the ratchet.
 """
 
 import json
 import re
+import time
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from factory.models import Runner
+from factory.models import Baseline, Commands, Runner
+from factory.sandbox.commands import execute, tail
 
 JUNIT_DIR = ".factory"
 
@@ -187,3 +193,351 @@ def detect_install(repo: Path) -> list[str]:
 
 def detect(repo: Path) -> Detected:
     return Detected(RUNNERS[detect_runner(repo)], detect_build(repo), tuple(detect_install(repo)))
+
+
+# --- adapter writes test commands into commands.json (§11.6) --------------
+# "These commands are written into commands.json.test by the adapter (the Mapper
+# never overrides them)." Only the generic runner keeps the Mapper's values.
+
+
+def write_test_commands(commands: Commands) -> Commands:
+    """Return a copy of ``commands`` with ``test``/``test_single`` set from the
+    runner adapter. The generic runner keeps whatever the Mapper supplied."""
+    adapter = RUNNERS[commands.runner]
+    if adapter.runner == "generic":
+        return commands.model_copy()
+    return commands.model_copy(update={"test": adapter.test, "test_single": adapter.test_single})
+
+
+# --- running a project's commands and parsing results ---------------------
+
+
+@dataclass(frozen=True)
+class RunEnv:
+    """Where and how to run a project's build/lint/test commands."""
+
+    workdir: Path
+    env: Mapping[str, str]
+    timeout_s: float = 600.0
+    max_lines: int = 200
+
+
+@dataclass
+class CmdOutcome:
+    """A build or lint run. ``ran`` is False when no command is defined."""
+
+    ran: bool
+    exit_code: int | None = None
+    output_tail: str = ""
+    duration_s: float = 0.0
+    timed_out: bool = False
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.ran and self.exit_code == 0
+
+
+@dataclass
+class LintOutcome(CmdOutcome):
+    error_count: int | None = None  # parsed error count, else None (use exit code)
+
+
+@dataclass
+class TestOutcome:
+    """Results of the full test suite. ``parsed`` means per-test ids are available
+    (every runner but ``generic``); otherwise only ``failure_count``/``exit_code``
+    drive the ratchet."""
+
+    ran: bool
+    parsed: bool = False
+    passing: set[str] = field(default_factory=set)
+    failing: set[str] = field(default_factory=set)
+    skipped: set[str] = field(default_factory=set)
+    rerun_args: dict[str, str] = field(default_factory=dict)  # test id -> test_single arg
+    failure_count: int | None = None  # generic runner
+    exit_code: int | None = None
+    output_tail: str = ""
+    duration_s: float = 0.0
+    timed_out: bool = False
+
+    @property
+    def all_ids(self) -> set[str]:
+        return self.passing | self.failing | self.skipped
+
+
+_FULL_OUTPUT_LINES = 1_000_000  # effectively untruncated, for JSON/count parsing
+
+
+def _elapsed(start: float, end: float) -> float:
+    return round(max(0.0, end - start), 3)
+
+
+def run_build(commands: Commands, renv: RunEnv) -> CmdOutcome:
+    if not commands.build:
+        return CmdOutcome(ran=False)
+    return _run_simple(commands.build, renv)
+
+
+def _run_simple(command: str, renv: RunEnv) -> CmdOutcome:
+
+    start = time.monotonic()
+    result = execute(command, renv.workdir, renv.env, renv.timeout_s, renv.max_lines)
+    return CmdOutcome(
+        ran=True, exit_code=result.exit_code, output_tail=result.output,
+        duration_s=_elapsed(start, time.monotonic()), timed_out=result.timed_out,
+        error=result.error,
+    )
+
+
+# eslint "✖ 7 problems (3 errors, 4 warnings)"; ruff "Found 5 errors"; flake8 has no
+# summary line, so it stays unparsable and the exit-code ratchet is used instead.
+_LINT_COUNT_RES = (
+    re.compile(r"\((\d+)\s+errors?\b"),
+    re.compile(r"\bFound\s+(\d+)\s+errors?\b"),
+    re.compile(r"(\d+)\s+errors?\b"),
+)
+
+
+def parse_lint_errors(output: str) -> int | None:
+    """Error count from a linter's output, or None when it can't be parsed."""
+    for pattern in _LINT_COUNT_RES:
+        match = pattern.search(output)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def run_lint(commands: Commands, renv: RunEnv) -> LintOutcome:
+    if not commands.lint:
+        return LintOutcome(ran=False)
+    base = _run_simple(commands.lint, renv)
+    return LintOutcome(
+        ran=True, exit_code=base.exit_code, output_tail=base.output_tail,
+        duration_s=base.duration_s, timed_out=base.timed_out, error=base.error,
+        error_count=parse_lint_errors(base.output_tail),
+    )
+
+
+def _junit_files(workdir: Path, adapter: RunnerCommands) -> list[Path]:
+    if not adapter.junit_glob:
+        return []
+    return sorted(p for p in workdir.glob(adapter.junit_glob) if p.is_file())
+
+
+def _clean_junit(workdir: Path, adapter: RunnerCommands) -> None:
+    """Delete stale JUnit files so a run never parses previous results (§11.6)."""
+    for path in _junit_files(workdir, adapter):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _runnable_arg(classname: str, name: str, file_attr: str | None, runner: Runner) -> str:
+    """Best-effort ``test_single`` arg to re-run one test (flaky re-run, §11.2)."""
+    if runner in ("jest", "vitest") and file_attr:
+        return file_attr
+    if runner == "pytest":
+        if file_attr:
+            return f"{file_attr}::{name}"
+        return f"{classname.replace('.', '/')}.py::{name}" if classname else name
+    if runner == "go":
+        return name
+    if runner in ("maven", "gradle"):
+        return f"{classname}#{name}" if classname else name
+    return file_attr or name
+
+
+def parse_junit_text(text: str, runner: Runner = "generic") -> tuple[set[str], set[str], set[str], dict[str, str]]:
+    """Parse one JUnit XML document into (passing, failing, skipped, rerun_args)."""
+    passing: set[str] = set()
+    failing: set[str] = set()
+    skipped: set[str] = set()
+    rerun: dict[str, str] = {}
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return passing, failing, skipped, rerun
+    for tc in root.iter("testcase"):
+        classname = tc.get("classname", "") or ""
+        name = tc.get("name", "") or ""
+        file_attr = tc.get("file")
+        tid = f"{classname}::{name}" if classname else (f"{file_attr}::{name}" if file_attr else f"::{name}")
+        tags = {child.tag for child in tc}
+        if {"failure", "error"} & tags:
+            failing.add(tid)
+        elif "skipped" in tags:
+            skipped.add(tid)
+        else:
+            passing.add(tid)
+        rerun[tid] = _runnable_arg(classname, name, file_attr, runner)
+    return passing, failing, skipped, rerun
+
+
+def parse_go_json(stdout: str) -> tuple[set[str], set[str], set[str], dict[str, str]]:
+    """Parse ``go test -json`` output into per-test results (``package::Test``)."""
+    status: dict[str, str] = {}
+    rerun: dict[str, str] = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        test, action = event.get("Test"), event.get("Action")
+        if not test or action not in ("pass", "fail", "skip"):
+            continue
+        tid = f"{event.get('Package', '')}::{test}"
+        status[tid] = action
+        rerun[tid] = test
+    passing = {t for t, a in status.items() if a == "pass"}
+    failing = {t for t, a in status.items() if a == "fail"}
+    skipped = {t for t, a in status.items() if a == "skip"}
+    return passing, failing, skipped, rerun
+
+
+# Generic runner: failures parsed from output (pytest/jest/mocha style summaries).
+_FAILURE_COUNT_RES = (
+    re.compile(r"(\d+)\s+failed\b"),
+    re.compile(r"(\d+)\s+failing\b"),
+    re.compile(r"(\d+)\s+failures?\b"),
+    re.compile(r"Tests?:.*?(\d+)\s+failed", re.IGNORECASE),
+)
+
+
+def parse_failure_count(output: str) -> int | None:
+    for pattern in _FAILURE_COUNT_RES:
+        match = pattern.search(output)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _merge_results(parts: list[tuple[set[str], set[str], set[str], dict[str, str]]]):
+    passing: set[str] = set()
+    failing: set[str] = set()
+    skipped: set[str] = set()
+    rerun: dict[str, str] = {}
+    for p, f, s, r in parts:
+        passing |= p
+        failing |= f
+        skipped |= s
+        rerun.update(r)
+    passing -= failing  # a test that failed in any shard is not passing
+    skipped -= failing
+    skipped -= passing
+    return passing, failing, skipped, rerun
+
+
+def run_tests(commands: Commands, renv: RunEnv) -> TestOutcome:
+    """Run the full suite and parse it to per-test ids (or counts for generic)."""
+
+    adapter = RUNNERS[commands.runner]
+    command = commands.test
+    if not command:
+        return TestOutcome(ran=False)
+    _clean_junit(renv.workdir, adapter)
+    run_env = dict(renv.env)
+    run_env.update(adapter.env)
+    start = time.monotonic()
+    result = execute(command, renv.workdir, run_env, renv.timeout_s, _FULL_OUTPUT_LINES)
+    duration = _elapsed(start, time.monotonic())
+    display_tail = tail(result.output, renv.max_lines)
+    base = dict(
+        ran=True, exit_code=result.exit_code, output_tail=display_tail,
+        duration_s=duration, timed_out=result.timed_out,
+    )
+    if commands.runner == "go":
+        p, f, s, r = parse_go_json(result.output)
+        return TestOutcome(parsed=True, passing=p, failing=f, skipped=s, rerun_args=r, **base)
+    if commands.runner == "generic":
+        return TestOutcome(parsed=False, failure_count=parse_failure_count(result.output), **base)
+    # JUnit runners: results come from the XML files, not stdout.
+    files = _junit_files(renv.workdir, adapter)
+    if not files and commands.runner == "jest":
+        files = _jest_json_fallback(commands, renv, run_env)
+    parts = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parts.append(
+            _parse_jest_json(text, commands.runner) if path.suffix == ".json"
+            else parse_junit_text(text, commands.runner)
+        )
+    if not parts:  # the runner produced no results we can read: fall back to counts
+        return TestOutcome(parsed=False, failure_count=parse_failure_count(result.output), **base)
+    p, f, s, r = _merge_results(parts)
+    return TestOutcome(parsed=True, passing=p, failing=f, skipped=s, rerun_args=r, **base)
+
+
+def _jest_json_fallback(commands: Commands, renv: RunEnv, run_env: dict[str, str]) -> list[Path]:
+    """jest-junit missing: re-run with ``--json --outputFile`` and parse that (§11.6)."""
+    out = renv.workdir / JUNIT_DIR / "jest.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    command = "npx jest --ci --json --outputFile=.factory/jest.json"
+    execute(command, renv.workdir, run_env, renv.timeout_s, _FULL_OUTPUT_LINES)
+    return [out] if out.is_file() else []
+
+
+def _parse_jest_json(text: str, runner: Runner) -> tuple[set[str], set[str], set[str], dict[str, str]]:
+    passing: set[str] = set()
+    failing: set[str] = set()
+    skipped: set[str] = set()
+    rerun: dict[str, str] = {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return passing, failing, skipped, rerun
+    for suite in data.get("testResults", []):
+        file_attr = suite.get("name")
+        for case in suite.get("assertionResults", []):
+            title = case.get("fullName") or case.get("title") or ""
+            tid = f"{file_attr}::{title}" if file_attr else f"::{title}"
+            status = case.get("status")
+            if status == "passed":
+                passing.add(tid)
+            elif status in ("pending", "skipped", "todo"):
+                skipped.add(tid)
+            else:
+                failing.add(tid)
+            rerun[tid] = file_attr or title
+    return passing, failing, skipped, rerun
+
+
+def run_test_single(commands: Commands, renv: RunEnv, arg: str) -> bool:
+    """Run one test via ``test_single``. True if it passed (exit 0)."""
+    template = commands.test_single
+    if not template:
+        return False
+    command = template.replace("{path}", arg)
+    result = execute(command, renv.workdir, {**renv.env, **RUNNERS[commands.runner].env},
+                     renv.timeout_s, renv.max_lines)
+    return result.exit_code == 0
+
+
+# --- baseline recording (§11.2), reusable by the baseline station ---------
+
+
+def record_baseline(commands: Commands, renv: RunEnv) -> Baseline:
+    """Run build, lint and the full suite on the factory clone and record what
+    works, so the ratchet (§11.2) can allow a red baseline."""
+    build = run_build(commands, renv)
+    lint = run_lint(commands, renv)
+    tests = run_tests(commands, renv)
+    return Baseline(
+        runner=commands.runner,
+        build_passed=None if not build.ran else build.ok,
+        build_exit_code=build.exit_code,
+        lint_error_count=lint.error_count,
+        lint_exit_code=lint.exit_code if lint.ran else None,
+        passing_tests=sorted(tests.passing),
+        all_tests=sorted(tests.all_ids),
+        test_parsed=tests.parsed,
+        test_failure_count=tests.failure_count,
+        test_exit_code=tests.exit_code,
+    )

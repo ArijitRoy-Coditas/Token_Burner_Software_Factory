@@ -671,6 +671,30 @@ class GateResult(Contract):
     feedback_for_builder: str = ""
 
 
+class Baseline(Contract):
+    """baseline.json (§11.2): what works before any change, so the gate can be a
+    ratchet rather than demand all-green. Recorded once by the baseline station.
+
+    ``passing_tests`` drives the subset rule; ``all_tests`` (every id seen, not
+    just the green ones) lets the ratchet tell which tests a task *added* from
+    ones that were already red at baseline. ``lint_error_count`` is used when the
+    linter output is parsable, otherwise ``lint_exit_code`` (§11.2 lint rule).
+    The generic runner has no per-test ids, so it records ``test_failure_count``
+    (failures parsed from output) and falls back to ``test_exit_code``.
+    """
+
+    runner: Runner
+    build_passed: bool | None = None  # None = no build command defined
+    build_exit_code: int | None = None
+    lint_error_count: int | None = None
+    lint_exit_code: int | None = None
+    passing_tests: list[str] = []
+    all_tests: list[str] = []
+    test_parsed: bool = False  # per-test ids were available (not the generic runner)
+    test_failure_count: int | None = None
+    test_exit_code: int | None = None
+
+
 class HiddenTestResult(Contract):
     """Per hidden test. ``message`` is the JUnit message only, cut to 300 chars:
     hidden test source, stack traces and code frames never go in here."""
