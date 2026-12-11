@@ -9,6 +9,12 @@ from pydantic import BaseModel
 AgentStatus = Literal["done", "invalid_output", "budget_exceeded", "error"]
 
 
+class StopRequested(Exception):
+    """The run's STOP file appeared (dashboard Stop / ``factory stop``). Raised by an
+    engine before its next model call; the orchestrator ends the run gracefully and
+    it stays resumable, like a kill at the same point (§15, §23.20)."""
+
+
 @dataclass
 class AgentJob:
     role: str  # mapper|analyst|tester|planner|builder|reviewer|fixer
@@ -24,6 +30,11 @@ class AgentJob:
     output_model: type[BaseModel] | None  # pydantic model the final answer must match
     output_path: Path | None
     transcript_path: Path | None = None  # where the engine writes the step-by-step transcript
+    stop_file: Path | None = None  # when it exists, stop before the next model call (StopRequested)
+
+    @property
+    def stop_requested(self) -> bool:
+        return self.stop_file is not None and self.stop_file.exists()
 
     @property
     def read_only(self) -> bool:

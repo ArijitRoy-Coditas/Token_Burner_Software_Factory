@@ -67,8 +67,8 @@ export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }
                     placeholder={"# Add a price filter\n\n…"} />
         </label>
         <label className="field">
-          <span>Repo path <em>local git repo; the factory works on its own clone</em></span>
-          <input value={repo} placeholder="/home/me/code/target-repo"
+          <span>Repo path <em>local git repo; the factory works on its own clone. Leave empty for a new project.</em></span>
+          <input value={repo} placeholder="/home/me/code/target-repo (empty: new project)"
                  onChange={(e) => setRepo(e.target.value)} />
         </label>
         {check?.message && (

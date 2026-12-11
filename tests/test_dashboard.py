@@ -98,6 +98,35 @@ def test_pages_serve_the_react_build_or_say_how_to_build(setup, tmp_path: Path) 
     assert client.get("/static/assets/app.js").text == "console.log(1)"
 
 
+def test_brief_shows_the_ticket_repo_criteria_and_spec(setup) -> None:
+    """Problem statement (§23.21): each part is null until the station that writes it ran."""
+    _, client, store, _ = setup
+    for path in (store.ticket_md, store.acceptance_json, store.spec_md, store.run_dir / "inputs.json"):
+        Path(path).unlink(missing_ok=True)
+    assert client.get("/api/brief").json() == {"ticket": None, "ticket_meta": None, "repo": None,
+                                              "acceptance": None, "spec": None}
+    Path(store.ticket_md).write_text("# Todo app\n\nBuild <b>it</b>.\n\n---\nsource: file\n"
+                                     "source_ref: /tmp/t.md\nreceived_at: 2026-12-11T08:39:08+00:00\n---\n")
+    (store.run_dir / "inputs.json").write_text(json.dumps({"repo_source": "/code/todo", "ticket_path": "/tmp/t.md"}))
+    Path(store.acceptance_json).write_text(json.dumps({"criteria": [{
+        "id": "AC-1", "statement": "POST /todos creates a todo", "type": "api",
+        "source_quote": "Build <b>it</b>.", "how_to_verify": "POST and check 201"}]}))
+    Path(store.spec_md).write_text("# Spec\n")
+    brief = client.get("/api/brief").json()
+    assert brief["ticket"] == "# Todo app\n\nBuild <b>it</b>."  # metadata split off; shown as text by the page
+    assert brief["ticket_meta"] == {"source": "file", "source_ref": "/tmp/t.md",
+                                    "received_at": "2026-12-11T08:39:08+00:00"}
+    assert brief["repo"] == "/code/todo" and brief["spec"] == "# Spec\n"
+    assert brief["acceptance"] == [{"id": "AC-1", "type": "api", "statement": "POST /todos creates a todo"}]
+    assert client.get("/api/brief", params={"run": "20990101-000000-nope-0000"}).status_code == 404
+
+
+def test_page_has_a_problem_statement() -> None:
+    src = ui_source("views/BriefCard.tsx")
+    assert '"/api/brief"' in src and "Problem statement" in src and "dangerouslySetInnerHTML" not in src
+    assert "<BriefCard run={run} />" in ui_source("views/LiveView.tsx")
+
+
 def test_state_and_runs(setup) -> None:
     _, client, store, _ = setup
     state = client.get("/api/state").json()
@@ -353,6 +382,33 @@ def test_create_on_existing_git_repo_refused(setup, tmp_path: Path, monkeypatch:
 
 
 
+@pytest.mark.parametrize("repo_path", ["", "   "])
+def test_empty_repo_path_creates_a_project_in_home(setup, monkeypatch: pytest.MonkeyPatch, repo_path: str) -> None:
+    """No repo path: a new git project in <home>/projects/<ticket title> (§23.22)."""
+    ctx, client, _, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    taken = ctx.home / "projects" / "slugify-helper"
+    taken.mkdir(parents=True)
+    (taken / "x.py").write_text("x\n")  # a folder with files is never reused
+
+    ok = _new_run(client, repo_path, "# Slugify helper!\n\nAdd slugify.\n")
+    assert ok.status_code == 200, ok.text
+    repo = ctx.home.resolve() / "projects" / "slugify-helper-2"
+    assert _log(repo) == ["Initial commit"] and [p.name for p in repo.iterdir()] == [".git"]
+    argv = launcher.calls[0][0]
+    assert argv[argv.index("--repo") + 1] == str(repo)
+    assert (taken / "x.py").exists() and not (taken / ".git").exists()
+
+
+def test_empty_repo_path_still_needs_a_ticket_and_keys(setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, client, _, launcher = setup
+    monkeypatch.delenv("FACTORY_TEST_DASH_KEY", raising=False)
+    assert _new_run(client, "", "# T\n").status_code == 400  # missing key: nothing created
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    assert _new_run(client, "", "  ").status_code == 400
+    assert launcher.calls == [] and not (ctx.home / "projects").exists()
+
+
 # --- repo path check while typing (§23.9) ------------------------------------------------
 
 
@@ -364,7 +420,8 @@ def _check(client: TestClient, path: Path | str) -> dict:
 
 def test_repo_check_states(setup, tmp_path: Path) -> None:
     _, client, _, _ = setup
-    assert _check(client, "")["state"] == "blank"
+    blank = _check(client, "")
+    assert blank["state"] == "blank" and "projects" in blank["message"]
     missing = _check(client, tmp_path / "nope")
     assert missing["state"] == "missing" and "new project will be created" in missing["message"]
     (tmp_path / "empty").mkdir()

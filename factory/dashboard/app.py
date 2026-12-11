@@ -43,8 +43,10 @@ from factory.events import complete_lines
 from factory.gates.integrity import GitError, run_git, run_git_checked
 from factory.questions import QuestionError, answer_open_question, open_questions
 from factory.reporting.report import build_report, compare_runs, list_run_ids
-from factory.runstore import RunStore, is_valid_run_id, run_is_live
+from factory.models import Acceptance
+from factory.runstore import RunStore, is_valid_run_id, read_model_or_none, run_is_live, slugify
 from factory.sandbox.env import scrubbed_env
+from factory.stations.intake import ticket_title
 
 HOST = "127.0.0.1"  # never configurable (AC-16.3, AC-16.4)
 DEFAULT_PORT = 8765
@@ -58,6 +60,8 @@ NOT_BUILT_PAGE = """<!doctype html><meta charset="utf-8"><title>Factory control 
 npm --prefix frontend run build</pre>
 <p>then reload this page.</p></body>"""
 MAX_TICKET_BYTES = 100_000
+PROJECTS_DIR = "projects"  # New run with no repo path: <home>/projects/<ticket title> (§23.22)
+PROJECT_SLUG_CHARS = 40
 LOG_TAIL_CHARS = 4000
 EVENTS_PAGE = 500
 TRANSCRIPT_PAGE = 300
@@ -207,6 +211,12 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         store = _store(ctx, run)
         path = Path(store.status_md)
         return PlainTextResponse(path.read_text(encoding="utf-8") if path.exists() else "")
+
+    @app.get("/api/brief")
+    def brief(run: str | None = None) -> dict[str, Any]:
+        """What the run was asked to do: the ticket, the repo, and once the Analyst ran,
+        the acceptance criteria and spec (§15, §23.21). Read-only."""
+        return run_brief(_store(ctx, run))
 
     @app.get("/api/events")
     def events(run: str | None = None, after: Annotated[int, Query(ge=0)] = 0) -> dict[str, Any]:
@@ -385,6 +395,41 @@ def create_app(ctx: DashboardContext) -> FastAPI:
     return app
 
 
+_TICKET_META_RE = re.compile(r"\n---\nsource: (?P<source>.*)\nsource_ref: (?P<ref>.*)\nreceived_at: (?P<at>.*)\n---\n?\Z")
+BRIEF_MAX_CHARS = 200_000  # a ticket is at most 100 KB (MAX_TICKET_BYTES); the spec is model-written
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:BRIEF_MAX_CHARS]
+    except OSError:
+        return None
+
+
+def run_brief(store: RunStore) -> dict[str, Any]:
+    """The ticket (intake's metadata block split off), the source repo, the acceptance
+    criteria and the spec. Each is None until the station that writes it has run."""
+    ticket = _read_text(Path(store.ticket_md))
+    meta: dict[str, str] | None = None
+    if ticket is not None and (match := _TICKET_META_RE.search(ticket)):
+        meta = {"source": match["source"], "source_ref": match["ref"], "received_at": match["at"]}
+        ticket = ticket[:match.start()]
+    repo = None
+    try:
+        repo = json.loads((store.run_dir / "inputs.json").read_text(encoding="utf-8")).get("repo_source")
+    except (OSError, ValueError, AttributeError):
+        pass
+    acceptance = read_model_or_none(store.acceptance_json, Acceptance)
+    return {
+        "ticket": ticket.rstrip() if ticket is not None else None,
+        "ticket_meta": meta,
+        "repo": repo if isinstance(repo, str) else None,
+        "acceptance": None if acceptance is None else [
+            {"id": c.id, "type": c.type, "statement": c.statement} for c in acceptance.criteria],
+        "spec": _read_text(Path(store.spec_md)),
+    }
+
+
 def _forget_tests(ctx: DashboardContext, names: list[str]) -> None:
     """A changed, renamed or deleted model's last Test no longer says anything."""
     for name in names:
@@ -482,7 +527,9 @@ def inspect_repo_path(ctx: DashboardContext, raw: str) -> dict[str, Any]:
     """What the New run form shows as the operator types a repo path:
     ``state`` is blank | missing | empty | git | not_git | not_dir."""
     if not raw.strip():
-        return {"state": "blank", "path": "", "files": None, "message": ""}
+        return {"state": "blank", "path": "", "files": None,
+                "message": f"Empty: a new project will be created in {ctx.home.resolve() / PROJECTS_DIR}/"
+                           "<ticket title> (new folder, git init, one empty initial commit)."}
     repo = resolve_repo_path(ctx, raw)
     out: dict[str, Any] = {"path": str(repo), "files": None}
     if _can_create(repo):
@@ -502,17 +549,31 @@ def inspect_repo_path(ctx: DashboardContext, raw: str) -> dict[str, Any]:
     return out
 
 
+def default_project_path(ctx: DashboardContext, ticket_text: str) -> Path:
+    """Where a New run without a repo path creates its project: ``<home>/projects/<slug
+    of the ticket title>``, with ``-2``, ``-3``… when that folder already has files."""
+    base = ctx.home.resolve() / PROJECTS_DIR
+    slug = slugify(ticket_title(ticket_text, fallback="project"), max_chars=PROJECT_SLUG_CHARS)
+    for n in range(1, 1000):
+        path = base / (slug if n == 1 else f"{slug}-{n}")
+        if _can_create(path):
+            return path
+    raise HTTPException(400, f"no free project folder for {slug!r} in {base}; give a repo path")
+
+
 def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
-                  create_project: bool = False) -> tuple[Path, FactoryConfig]:
-    """Validate a New run request; returns the resolved repo path and the config.
-    Raises HTTPException(400).
+                  create_project: bool = False) -> tuple[Path, FactoryConfig, bool]:
+    """Validate a New run request; returns the resolved repo path, the config and
+    whether a new project is to be created there. Raises HTTPException(400).
+    An empty repo path means a new project in ``<home>/projects/`` (§23.22).
     Creates nothing: a new project is made by ``init_new_project`` after every check passed."""
     if not ticket_text.strip():
         raise HTTPException(400, "the ticket is empty")
     if len(ticket_text.encode("utf-8")) > MAX_TICKET_BYTES:
         raise HTTPException(400, f"the ticket is larger than {MAX_TICKET_BYTES} bytes")
     if not repo_path.strip():
-        raise HTTPException(400, "the repo path is empty")
+        config = config_with_keys(ctx)
+        return default_project_path(ctx, ticket_text), config, True
     repo = resolve_repo_path(ctx, repo_path)
     if _can_create(repo):
         if not create_project:
@@ -526,7 +587,7 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         raise HTTPException(400, f"repo path {repo} is not a directory")
     elif not (repo / ".git").exists():
         raise HTTPException(400, f"repo path {repo} is not a git repository")
-    return repo, config_with_keys(ctx)
+    return repo, config_with_keys(ctx), create_project
 
 
 def config_with_keys(ctx: DashboardContext) -> FactoryConfig:
@@ -569,8 +630,8 @@ def run_argv(ctx: DashboardContext, ticket: Path, repo: Path, run_id_file: Path)
 
 def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
               create_project: bool = False) -> Launch:
-    repo, config = check_new_run(ctx, ticket_text, repo_path, create_project)
-    if create_project:
+    repo, config, create = check_new_run(ctx, ticket_text, repo_path, create_project)
+    if create:
         init_new_project(ctx, repo)
     launch = _new_launch(ctx)
     ticket = launch.dir / "ticket.md"

@@ -25,7 +25,7 @@ from typing import IO
 
 from factory.budgets import Budget
 from factory.config import FactoryConfig
-from factory.engines.base import AgentResult
+from factory.engines.base import AgentResult, StopRequested
 from factory.events import EventWriter
 from factory.gates.integrity import run_git
 from factory.llm.client import LLMClient, ModelUnavailable
@@ -40,7 +40,7 @@ from factory.models import (
 )
 from factory.questions import STOP_NOW, escalation_question
 from factory.questions import ask as ask_question
-from factory.reporting.report import write_report
+from factory.reporting.report import worked_seconds, write_report
 from factory.reporting.summary import append_decision, write_summary
 from factory.runstore import RunStore, lock_run, read_model_or_none
 from factory.sandbox.env import scrubbed_env
@@ -165,7 +165,7 @@ class Orchestrator:
             self._lock = None
 
     def _run_phases(self) -> str:
-        self.budget.start(self._elapsed_seconds())
+        self.budget.start(self._worked_seconds())
         handlers = {
             "preflight": self._preflight, "intake": self._intake, "mapping": self._mapping,
             "analysing": self._analysing, "planning": self._planning, "building": self._building,
@@ -178,6 +178,8 @@ class Orchestrator:
                 return self._graceful_stop()
             try:
                 handlers[phase]()
+            except StopRequested:  # an agent saw STOP before its next model call
+                return self._graceful_stop()
             except ModelUnavailable as exc:
                 outcome = self._escalate_models_down(exc)
                 if outcome is not None:
@@ -191,9 +193,14 @@ class Orchestrator:
                            trace=traceback.format_exc(limit=8))
                 return "failed"
 
-    def _elapsed_seconds(self) -> float:
-        delta = datetime.now(timezone.utc) - self.state.started_at
-        return max(0.0, delta.total_seconds())
+    def _worked_seconds(self) -> float:
+        """Time already worked on this run, for the minutes budget (§10.6): stopped or
+        killed gaps do not count (§23.20). Falls back to wall-clock time since the
+        start if the report cannot be built."""
+        try:
+            return worked_seconds(self.store)
+        except Exception:  # noqa: BLE001 - never fail a run over its own bookkeeping
+            return max(0.0, (datetime.now(timezone.utc) - self.state.started_at).total_seconds())
 
     # --- phase handlers -----------------------------------------------------
 

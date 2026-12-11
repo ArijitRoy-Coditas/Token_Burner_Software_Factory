@@ -6,6 +6,7 @@ import { ENDED, fmtDur, money, n } from "../format";
 import type { EventsPage, FactoryEvent, Launch, Question, RunState } from "../types";
 import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat, copyText, useFlash } from "../ui";
 import { AgentActivity } from "./AgentActivity";
+import { BriefCard } from "./BriefCard";
 
 const PHASES = ["preflight", "intake", "mapping", "analysing", "planning", "building", "final_gate", "shipping", "ci_wait", "done"];
 const POLL_MS = 3000;
@@ -105,6 +106,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
         <ErrorText text={resumeError} />
         <ErrorText text={error} />
       </Card>
+
+      <BriefCard run={run} />
 
       <div className="stats wide">
         <Stat label="Tests" value={`${state.tests.passing} / ${state.tests.total}`}

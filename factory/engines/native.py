@@ -39,7 +39,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from factory import secrets
-from factory.engines.base import AgentJob, AgentResult, AgentStatus
+from factory.engines.base import AgentJob, AgentResult, AgentStatus, StopRequested
 from factory.engines.prompts import append_common_blocks
 from factory.llm.client import (
     ChatResponse,
@@ -63,6 +63,7 @@ TRIM_THRESHOLD = 0.7  # trim when estimated tokens exceed this fraction of conte
 TRIM_KEEP_LAST = 6
 MAX_TOOL_RESULT_CHARS = 16000
 NUDGE = "You did not call a tool. Use a tool or call finish."
+STOPPED_NOTE = "(factory: the run was stopped before this model call; on resume this job starts again)"
 REPEAT_MESSAGE = "You already have this result; use it or finish."
 MAX_REPEATS = 4  # the 4th repeated tool call in a job ends it
 REJECTED_TOOL_CALL = ("The provider rejected your last tool call before it ran:\n{detail}\n"
@@ -148,6 +149,9 @@ class NativeEngine:
         context_tokens = self._context_tokens(job.model)
         steps = 0
         while steps < job.max_steps:
+            if job.stop_requested:  # checked before every model call, so a Stop never waits for the whole job
+                transcript.write({"role": "user", "content": STOPPED_NOTE})
+                raise StopRequested(f"{job.role}: STOP requested after {steps} step(s)")
             try:
                 resp = self._chat(job, state.messages, schemas)
             except ContextTooLargeForProvider:

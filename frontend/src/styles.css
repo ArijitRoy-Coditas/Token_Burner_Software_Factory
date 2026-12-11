@@ -257,3 +257,17 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .tx-think pre { color: var(--muted); font-style: italic; }
 .tx-call { display: inline-block; font: 12px/1.4 var(--mono); background: var(--accent-soft); color: var(--accent); border-radius: 6px;
            padding: 2px 8px; margin-top: 6px; }
+
+/* --- problem statement (SPEC §23.21) ------------------------------------- */
+pre.ticket { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 var(--mono); background: var(--surface-2);
+             border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; max-height: 320px; overflow: auto; }
+.brief-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 10px 0 0; }
+.brief-meta code { overflow-wrap: anywhere; }
+.brief-section { margin-top: 12px; }
+.brief-section > summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 4px 0; }
+.brief-section > pre.ticket { margin-top: 8px; }
+.criteria { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.criteria li { display: flex; gap: 10px; align-items: baseline; font-size: 13.5px; }
+.crit-id { flex: none; color: var(--accent); font-weight: 600; font-size: 12px; }
+.crit-type { flex: none; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+             background: var(--idle-soft); border-radius: 6px; padding: 0 6px; }

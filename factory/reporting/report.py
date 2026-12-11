@@ -110,6 +110,13 @@ def build_report(store: RunStore, now: datetime | None = None) -> RunReport:
     )
 
 
+def worked_seconds(store: RunStore, now: datetime | None = None) -> float:
+    """Time the run has actually been worked on (the report's ``active_s``): every
+    stretch between a start or resume and the STOP or last event before the next
+    resume. Time the run sat stopped or killed is not counted (§10.6, §23.20)."""
+    return build_report(store, now).totals.active_s
+
+
 def write_report(store: RunStore, now: datetime | None = None) -> RunReport:
     """Build the report and write ``runs/<run_id>/report.json`` atomically."""
     report = build_report(store, now)

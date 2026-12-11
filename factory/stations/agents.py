@@ -87,6 +87,7 @@ def run_role(
             workdir=workdir, write_base=write_base, tools=_tools(role, commands, task_check),
             max_steps=max_steps, output_model=output_model, output_path=None,
             transcript_path=store.transcript(role, transcript_ident, n),
+            stop_file=Path(store.stop_file),
         )
 
         def factory(j: AgentJob, _ctx=(commands, task_check, env, diff_base, dependency_handler, events,

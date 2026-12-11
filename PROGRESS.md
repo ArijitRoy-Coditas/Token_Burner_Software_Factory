@@ -176,6 +176,14 @@
   - Integrity reads [dependency-groups] too (dependency_change; new-project plain-spec check before install).
   - Checked for real: pyproject-only repo → .venv with pydantic + pytest, detected pytest command passed.
 
+- Stop + budget + problem statement + no-repo New run (SPEC §23.20–23.22) — same branch
+  - Minutes budget = worked time (report active_s), not time since start: run 20261211-140908 was 48 of 134 min.
+  - Stop is checked before every model call (StopRequested → graceful stop; task not failed; resume restarts the job).
+  - Live view "Problem statement" card (GET /api/brief): ticket, repo, acceptance criteria, spec.
+  - New run with an empty repo path creates <home>/projects/<ticket-title> (git init + empty commit).
+  - factory.yaml run_max_minutes raised to 600 by hand for run 20261211-140908 (not committed: factory.yaml is local).
+  - Tests: tests/test_stop_and_budget.py (7), test_dashboard.py (+5). 909 passed.
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in

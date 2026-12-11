@@ -73,6 +73,15 @@ export interface TranscriptRecord {
 
 export interface TranscriptPage { records: TranscriptRecord[]; next: number; total: number }
 
+/** `/api/brief`: what the run was asked to do (SPEC §23.21). Each part is null until written. */
+export interface Brief {
+  ticket: string | null;
+  ticket_meta: { source: string; source_ref: string; received_at: string } | null;
+  repo: string | null;
+  acceptance: { id: string; type: string; statement: string }[] | null;
+  spec: string | null;
+}
+
 /** `/api/repo-check`: what the New run path points at. */
 export interface RepoCheck {
   state: "blank" | "missing" | "empty" | "git" | "not_git" | "not_dir" | "error";
