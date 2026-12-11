@@ -1,0 +1,18 @@
+{
+  "tool_calls": [
+    {"name": "diff", "arguments": {}},
+    {
+      "name": "finish",
+      "arguments": {
+        "verdict": "changes",
+        "issues": [
+          {"severity": "blocking", "file": "calc.py", "line": 5, "rule": "spec AC-1",
+           "message": "subtract has no unit test; add test_subtract.py asserting subtract(2, 5) == -3"},
+          {"severity": "minor", "file": "calc.py", "message": "consider a docstring"}
+        ],
+        "dependency_decisions": []
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 30}
+}

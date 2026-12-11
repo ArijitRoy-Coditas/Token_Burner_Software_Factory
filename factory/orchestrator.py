@@ -349,9 +349,14 @@ class Orchestrator:
 
         # build_task continues from the runs already spent (a resumed task keeps
         # its count, §10.6); on_run mirrors each new run into state.
+        def on_review(result: AgentResult) -> None:
+            self._account(result)
+            self._save()
+
         result = builder_station.build_task(self._build_context(), task, on_run,
-                                            prior_runs=ts.builder_runs)
+                                            prior_runs=ts.builder_runs, on_review=on_review)
         ts.builder_runs = result.builder_runs
+        ts.review_rounds = result.review_rounds
 
         if result.status == "approved":
             ts.status = "approved"
@@ -367,7 +372,7 @@ class Orchestrator:
             kept = f"; its work is kept on branch {result.branch} in {self.store.repo_dir}" if result.branch else ""
             append_decision(self.store, f"build/{task.id}",
                             f"task failed after {result.builder_runs} builder run(s){kept}",
-                            "the gate never passed within the builder-run budget")
+                            result.reason or "the gate never passed within the builder-run budget")
             self._save()
 
     def _refresh_new_project(self) -> None:

@@ -281,6 +281,19 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
   at the first failure) and the coarse lockfile exemption (§23.5) were reviewed and left as-is;
   both are already recorded and flagged for the human.
 
+## M6 lean Reviewer — NOT yet committed
+- stations/reviewer.py + prompts/reviewer.md; wired in stations/builder.py `_review_step` between task-gate pass and
+  `approved` (SPEC §23.23). Read-only native job in the task worktree, never sees hidden tests, `changes` → bounded
+  blocking-issue feedback into the existing builder-run budget, fail closed when a required review cannot run,
+  `review_max_rounds: 0` recorded as skipped (not approved by review).
+- orchestrator `_build_one`: accounts reviewer tokens via `on_review`, mirrors `review_rounds`, uses `TaskResult.reason`.
+- Tests: tests/test_reviewer.py (FakeLLM `e2e_review` rejection → repair → approve; fail-closed, skip, bounded
+  feedback, hidden-test boundary).
+- Review rounds exhausted without an approving last review fail closed (replaces §12 approved-with-notes).
+- MapperOutput.commands accepts a bounded JSON-encoded object string, decoded once (live NVIDIA Nemotron
+  blocker, run 20261211-192959); tests/test_mapper_commands_string.py.
+- Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
+
 ## Pending small items (do before or during M2)
 - [x] Dependency install step: commands.json `install` from lockfiles, run once per run on the factory clone by orchestrator code, node_modules/.venv symlinked into worktrees, shared package caches under <home>/caches via sandbox/env.py. Update SPEC §6.2, §10.3, §11.6, §12 + tests. Done: factory/install.py, detect_install, doctor runs it; orchestrator wiring in M4 (SPEC §10.5, §23.3).
 - [ ] rg fallback: tools/search.py falls back to `git grep -n -I -E` when rg is missing. (Skipped: rg is installed.)

@@ -1,0 +1,6 @@
+{
+  "tool_calls": [
+    {"name": "finish", "arguments": {"verdict": "approve", "issues": [], "dependency_decisions": []}}
+  ],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 20}
+}

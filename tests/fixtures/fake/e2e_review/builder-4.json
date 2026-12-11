@@ -1,0 +1,10 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {"status": "done", "summary": "Added the subtract test the review asked for",
+                    "files_changed": [], "tests_added": ["test_subtract.py"], "checks_run": [], "notes": ""}
+    }
+  ],
+  "usage": {"prompt_tokens": 170, "completion_tokens": 30}
+}

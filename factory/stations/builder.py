@@ -1,8 +1,13 @@
 """Builder station and the per-task build loop (SPEC §12, §5.1 station 6).
 
 For one task: create its worktree off the current run-branch HEAD, then loop the
-Builder agent → task gate (commit-before-gate, §11.1). A gate pass makes the task
-``approved`` (the Reviewer is wired in M6; until then a gate pass is accepted). A
+Builder agent → task gate (commit-before-gate, §11.1) → Reviewer (M6). A gate
+pass goes to the independent read-only Reviewer (``stations/reviewer.py``):
+``approve`` makes the task ``approved``; ``changes`` re-runs the Builder with the
+blocking issues (a builder run like any other); once ``review_max_rounds``
+reviews are used, only a readable approving last review approves; a last
+``changes`` or a missing/unreadable review fails closed. ``review_max_rounds: 0``
+skips review and says so. A required review that cannot run fails the task closed. A
 gate fail re-runs the Builder with ``feedback_for_builder``. A builder run that
 makes no change, is ``blocked``, or ends without a valid finish counts as a run
 with a corrective note. After ``task_max_builder_runs`` runs the task is
@@ -34,11 +39,14 @@ from factory.models import (
     GateCheck,
     GateResult,
     InstalledDependency,
+    Review,
     Task,
 )
-from factory.runstore import RunStore, atomic_write_json
+from factory.runstore import RunStore, atomic_write_json, read_model_or_none
 from factory.sandbox.env import scrubbed_env
+from factory.stations import reviewer as reviewer_station
 from factory.stations.agents import run_role
+from factory.reporting.summary import append_decision
 from factory.stations.new_project import prepare_worktree
 from factory.tools.run import runnable_names
 from factory.stations.baseline import link_worktree_deps
@@ -62,6 +70,13 @@ class TaskResult:
     commit: str | None = None  # last task-branch commit (the trail)
     gate: GateResult | None = None
     dependencies_installed: list[InstalledDependency] = field(default_factory=list)
+    # How the change was reviewed: "approved" (Reviewer approved), "skipped"
+    # (review_max_rounds: 0), "unavailable" (a required review could not run) or
+    # "rounds_exhausted" (no approval within review_max_rounds): both fail closed;
+    # None (never reached).
+    review: str | None = None
+    review_rounds: int = 0
+    reason: str | None = None  # why a task failed, when not the builder-run budget
 
 
 @dataclass
@@ -226,14 +241,20 @@ def _with_progress(feedback: str | None, worktree: Path, base: str, env: Mapping
 # --- the build loop --------------------------------------------------------
 
 
-def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 0) -> TaskResult:
+def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 0,
+               on_review=None) -> TaskResult:
     """Run the Builder → gate loop for one task. ``on_builder_run(result)`` is
     called after every builder agent run so the orchestrator can account tokens
     and update ``builder_runs`` in state.
 
     ``prior_runs`` is the task's ``builder_runs`` already spent (a resumed task):
     the ``task_max_builder_runs`` budget counts every run across resumes, and run
-    numbering (``run-<n>/``, transcripts) continues instead of overwriting."""
+    numbering (``run-<n>/``, transcripts) continues instead of overwriting.
+
+    ``on_review(result)`` is called after every reviewer run so the orchestrator
+    can account its tokens; without it the tokens still count against the run
+    budget here. Review rounds are counted from ``review-<n>.json`` on disk, so
+    they survive resume."""
     branch = task_branch(ctx.store.run_id, task.id)
     git_env = ctx.git_env()
     worktree, base, continued = open_task_worktree(
@@ -252,6 +273,9 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
     installed: list[InstalledDependency] = []
     requested_names: list[str] = []
     max_runs = ctx.config.limits.task_max_builder_runs
+    rounds = reviewer_station.prior_rounds(ctx.store, task.id)
+    review_kind: str | None = None
+    fail_reason: str | None = None
 
     while runs < max_runs:
         if ctx.budget.exhausted():
@@ -308,18 +332,91 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
 
         gate = _run_gate(ctx, task, worktree, base, build_env, requested_names, installed, commands)
         atomic_write_json(ctx.store.task_gate_json(task.id, runs), gate)
-        if gate.passed:
-            head = run_git(worktree, ["rev-parse", "HEAD"], git_env).stdout.strip()
-            return TaskResult("approved", runs, branch=branch, commit=head or None,
-                              gate=gate, dependencies_installed=installed)
-        feedback = gate.feedback_for_builder or "The task gate failed; fix the reported problems."
+        if not gate.passed:
+            feedback = gate.feedback_for_builder or "The task gate failed; fix the reported problems."
+            continue
+        step = _review_step(ctx, task, gate, worktree, base, build_env, rounds, on_review)
+        rounds, review_kind = step.rounds, step.kind
+        if step.kind == "changes":
+            feedback = step.feedback
+            continue
+        if step.kind in ("unavailable", "rounds_exhausted"):
+            fail_reason = step.feedback
+            break
+        head = run_git(worktree, ["rev-parse", "HEAD"], git_env).stdout.strip()
+        return TaskResult("approved", runs, branch=branch, commit=head or None,
+                          gate=gate, dependencies_installed=installed,
+                          review=review_kind, review_rounds=rounds)
 
     # Everything is committed (checkpoint after each run); keep the branch.
     save("task stopped")
     head = run_git(worktree, ["rev-parse", "HEAD"], git_env).stdout.strip()
     close_task_worktree(ctx.repo, worktree, git_env)
     return TaskResult("failed", runs, branch=branch, commit=head or None,
-                      dependencies_installed=installed)
+                      dependencies_installed=installed, review=review_kind,
+                      review_rounds=rounds, reason=fail_reason)
+
+
+@dataclass
+class _ReviewStep:
+    kind: str  # "approved" | "skipped" | "changes" | "unavailable" | "rounds_exhausted"
+    rounds: int
+    feedback: str = ""
+
+
+def _review_step(ctx: BuildContext, task: Task, gate: GateResult, worktree: Path, base: str,
+                 env: Mapping[str, str], rounds: int, on_review) -> _ReviewStep:
+    """The post-gate, pre-merge review seam (§12). Never approves silently: a
+    skipped or rounds-exhausted review is recorded in decisions.md as such."""
+    who = f"review/{task.id}"
+    max_rounds = ctx.config.limits.review_max_rounds
+    if max_rounds == 0:
+        append_decision(ctx.store, who, "review skipped; gate pass accepted without review",
+                        "limits.review_max_rounds is 0")
+        return _ReviewStep("skipped", rounds)
+    if rounds >= max_rounds:
+        # Rounds used up: only a readable, approving last review can approve. A
+        # last "changes" verdict, or a missing/unreadable review, fails closed.
+        last = read_review(ctx.store, task.id, rounds)
+        if last is not None and last.verdict == "approve":
+            append_decision(ctx.store, who, f"approved by review round {rounds}",
+                            "the last review approved; minor notes: " + reviewer_station.notes_text(last))
+            return _ReviewStep("approved", rounds)
+        why = ("the last review asked for changes" if last is not None
+               else f"review-{rounds}.json is missing or unreadable")
+        reason = f"review rounds exhausted ({rounds}/{max_rounds}) without approval: {why}"
+        append_decision(ctx.store, who, "task not approved (fail closed)", reason)
+        return _ReviewStep("rounds_exhausted", rounds, reason)
+    if ctx.budget.exhausted():
+        return _review_unavailable(ctx, who, rounds, "the run budget is exhausted")
+    rounds += 1
+    run = reviewer_station.run_review(
+        client=ctx.client, store=ctx.store, config=ctx.config, task=task,
+        spec_excerpt=spec_excerpt(ctx.spec_text, task.covers), repo_map=ctx.repo_map_text,
+        gate=gate, worktree=worktree, base=base, env=env, events=ctx.events, round_no=rounds,
+    )
+    if on_review is not None:
+        on_review(run.outcome.result)
+    else:
+        ctx.budget.add_tokens(run.outcome.result.tokens_in, run.outcome.result.tokens_out)
+    if run.review is None:
+        return _review_unavailable(ctx, who, rounds - 1,
+                                   f"the reviewer returned no valid review ({run.outcome.result.status})")
+    if run.review.verdict == "changes":
+        return _ReviewStep("changes", rounds, reviewer_station.feedback_for_builder(run.review))
+    append_decision(ctx.store, who, f"approved by review round {rounds}",
+                    "minor notes: " + reviewer_station.notes_text(run.review))
+    return _ReviewStep("approved", rounds)
+
+
+def _review_unavailable(ctx: BuildContext, who: str, rounds: int, why: str) -> _ReviewStep:
+    reason = f"required review could not run: {why}"
+    append_decision(ctx.store, who, "task not approved (fail closed)", reason)
+    return _ReviewStep("unavailable", rounds, reason)
+
+
+def read_review(store: RunStore, task_id: str, n: int) -> Review | None:
+    return read_model_or_none(store.review_json(task_id, n), Review) if n else None
 
 
 def _setup_failed(problem: str) -> GateResult:

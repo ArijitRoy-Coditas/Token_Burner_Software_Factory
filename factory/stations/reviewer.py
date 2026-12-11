@@ -1,0 +1,123 @@
+"""Reviewer station (SPEC §5.1 station 6, §6.7, §12): an independent, read-only
+review of one task's change after its task gate passed and before it is merged.
+
+The Reviewer runs on the native engine in the task worktree with the read-only
+tools ``list_files``, ``read_file``, ``search`` and ``diff`` (§8.4). Its inputs
+are the task, the spec excerpt for the task's acceptance criteria, the repo map
+and a gate summary built here from the gate result. Hidden tests never reach it:
+they live in the run directory, outside the worktree the path policy confines it
+to, and the gate summary carries no hidden-test check output.
+
+``changes`` becomes bounded, actionable feedback for the next builder run (it
+counts against ``task_max_builder_runs``). A required review that cannot run
+(no valid output after the engine and station repairs) returns ``None`` and the
+caller fails closed: the task is not approved.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from factory.models import GateResult, Review, Task, check_dependency_decisions
+from factory.runstore import RunStore, atomic_write_json
+from factory.stations.agents import AgentOutcome, run_role
+
+FEEDBACK_MAX_ISSUES = 8
+ISSUE_MAX_CHARS = 300
+FEEDBACK_MAX_CHARS = 2400
+_HIDDEN_CHECKS = frozenset({"hidden_tests"})  # never shown to the Reviewer
+
+
+@dataclass
+class ReviewRun:
+    outcome: AgentOutcome
+    review: Review | None  # None: the required review could not run (fail closed)
+    round: int
+
+
+def prior_rounds(store: RunStore, task_id: str) -> int:
+    """Reviews already written for this task (resume keeps counting)."""
+    return len(list(store.task_dir(task_id).glob("review-*.json")))
+
+
+def gate_summary(gate: GateResult) -> str:
+    """What the Reviewer may know about the gate: check names and pass/fail,
+    installed dependencies and standards warnings. No command output and no
+    hidden-test results."""
+    lines: list[str] = []
+    for c in gate.checks:
+        if c.name in _HIDDEN_CHECKS:
+            continue
+        lines.append(f"- {c.name}: {'passed' if c.passed else 'failed'}")
+        for f in c.warnings:
+            lines.append(f"  - standards warning: {_clip(str(f), ISSUE_MAX_CHARS)}")
+    deps = gate.dependencies_installed
+    if deps:
+        lines.append("Installed dependencies (decide each one in dependency_decisions):")
+        lines.extend(f"- {_clip(d.model_dump_json(), ISSUE_MAX_CHARS)}" for d in deps)
+    else:
+        lines.append("Installed dependencies: none")
+    return "\n".join(lines)
+
+
+def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str, repo_map: str,
+               gate: GateResult, worktree: Path, base: str, env: Mapping[str, str],
+               events, round_no: int) -> ReviewRun:
+    """Run one review round; write ``review-<round_no>.json`` when it is valid."""
+    installed = [d.name for d in gate.dependencies_installed]
+
+    def validate(output) -> list[str]:
+        return check_dependency_decisions(output, installed)  # type: ignore[arg-type]
+
+    outcome = run_role(
+        client=client, store=store, config=config, role="reviewer",
+        model=config.model_for_role("reviewer"), output_model=Review,
+        template_vars={
+            "task": task.model_dump_json(indent=2),
+            "spec_excerpt": spec_excerpt,
+            "repo_map": repo_map,
+            "gate_summary": gate_summary(gate),
+        },
+        workdir=worktree, write_base=None, env=env,
+        transcript_ident=task.id, task_id=task.id, max_steps=config.limits.agent_max_steps,
+        diff_base=base, events=events, extra_validate=validate, transcript_start=round_no,
+    )
+    review: Review | None = outcome.output  # type: ignore[assignment]
+    if review is not None:
+        atomic_write_json(store.review_json(task.id, round_no), review)
+    if events is not None:
+        events.emit("review", task=task.id, detail={
+            "round": round_no,
+            "verdict": review.verdict if review else None,
+            "ok": review is not None,
+            "blocking": sum(i.severity == "blocking" for i in review.issues) if review else 0,
+            "status": outcome.result.status,
+        })
+    return ReviewRun(outcome=outcome, review=review, round=round_no)
+
+
+def feedback_for_builder(review: Review) -> str:
+    """Blocking issues as a short, bounded list the Builder can act on."""
+    blocking = [i for i in review.issues if i.severity == "blocking"]
+    lines = ["The independent review asked for changes. Fix every blocking issue:"]
+    for i in blocking[:FEEDBACK_MAX_ISSUES]:
+        where = f"{i.file}:{i.line}" if i.file and i.line else (i.file or "")
+        rule = f" [{i.rule}]" if i.rule else ""
+        head = " ".join(x for x in (where, rule.strip()) if x)
+        lines.append(f"- {head}: {_clip(i.message, ISSUE_MAX_CHARS)}" if head else f"- {_clip(i.message, ISSUE_MAX_CHARS)}")
+    if len(blocking) > FEEDBACK_MAX_ISSUES:
+        lines.append(f"- ({len(blocking) - FEEDBACK_MAX_ISSUES} more blocking issue(s) not shown)")
+    rejected = [d.name for d in review.dependency_decisions if not d.approved]
+    if rejected:
+        lines.append("Rejected dependencies (stop using them): " + ", ".join(rejected))
+    return _clip("\n".join(lines), FEEDBACK_MAX_CHARS)
+
+
+def notes_text(review: Review) -> str:
+    """Minor issues, for decisions.md when a task is approved with notes."""
+    minor = [_clip(i.message, ISSUE_MAX_CHARS) for i in review.issues if i.severity == "minor"]
+    return "; ".join(minor[:FEEDBACK_MAX_ISSUES]) or "none"
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
