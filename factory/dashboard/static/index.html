@@ -4,34 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Factory control screen</title>
+<link rel="stylesheet" href="/static/shell.css">
 <style>
-  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2230; --muted:#6b7280; --line:#e3e6eb;
-          --accent:#2457d6; --ok:#1f8a4c; --warn:#b26b00; --bad:#c0392b; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
-  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 16px;
-           background:var(--card); border-bottom:1px solid var(--line); }
-  header h1 { font-size:16px; margin:0 8px 0 0; }
-  main { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:12px; padding:12px 16px; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
-  section.wide { grid-column:1 / -1; }
-  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }
-  table { border-collapse:collapse; width:100%; }
-  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
-  th { color:var(--muted); font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap:12px; }
+  .wide { grid-column:1 / -1; }
   pre { margin:0; white-space:pre-wrap; font:12px/1.4 ui-monospace, monospace; }
-  button { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; }
-  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-  button.danger { color:var(--bad); border-color:var(--bad); }
-  input, textarea, select { font:inherit; padding:6px; border:1px solid var(--line); border-radius:6px; width:100%; }
-  textarea { min-height:140px; font-family:ui-monospace, monospace; font-size:12px; }
+  textarea { min-height:160px; font-family:ui-monospace, monospace; font-size:12px; }
   .strip { display:flex; flex-wrap:wrap; gap:4px; }
-  .strip span { padding:4px 8px; border-radius:12px; background:#eef0f3; color:var(--muted); font-size:12px; }
+  .strip span { padding:4px 8px; border-radius:12px; background:var(--chip); color:var(--muted); font-size:12px; }
   .strip span.done { background:#e3f3ea; color:var(--ok); }
   .strip span.current { background:var(--accent); color:#fff; font-weight:600; }
   .counters { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; }
-  .counter b { display:block; font-size:18px; }
-  .counter span { color:var(--muted); font-size:12px; }
+  .counter b { display:block; font-size:18px; } .counter span { color:var(--muted); font-size:12px; }
   .events { max-height:420px; overflow:auto; }
   .ev { font:12px/1.4 ui-monospace, monospace; padding:2px 0; border-bottom:1px dotted var(--line); overflow-wrap:anywhere; }
   .ev .t { font-weight:600; }
@@ -42,125 +26,139 @@
   .t-model_call, .t-tool_call { color:var(--muted); }
   .q { border:1px solid var(--warn); border-radius:8px; padding:8px; margin-bottom:8px; }
   .q .opts { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
-  .row { display:flex; gap:8px; align-items:center; }
-  .muted { color:var(--muted); }
-  .error { color:var(--bad); white-space:pre-wrap; }
-  .thumbs { display:flex; flex-wrap:wrap; gap:8px; }
-  .thumbs img { width:160px; border:1px solid var(--line); border-radius:4px; }
-  code.cmd { background:#eef0f3; padding:4px 6px; border-radius:4px; overflow-wrap:anywhere; }
+  .thumbs { display:flex; flex-wrap:wrap; gap:8px; } .thumbs img { width:160px; max-width:100%; border:1px solid var(--line); border-radius:4px; }
+  code.cmd { background:var(--chip); padding:4px 6px; border-radius:4px; overflow-wrap:anywhere; }
   .status-pass { color:var(--ok); } .status-fail { color:var(--bad); }
+  .provider { border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .provider h3 { margin:0 0 4px; font-size:15px; }
+  .model-row { display:grid; grid-template-columns:2fr 1fr 110px auto; gap:6px; align-items:center; margin-bottom:6px; }
+  .roles { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; }
+  @media (max-width: 640px) { .counters { grid-template-columns:repeat(2, 1fr); } .model-row { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>Factory</h1>
-  <label class="row">run <select id="run-picker" style="width:auto"></select></label>
-  <span id="phase" class="muted"></span>
-  <a id="report-link" href="/report">run report</a>
-  <span style="flex:1"></span>
-  <button id="new-run-toggle">New run</button>
-  <button id="stop" class="danger">Stop (graceful)</button>
-</header>
+<div class="topbar">
+  <button id="menu-btn" class="hamburger" aria-label="Open menu" aria-expanded="false"><span></span></button>
+  <h1 id="view-title">Live view</h1>
+  <span id="sub" class="sub"></span>
+</div>
 <main>
-  <section class="wide" id="new-run" hidden>
-    <h2>New run</h2>
-    <p class="muted">Writes ticket.md and starts <code>factory run</code> in the background with this dashboard's config. Only on 127.0.0.1.</p>
-    <label>Ticket (markdown; first heading is the title)<textarea id="ticket-text" placeholder="# Add a price filter&#10;&#10;…"></textarea></label>
+  <!-- live view -------------------------------------------------------------->
+  <div id="view-live" class="grid">
+    <section class="wide">
+      <div class="row" style="justify-content:space-between">
+        <h2 class="card" style="margin:0">Stations</h2>
+        <button id="stop" class="danger">Stop (graceful)</button>
+      </div>
+      <div class="strip" id="strip" style="margin-top:8px"></div>
+      <p>Resume: <code class="cmd" id="resume-cmd"></code> <button id="copy-resume">Copy</button></p>
+      <p id="stuck" class="muted"></p>
+    </section>
+    <section><h2 class="card">Counters</h2><div class="counters" id="counters"></div><p id="tester" class="muted"></p></section>
+    <section><h2 class="card">Latest status</h2><pre id="status">(no status report yet)</pre></section>
+    <section><h2 class="card">Questions</h2><div id="questions"><p class="muted">No open questions.</p></div></section>
+    <section class="wide scroll-x">
+      <h2 class="card">Tasks</h2>
+      <table><thead><tr><th>id</th><th>title</th><th>status</th><th>builder runs</th><th>review rounds</th><th>commit</th></tr></thead>
+      <tbody id="tasks"></tbody></table>
+    </section>
+    <section class="wide"><h2 class="card">Events (last 50)</h2><div class="events" id="events"></div></section>
+    <section class="wide"><h2 class="card">Screenshots</h2><div class="thumbs" id="shots"><span class="muted">none yet</span></div></section>
+  </div>
+  <p id="no-run" class="muted" hidden>No run selected. Open the menu to pick a run, or start one with New run.</p>
+
+  <!-- new run ------------------------------------------------------------------>
+  <section id="view-new" hidden>
+    <h2 class="card">New run</h2>
+    <p class="muted">Writes ticket.md and starts <code>factory run</code> in the background with this dashboard's config and the keys from the Models page. Only on 127.0.0.1.</p>
+    <label>Ticket (markdown; the first heading is the title)<textarea id="ticket-text" placeholder="# Add a price filter&#10;&#10;…"></textarea></label>
     <label>Repo path (local git repo; the factory works on its own clone)<input id="repo-path" placeholder="/home/me/code/target-repo"></label>
-    <label id="create-row" class="row" hidden style="margin-top:6px"><input type="checkbox" id="create-project" style="width:auto"> Create new project here (new folder, <code>git init</code>, one empty initial commit)</label>
+    <label id="create-row" class="row" hidden><input type="checkbox" id="create-project" style="width:auto"> Create new project here (new folder, <code>git init</code>, one empty initial commit)</label>
     <div class="row" style="margin-top:8px"><button id="start" class="primary">Start</button><span id="launch-msg" class="muted"></span></div>
     <div id="launch-error" class="error"></div>
   </section>
 
-  <section class="wide">
-    <h2>Stations</h2>
-    <div class="strip" id="strip"></div>
-    <p>Resume: <code class="cmd" id="resume-cmd"></code> <button id="copy-resume">Copy</button></p>
-    <p id="stuck" class="muted"></p>
-  </section>
-
-  <section>
-    <h2>Counters</h2>
-    <div class="counters" id="counters"></div>
-    <p id="tester" class="muted"></p>
-  </section>
-
-  <section>
-    <h2>Latest status</h2>
-    <pre id="status">(no status report yet)</pre>
-  </section>
-
-  <section id="questions-card">
-    <h2>Questions</h2>
-    <div id="questions"><p class="muted">No open questions.</p></div>
-  </section>
-
-  <section class="wide">
-    <h2>Tasks</h2>
-    <table><thead><tr><th>id</th><th>title</th><th>status</th><th>builder runs</th><th>review rounds</th><th>commit</th></tr></thead>
-    <tbody id="tasks"></tbody></table>
-  </section>
-
-  <section class="wide">
-    <h2>Events (last 50)</h2>
-    <div class="events" id="events"></div>
-  </section>
-
-  <section class="wide">
-    <h2>Screenshots</h2>
-    <div class="thumbs" id="shots"><span class="muted">none yet</span></div>
-  </section>
+  <!-- models ---------------------------------------------------------------------->
+  <div id="view-models" class="grid" hidden>
+    <section class="wide">
+      <h2 class="card">Providers and models</h2>
+      <p class="muted">Saved in <code id="cfg-path"></code> (the old file is kept as .bak). Keys are stored only in ~/.config/factory/secrets.env and are never shown again.</p>
+      <div id="cfg-errors" class="error"></div>
+      <div id="providers"></div>
+    </section>
+    <section>
+      <h2 class="card">Add or update a provider</h2>
+      <label>Provider <select id="p-preset"></select></label>
+      <label>Name (used in factory.yaml)<input id="p-name" autocomplete="off"></label>
+      <label>Base URL<input id="p-url" autocomplete="off"></label>
+      <label>API key <span id="p-key-state" class="muted"></span><input id="p-key" type="password" autocomplete="new-password" spellcheck="false"></label>
+      <div><b>Models</b> <span class="muted">(model id as the provider names it; name and context are optional)</span></div>
+      <div id="p-models"></div>
+      <div class="row"><button id="p-add-model">+ model</button><span style="flex:1"></span><button id="p-save" class="primary">Save provider</button></div>
+      <div id="p-msg" class="muted"></div><div id="p-err" class="error"></div>
+    </section>
+    <section>
+      <h2 class="card">Model choices</h2>
+      <label>Default model <select id="a-default"></select></label>
+      <div class="muted" style="margin-top:8px">Fallbacks (tried in order when the default fails)</div>
+      <div id="a-fallbacks"></div>
+      <div class="muted" style="margin-top:8px">Per role (optional)</div>
+      <div class="roles" id="a-roles"></div>
+      <div class="row" style="margin-top:8px"><button id="a-save" class="primary">Save choices</button><span id="a-msg" class="muted"></span></div>
+      <div id="a-err" class="error"></div>
+    </section>
+  </div>
 </main>
+<script src="/static/shell.js"></script>
 <script>
+const el = Shell.el;
 const PHASES = ["preflight","intake","mapping","analysing","planning","building","final_gate","shipping","ci_wait","done"];
 const POLL_MS = 3000;
 let run = new URLSearchParams(location.search).get("run");
-let eventsAfter = 0, eventLog = [], lastState = null;
+let eventsAfter = 0, eventLog = [], models = null;
 
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === "class") node.className = v; else if (k.startsWith("on")) node.addEventListener(k.slice(2), v); else node.setAttribute(k, v);
-  }
-  for (const c of children) node.append(c instanceof Node ? c : document.createTextNode(String(c ?? "")));
-  return node;
+function q(params = {}) { const p = new URLSearchParams(params); if (run) p.set("run", run); const s = p.toString(); return s ? "?" + s : ""; }
+function errText(d, fallback) {
+  if (!d) return fallback; if (typeof d === "string") return d;
+  if (d.errors) return d.errors.join("\n"); if (d.message) return d.message;
+  if (Array.isArray(d)) return d.map(e => `${(e.loc || []).slice(1).join(".")}: ${e.msg}`).join("\n");
+  return JSON.stringify(d);
 }
-function q(params = {}) {
-  const p = new URLSearchParams(params); if (run) p.set("run", run);
-  const s = p.toString(); return s ? "?" + s : "";
-}
-async function getJSON(url) { const r = await fetch(url); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText); return r.json(); }
+async function getJSON(url) { const r = await fetch(url); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(errText(d.detail, r.statusText)); return d; }
 async function postJSON(url, body) {
   const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const d = data.detail, err = new Error(!d ? r.statusText : typeof d === "string" ? d : d.message || JSON.stringify(d));
-    err.canCreate = !!(d && d.can_create); throw err;
-  }
+  if (!r.ok) { const err = new Error(errText(data.detail, r.statusText)); err.canCreate = !!(data.detail && data.detail.can_create); throw err; }
   return data;
 }
 function fmtDur(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
   return h ? `${h}h ${String(m).padStart(2,"0")}m` : m ? `${m}m ${String(x).padStart(2,"0")}s` : `${x}s`; }
 
-async function loadRuns() {
-  const data = await getJSON("/api/runs");
-  if (!run) run = data.default;
-  const picker = document.getElementById("run-picker");
-  picker.replaceChildren(...data.runs.map(r => el("option", {value: r.run_id}, `${r.run_id} (${r.phase})`)));
-  if (run) picker.value = run;
-  if (!data.runs.length) document.getElementById("new-run").hidden = false;
+// --- views -------------------------------------------------------------------
+const TITLES = {live: "Live view", new: "New run", models: "Models"};
+function showView() {
+  const v = (location.hash || "#live").slice(1);
+  const view = TITLES[v] ? v : "live";
+  document.getElementById("view-live").hidden = view !== "live" || !run;
+  document.getElementById("no-run").hidden = view !== "live" || !!run;
+  document.getElementById("view-new").hidden = view !== "new";
+  document.getElementById("view-models").hidden = view !== "models";
+  document.getElementById("view-title").textContent = TITLES[view];
+  document.getElementById("sub").textContent = view === "live" && run ? run : "";
+  Shell.setPage(view);
+  if (view === "models") loadModels();
 }
+window.addEventListener("hashchange", showView);
 
 function setRun(id) {
   run = id; eventsAfter = 0; eventLog = [];
-  history.replaceState(null, "", "/?run=" + encodeURIComponent(id));
-  loadRuns().then(poll);
+  history.replaceState(null, "", "/?run=" + encodeURIComponent(id) + "#live");
+  Shell.setCurrent(id); showView(); poll();
 }
 
+// --- live view -----------------------------------------------------------------
 function renderState(s) {
-  lastState = s;
-  document.getElementById("phase").textContent = `phase: ${s.phase}`;
-  document.getElementById("report-link").href = "/report?run=" + encodeURIComponent(s.run_id);
+  document.getElementById("sub").textContent = `${s.run_id} · ${s.phase}`;
   const idx = PHASES.indexOf(s.phase);
   document.getElementById("strip").replaceChildren(...PHASES.map((p, i) =>
     el("span", {class: p === s.phase ? "current" : (idx > i || s.phase === "done") ? "done" : ""}, p.replace("_", " "))));
@@ -172,8 +170,7 @@ function renderState(s) {
     ["tests", `${s.tests.passing} of ${s.tests.total}`], ["hidden", `${s.hidden.passing} of ${s.hidden.total}`],
     ["commits", s.commits], ["tokens in", s.tokens.in.toLocaleString()], ["tokens out", s.tokens.out.toLocaleString()],
     ["cost", "$" + s.cost_usd.toFixed(2)], ["elapsed", fmtDur(elapsed)],
-    ["final-gate cycles", s.final_gate_cycles], ["questions open", s.open_questions.length],
-  ];
+    ["final-gate cycles", s.final_gate_cycles], ["questions open", s.open_questions.length]];
   document.getElementById("counters").replaceChildren(...counters.map(([k, v]) => el("div", {class: "counter"}, el("b", {}, v), el("span", {}, k))));
   document.getElementById("tester").textContent = `tester: ${s.tester.status} · ${s.tester.files} file(s) · ${s.tester.ui_checks} UI check(s)`;
   document.getElementById("tasks").replaceChildren(...(s.tasks.length ? s.tasks.map(t => el("tr", {},
@@ -188,10 +185,9 @@ function renderEvents(newEvents) {
   const box = document.getElementById("events");
   const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 10;
   box.replaceChildren(...eventLog.map(e => {
-    const when = new Date(e.ts).toLocaleTimeString();
     const who = [e.station, e.task, e.role].filter(Boolean).join("/");
     const extra = e.type === "model_call" ? `${e.model || ""} ${e.tokens_in || 0}→${e.tokens_out || 0} tok` : JSON.stringify(e.detail || {}).slice(0, 300);
-    return el("div", {class: "ev"}, `${when} `, el("span", {class: "t t-" + e.type}, e.type), ` ${who} ${extra}`);
+    return el("div", {class: "ev"}, `${new Date(e.ts).toLocaleTimeString()} `, el("span", {class: "t t-" + e.type}, e.type), ` ${who} ${extra}`);
   }));
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
@@ -213,7 +209,7 @@ function renderQuestions(qs) {
 }
 
 async function poll() {
-  if (!run) return;
+  if (!run || document.getElementById("view-live").hidden) return;
   try {
     const [state, status, events, qs, shots] = await Promise.all([
       getJSON("/api/state" + q()), fetch("/api/status" + q()).then(r => r.text()),
@@ -230,13 +226,13 @@ async function poll() {
   } catch (e) { document.getElementById("stuck").textContent = "dashboard: " + e.message; }
 }
 
-document.getElementById("run-picker").addEventListener("change", e => setRun(e.target.value));
-document.getElementById("new-run-toggle").addEventListener("click", () => { const s = document.getElementById("new-run"); s.hidden = !s.hidden; });
 document.getElementById("copy-resume").addEventListener("click", () => navigator.clipboard.writeText(document.getElementById("resume-cmd").textContent));
 document.getElementById("stop").addEventListener("click", async () => {
   if (!run || !confirm(`Stop run ${run} after the current job? It can be resumed later.`)) return;
   try { await postJSON("/api/stop", {run}); poll(); } catch (e) { alert(e.message); }
 });
+
+// --- new run ---------------------------------------------------------------------
 document.getElementById("start").addEventListener("click", async () => {
   const msg = document.getElementById("launch-msg"), err = document.getElementById("launch-error");
   err.textContent = ""; msg.textContent = "starting…";
@@ -245,7 +241,7 @@ document.getElementById("start").addEventListener("click", async () => {
       repo_path: document.getElementById("repo-path").value, create_project: document.getElementById("create-project").checked});
     const wait = async () => {
       const l = await getJSON("/api/launch/" + launch_id);
-      if (l.status === "started") { msg.textContent = "started " + l.run_id; document.getElementById("new-run").hidden = true; setRun(l.run_id); }
+      if (l.status === "started") { msg.textContent = "started " + l.run_id; setRun(l.run_id); }
       else if (l.status === "exited") { msg.textContent = ""; err.textContent = `factory run exited (code ${l.returncode}) before creating a run:\n${l.log_tail}`; }
       else setTimeout(wait, 1000);
     };
@@ -259,7 +255,113 @@ document.getElementById("repo-path").addEventListener("input", () => {
   document.getElementById("create-row").hidden = true; document.getElementById("create-project").checked = false;
 });
 
-loadRuns().then(poll);
+// --- models ----------------------------------------------------------------------
+function allModels() { return models ? models.providers.flatMap(p => p.models.map(m => m.name)) : []; }
+function keyText(k) { return k.set ? (k.hint ? `set, ends in ${k.hint}` : "set") : "not set"; }
+
+async function loadModels() {
+  try { models = await getJSON("/api/models"); } catch (e) { document.getElementById("cfg-errors").textContent = e.message; return; }
+  document.getElementById("cfg-path").textContent = models.config_path;
+  document.getElementById("cfg-errors").textContent = models.errors.length ? "factory.yaml problems:\n" + models.errors.join("\n") : "";
+  document.getElementById("providers").replaceChildren(...(models.providers.length ? models.providers.map(p => {
+    const rows = p.models.map(m => {
+      const out = el("span", {class: "muted"});
+      const btn = el("button", {onclick: async () => {
+        btn.disabled = true; out.className = "muted"; out.textContent = "testing…";
+        try { const r = await postJSON("/api/models/test", {model: m.name}); out.className = r.ok ? "ok" : "error"; out.textContent = (r.ok ? "OK · " : "Failed · ") + r.detail; }
+        catch (e) { out.className = "error"; out.textContent = e.message; }
+        btn.disabled = false;
+      }}, "Test");
+      return el("tr", {}, el("td", {}, m.name), el("td", {}, m.id), el("td", {}, m.context), el("td", {}, el("div", {class: "row"}, btn, out)));
+    });
+    return el("div", {class: "provider"},
+      el("h3", {}, p.name), el("div", {class: "muted"}, `${p.base_url || "(no base URL)"} · key ${p.api_key_env || "–"}: `, el("b", {class: p.key.set ? "ok" : "error"}, keyText(p.key))),
+      el("div", {class: "scroll-x"}, el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "name"), el("th", {}, "model id"), el("th", {}, "context"), el("th", {}, ""))), el("tbody", {}, ...rows))));
+  }) : [el("p", {class: "muted"}, "No providers yet. Add one below.")]));
+  fillPresetSelect(); fillAssign();
+}
+
+function fillPresetSelect() {
+  const sel = document.getElementById("p-preset");
+  if (sel.options.length) return syncProviderForm(false);
+  for (const [k, p] of Object.entries(models.presets)) sel.append(el("option", {value: k}, p.label));
+  sel.addEventListener("change", () => syncProviderForm(true));
+  document.getElementById("p-name").addEventListener("input", () => syncProviderForm(false));
+  syncProviderForm(true);
+  if (!document.getElementById("p-models").children.length) addModelRow();
+}
+
+function syncProviderForm(presetChanged) {
+  const preset = document.getElementById("p-preset").value, name = document.getElementById("p-name"), url = document.getElementById("p-url");
+  if (presetChanged) { name.value = preset === "custom" ? "" : preset; url.value = models.presets[preset].base_url; }
+  const existing = models.providers.find(p => p.name === name.value.trim().toLowerCase());
+  if (presetChanged && existing && existing.base_url) url.value = existing.base_url;
+  const keyState = document.getElementById("p-key-state"), key = document.getElementById("p-key");
+  if (existing && existing.key.set) { keyState.textContent = `(${existing.api_key_env} ${keyText(existing.key)}; leave empty to keep it)`; key.placeholder = "keep the saved key"; }
+  else { keyState.textContent = existing ? `(${existing.api_key_env} not set)` : ""; key.placeholder = "paste the API key"; }
+}
+
+function addModelRow() {
+  const row = el("div", {class: "model-row"},
+    el("input", {placeholder: "model id, e.g. openai/gpt-oss-120b", class: "m-id"}),
+    el("input", {placeholder: "name (optional)", class: "m-name"}),
+    el("input", {type: "number", min: "1", value: "32768", title: "context window (tokens)", class: "m-ctx"}),
+    el("button", {onclick: () => row.remove(), "aria-label": "Remove model"}, "✕"));
+  document.getElementById("p-models").append(row);
+}
+document.getElementById("p-add-model").addEventListener("click", addModelRow);
+
+document.getElementById("p-save").addEventListener("click", async () => {
+  const msg = document.getElementById("p-msg"), err = document.getElementById("p-err"), key = document.getElementById("p-key");
+  msg.textContent = "saving…"; err.textContent = "";
+  const rows = [...document.querySelectorAll("#p-models .model-row")].map(r => ({
+    id: r.querySelector(".m-id").value.trim(), name: r.querySelector(".m-name").value.trim() || null,
+    context: parseInt(r.querySelector(".m-ctx").value, 10) || 32768})).filter(m => m.id);
+  try {
+    const r = await postJSON("/api/models/provider", {preset: document.getElementById("p-preset").value,
+      name: document.getElementById("p-name").value.trim() || null, base_url: document.getElementById("p-url").value.trim(),
+      api_key: key.value.trim() || null, models: rows});
+    key.value = "";
+    document.getElementById("p-models").replaceChildren(); addModelRow();
+    msg.textContent = `saved ${r.provider}: ${r.models.join(", ") || "no model changes"}` + (r.missing_keys.length ? ` · still missing: ${r.missing_keys.join(", ")}` : "");
+    loadModels();
+  } catch (e) { msg.textContent = ""; err.textContent = e.message; }
+});
+
+function fillAssign() {
+  const names = allModels();
+  const def = document.getElementById("a-default");
+  def.replaceChildren(...names.map(n => el("option", {value: n}, n))); def.value = models.default || names[0] || "";
+  document.getElementById("a-fallbacks").replaceChildren(...names.map(n => {
+    const box = el("input", {type: "checkbox", value: n, style: "width:auto"}); box.checked = models.fallbacks.includes(n);
+    return el("label", {class: "row"}, box, n);
+  }));
+  document.getElementById("a-roles").replaceChildren(...models.role_names.map(role => {
+    const sel = el("select", {"data-role": role}, el("option", {value: ""}, "(default)"), ...names.map(n => el("option", {value: n}, n)));
+    sel.value = models.roles[role] || "";
+    return el("label", {}, role, sel);
+  }));
+}
+
+document.getElementById("a-save").addEventListener("click", async () => {
+  const msg = document.getElementById("a-msg"), err = document.getElementById("a-err");
+  msg.textContent = "saving…"; err.textContent = "";
+  const roles = {}; document.querySelectorAll("#a-roles select").forEach(s => roles[s.dataset.role] = s.value || null);
+  const def = document.getElementById("a-default").value;
+  const fallbacks = [...document.querySelectorAll("#a-fallbacks input:checked")].map(b => b.value).filter(n => n !== def);
+  try {
+    const r = await postJSON("/api/models/assign", {default: def, fallbacks, roles});
+    msg.textContent = "saved" + (r.missing_keys.length ? ` · missing keys: ${r.missing_keys.join(", ")}` : "");
+    loadModels();
+  } catch (e) { msg.textContent = ""; err.textContent = e.message; }
+});
+
+// --- start -------------------------------------------------------------------------
+Shell.init({current: run, page: "live", onSelectRun: setRun}).then(data => {
+  if (!run) run = data.default;
+  if (!run && !location.hash) location.hash = data.runs.length ? "#live" : "#new";
+  showView(); poll();
+});
 setInterval(poll, POLL_MS);
 </script>
 </body>

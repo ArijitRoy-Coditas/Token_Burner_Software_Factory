@@ -4,38 +4,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Factory run report</title>
+<link rel="stylesheet" href="/static/shell.css">
 <style>
-  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2230; --muted:#6b7280; --line:#e3e6eb; --accent:#2457d6; --warn:#b26b00; --bar:#c9d6f5; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
-  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 16px; background:var(--card); border-bottom:1px solid var(--line); }
-  header h1 { font-size:16px; margin:0; }
-  main { padding:12px 16px; display:grid; gap:12px; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; overflow-x:auto; }
-  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }
-  table { border-collapse:collapse; width:100%; }
-  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { color:var(--muted); font-weight:600; }
+  main { display:grid; gap:12px; }
+  section { overflow-x:auto; }
+  th, td { padding:4px 8px; white-space:nowrap; }
   td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
-  .where { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:12px; }
+  .where { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap:12px; }
   .where div { border-left:3px solid var(--warn); padding-left:10px; }
   .where ol, .where ul { margin:4px 0 0; padding-left:18px; }
   .bar { height:8px; background:var(--bar); border-radius:4px; }
-  .muted { color:var(--muted); }
-  .error { color:#c0392b; }
   .runs { display:flex; flex-direction:column; gap:2px; max-height:180px; overflow:auto; }
+  .runs label { margin:0; }
 </style>
 </head>
 <body>
-<header>
+<div class="topbar">
+  <button id="menu-btn" class="hamburger" aria-label="Open menu" aria-expanded="false"><span></span></button>
   <h1>Run report</h1>
-  <span id="title" class="muted"></span>
+  <span id="title" class="sub"></span>
   <span style="flex:1"></span>
   <a id="live-link" href="/">live view</a>
-</header>
+</div>
 <main>
   <section>
-    <h2>Where did it go</h2>
+    <h2 class="card">Where did it go</h2>
     <div class="where">
       <div><b>Slowest stations</b><ol id="w-stations"></ol></div>
       <div><b>Most token-heavy roles</b><ol id="w-roles"></ol></div>
@@ -43,41 +36,37 @@
     </div>
   </section>
   <section>
-    <h2>Totals</h2>
+    <h2 class="card">Totals</h2>
     <table><tbody id="totals"></tbody></table>
   </section>
   <section>
-    <h2>Stations</h2>
+    <h2 class="card">Stations</h2>
     <table><thead><tr><th>station</th><th>start</th><th>end</th><th class="num">duration</th><th></th><th class="num">model calls</th><th class="num">tokens in</th><th class="num">tokens out</th><th class="num">cost</th></tr></thead><tbody id="stations"></tbody></table>
   </section>
   <section>
-    <h2>Roles</h2>
+    <h2 class="card">Roles</h2>
     <table><thead><tr><th>role</th><th class="num">model calls</th><th class="num">tokens in</th><th class="num">tokens out</th><th class="num">cost</th><th class="num">retries</th><th class="num">fallbacks</th><th class="num">tool calls</th><th class="num">tool denials</th></tr></thead><tbody id="roles"></tbody></table>
   </section>
   <section>
-    <h2>Loops</h2>
+    <h2 class="card">Loops</h2>
     <table><thead><tr><th>task</th><th>title</th><th>status</th><th class="num">builder runs</th><th class="num">review rounds</th></tr></thead><tbody id="tasks"></tbody></table>
     <p id="loop-counts"></p>
   </section>
   <section>
-    <h2>Compare runs</h2>
+    <h2 class="card">Compare runs</h2>
     <div class="runs" id="run-list"></div>
     <p><button id="compare-btn">Compare selected</button></p>
     <table><thead id="cmp-head"></thead><tbody id="cmp-body"></tbody></table>
   </section>
   <p id="err" class="error"></p>
 </main>
+<script src="/static/shell.js"></script>
 <script>
 const params = new URLSearchParams(location.search);
 let run = params.get("run");
 let compare = (params.get("compare") || "").split(",").filter(Boolean);
 
-function el(tag, attrs = {}, ...children) {
-  const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) { if (k === "class") n.className = v; else n.setAttribute(k, v); }
-  for (const c of children) n.append(c instanceof Node ? c : document.createTextNode(String(c ?? "")));
-  return n;
-}
+const el = Shell.el;
 const num = v => el("td", {class: "num"}, typeof v === "number" ? v.toLocaleString() : v);
 const money = v => "$" + v.toFixed(2);
 function fmtDur(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
@@ -90,7 +79,7 @@ async function load() {
   const r = await fetch("/api/report?" + p);
   if (!r.ok) { document.getElementById("err").textContent = (await r.json().catch(() => ({}))).detail || r.statusText; return; }
   const {report: rep, compare: rows} = await r.json();
-  run = rep.run_id;
+  if (run !== rep.run_id) { run = rep.run_id; Shell.setCurrent(run); }
   document.getElementById("title").textContent = `${rep.run_id} · team ${rep.team} · ${rep.phase}`;
   document.getElementById("live-link").href = "/?run=" + encodeURIComponent(rep.run_id);
   const w = rep.where;
@@ -133,7 +122,7 @@ async function loadRunList() {
   document.getElementById("run-list").replaceChildren(...data.runs.map(r => {
     const box = el("input", {type: "checkbox", value: r.run_id});
     box.checked = compare.includes(r.run_id) || r.run_id === run;
-    return el("label", {}, box, ` ${r.run_id} (${r.phase})`);
+    return el("label", {class: "row"}, box, ` ${r.run_id} (${r.phase})`);
   }));
 }
 
@@ -144,6 +133,9 @@ document.getElementById("compare-btn").addEventListener("click", () => {
   load();
 });
 
+Shell.init({current: run, page: "report", onSelectRun: id => {
+  run = id; compare = []; history.replaceState(null, "", "/report?run=" + encodeURIComponent(id)); load().then(loadRunList);
+}});
 load().then(loadRunList);
 setInterval(load, 5000);
 </script>

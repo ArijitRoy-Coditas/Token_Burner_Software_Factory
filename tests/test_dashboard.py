@@ -42,10 +42,12 @@ class FakeProc:
 class Recorder:
     def __init__(self, proc: FakeProc | None = None):
         self.calls: list[tuple[list[str], Path, Path]] = []
+        self.envs: list[dict[str, str]] = []
         self.proc = proc or FakeProc()
 
-    def __call__(self, argv: list[str], log: Path, cwd: Path) -> FakeProc:
+    def __call__(self, argv: list[str], log: Path, cwd: Path, env: dict[str, str]) -> FakeProc:
         self.calls.append((argv, log, cwd))
+        self.envs.append(env)
         return self.proc
 
 
@@ -56,7 +58,8 @@ def setup(tmp_path: Path):
     cfg = tmp_path / "factory.yaml"
     cfg.write_text(CONFIG.format(home=home), encoding="utf-8")
     launcher = Recorder()
-    ctx = DashboardContext(home=home, config_path=cfg, cwd=tmp_path, port=PORT, launcher=launcher)
+    ctx = DashboardContext(home=home, config_path=cfg, cwd=tmp_path, port=PORT, launcher=launcher,
+                           secrets_path=tmp_path / "secrets.env")
     client = TestClient(create_app(ctx), base_url=BASE, client=("127.0.0.1", 50000))
     return ctx, client, store, launcher
 

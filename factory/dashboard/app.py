@@ -1,10 +1,14 @@
 """Control screen (SPEC §15, FR-16).
 
-A FastAPI app with two static pages (``index.html``: live run; ``report.html``:
-run report and comparison). It only **reads** run files; the only writes are the
-ones §15 allows: ``answers.jsonl`` (answer), ``STOP`` (stop) and, for the New run
-form, ``<home>/launches/<launch_id>/`` (the ticket and the child's log) before it
-starts ``factory run`` as a background process with the same config.
+A FastAPI app with two static pages (``index.html``: live run, New run and
+Models views; ``report.html``: run report and comparison) sharing a side panel
+(``shell.js``/``shell.css``). It only **reads** run files; the only writes are the
+ones §15 allows: ``answers.jsonl`` (answer), ``STOP`` (stop), for the New run
+form ``<home>/launches/<launch_id>/`` before it starts ``factory run`` as a
+background process with the same config, and for the Models page factory.yaml
+(validated, ``.bak`` kept; ``models_api.py``) and the secrets file (keys only,
+mode 600; ``secrets.save_key``). Runs it starts get their keys from the secrets
+file the dashboard loaded (``secrets.child_env``).
 
 Always bound to 127.0.0.1. Every request must carry a loopback ``Host``
 (``127.0.0.1:<port>`` or ``localhost:<port>``) so a DNS-rebinding page cannot
@@ -17,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,10 +29,14 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from factory.config import ConfigError, load_config, missing_env_vars
+from factory import secrets
+from factory.config import ConfigError, FactoryConfig, load_config, missing_env_vars
+from factory.dashboard import models_api
 from factory.events import complete_lines
 from factory.gates.integrity import GitError, run_git_checked
 from factory.questions import QuestionError, answer_open_question, open_questions
@@ -45,18 +54,24 @@ LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
 _SCREENSHOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(png|jpe?g|webp)$")
 _LAUNCH_RE = re.compile(r"^[0-9a-f]{12}$")
 
-Launcher = Callable[[list[str], Path, Path], Any]  # (argv, log_path, cwd) -> Popen-like
+Launcher = Callable[[list[str], Path, Path, dict[str, str]], Any]  # (argv, log, cwd, env) -> Popen-like
 
 
-def spawn_detached(argv: list[str], log_path: Path, cwd: Path) -> subprocess.Popen:
+def spawn_detached(argv: list[str], log_path: Path, cwd: Path, env: dict[str, str]) -> subprocess.Popen:
     """Start ``factory run`` in its own session (it outlives the dashboard). No
-    shell; it inherits this process's environment, which is how a CLI run gets
-    the provider keys too."""
+    shell; ``env`` is the dashboard's environment plus the secrets-file keys the
+    config needs (``secrets.child_env``)."""
     with open(log_path, "ab") as log:
         return subprocess.Popen(
             argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            cwd=cwd, start_new_session=True,
+            cwd=cwd, env=env, start_new_session=True,
         )
+
+
+def _llm_client(config: FactoryConfig):  # noqa: ANN202 - LLMClient (a context manager)
+    from factory.llm.client import LLMClient
+
+    return LLMClient(config)
 
 
 @dataclass
@@ -83,6 +98,9 @@ class DashboardContext:
     port: int = DEFAULT_PORT
     launcher: Launcher = spawn_detached
     launches: dict[str, Launch] = field(default_factory=dict)
+    secrets_path: Path | None = None  # None = ~/.config/factory/secrets.env
+    client_factory: Callable[[FactoryConfig], Any] = _llm_client  # Models "Test" ping
+    config_lock: Any = field(default_factory=threading.Lock)
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -103,6 +121,10 @@ class StopBody(BaseModel):
     run: str | None = None
 
 
+class TestModelBody(BaseModel):
+    model: str = Field(max_length=64)
+
+
 class NewRunBody(BaseModel):
     ticket_text: Annotated[str, Field(max_length=4 * MAX_TICKET_BYTES)]  # hard cap; the byte check gives the message
     repo_path: Annotated[str, Field(max_length=4096)]
@@ -117,7 +139,18 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         problem = _request_problem(ctx, request)
         if problem:
             return JSONResponse({"detail": problem}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-cache"  # pages and data always revalidate
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_body(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default 422 echoes the rejected input back; a body can hold an API key.
+        detail = [{"loc": list(e.get("loc", ())), "msg": e.get("msg", ""), "type": e.get("type", "")}
+                  for e in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # --- pages ---------------------------------------------------------
 
@@ -218,6 +251,27 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         return {"report": result.model_dump(mode="json"),
                 "compare": [r.model_dump(mode="json") for r in rows] if ids else []}
 
+    # --- Models (§15 Models) --------------------------------------------
+
+    @app.get("/api/models")
+    def models_view() -> dict[str, Any]:
+        secrets.load_file(ctx.secrets_path)  # pick up hand edits of the secrets file
+        return _models_call(lambda: models_api.view(ctx.config_path))
+
+    @app.post("/api/models/provider")
+    def models_provider(body: models_api.ProviderIn) -> dict[str, Any]:
+        with ctx.config_lock:
+            return _models_call(lambda: models_api.add_provider(ctx.config_path, body, ctx.secrets_path))
+
+    @app.post("/api/models/assign")
+    def models_assign(body: models_api.AssignIn) -> dict[str, Any]:
+        with ctx.config_lock:
+            return _models_call(lambda: models_api.assign(ctx.config_path, body))
+
+    @app.post("/api/models/test")
+    def models_test(body: TestModelBody) -> dict[str, Any]:
+        return _models_call(lambda: models_api.test_model(ctx.config_path, body.model, ctx.client_factory))
+
     # --- New run (AC-16.4) ---------------------------------------------
 
     @app.post("/api/runs")
@@ -233,6 +287,13 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         return describe_launch(launch)
 
     return app
+
+
+def _models_call(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return fn()
+    except models_api.ModelsError as exc:
+        raise HTTPException(exc.status, {"errors": exc.errors}) from exc
 
 
 # --- request checks ---------------------------------------------------------
@@ -278,9 +339,8 @@ def _store(ctx: DashboardContext, run: str | None) -> RunStore:
 
 def _missing_keys_message(names: list[str]) -> str:
     verb = "is" if len(names) == 1 else "are"
-    return (f"{', '.join(names)} {verb} not set in the terminal that started the dashboard. "
-            "Load your keys there (set -a; source ~/.config/factory/secrets.env; set +a) "
-            "and restart the dashboard.")
+    return (f"{', '.join(names)} {verb} not set in the terminal that started the dashboard "
+            "or in the secrets file. Add the key on the Models page.")
 
 
 def _can_create(repo: Path) -> bool:
@@ -296,8 +356,9 @@ def _offer_create(message: str) -> HTTPException:
 
 
 def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
-                  create_project: bool = False) -> Path:
-    """Validate a New run request; returns the resolved repo path. Raises HTTPException(400).
+                  create_project: bool = False) -> tuple[Path, FactoryConfig]:
+    """Validate a New run request; returns the resolved repo path and the config.
+    Raises HTTPException(400).
     Creates nothing: a new project is made by ``init_new_project`` after every check passed."""
     if not ticket_text.strip():
         raise HTTPException(400, "the ticket is empty")
@@ -325,10 +386,11 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         config = load_config(ctx.config_path, check_env=False)
     except ConfigError as exc:
         raise HTTPException(400, f"{ctx.config_path}: " + "; ".join(exc.errors)) from exc
+    secrets.load_file(ctx.secrets_path)  # a key saved or edited since startup counts
     missing = missing_env_vars(config)
     if missing:
         raise HTTPException(400, _missing_keys_message(missing))
-    return repo
+    return repo, config
 
 
 def init_new_project(ctx: DashboardContext, repo: Path) -> None:
@@ -358,7 +420,7 @@ def run_argv(ctx: DashboardContext, ticket: Path, repo: Path, run_id_file: Path)
 
 def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
               create_project: bool = False) -> Launch:
-    repo = check_new_run(ctx, ticket_text, repo_path, create_project)
+    repo, config = check_new_run(ctx, ticket_text, repo_path, create_project)
     if create_project:
         init_new_project(ctx, repo)
     launch_id = uuid.uuid4().hex[:12]
@@ -368,7 +430,7 @@ def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
     ticket.write_text(ticket_text if ticket_text.endswith("\n") else ticket_text + "\n", encoding="utf-8")
     argv = run_argv(ctx, ticket, repo, launch.run_id_file)
     try:
-        launch.process = ctx.launcher(argv, launch.log, ctx.cwd)
+        launch.process = ctx.launcher(argv, launch.log, ctx.cwd, secrets.child_env(config.required_env_vars()))
     except OSError as exc:
         raise HTTPException(500, f"could not start factory run: {exc}") from exc
     ctx.launches[launch_id] = launch
@@ -434,6 +496,9 @@ def serve_in_background(ctx: DashboardContext):  # noqa: ANN201 - threading.Thre
 
 
 def context_for(config_path: Path, home: Path, default_run: str | None = None,
-                port: int = DEFAULT_PORT) -> DashboardContext:
+                port: int = DEFAULT_PORT, secrets_path: Path | None = None) -> DashboardContext:
+    """Dashboard context; loads the secrets file so the Models page, Test pings and
+    runs started from the page have the keys without loading them in the terminal."""
+    secrets.load_file(secrets_path)
     return DashboardContext(home=home, config_path=Path(config_path).resolve(), cwd=Path(os.getcwd()),
-                            default_run=default_run, port=port)
+                            default_run=default_run, port=port, secrets_path=secrets_path)

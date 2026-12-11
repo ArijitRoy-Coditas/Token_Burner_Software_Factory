@@ -66,6 +66,18 @@
   - Tests: test_report, test_dashboard, test_status, test_questions, test_escalation. 629 → 696 passed
     (`uv run pytest -q -o addopts=""`), no network / no model APIs / no real server.
 
+- M7.5 dashboard layout + Models page — NOT yet committed/tagged
+  - Hamburger side panel (static/shell.js + shell.css, both pages): Live view, New run, Run report, Models, run list
+    with phase badge and date. New run and Models are hash views of index.html. Checked at phone and desktop width.
+  - Models page (dashboard/models_api.py): add/update provider from presets (OpenRouter, Groq, NVIDIA NIM, xAI,
+    Custom) + models, per-model Test (the doctor ping), default/fallbacks/per-role choices. Saves validate a
+    candidate with load_config, keep factory.yaml.bak, then replace atomically. Existing Groq/gptoss shows as set.
+  - Keys: only in ~/.config/factory/secrets.env (mode 600, dir 700) via secrets.save_key; factory.yaml holds the env
+    var name; responses show "set, ends in …xxxx"; 422 errors never echo bodies; dashboard loads the file at start,
+    before each New run and after saves, and passes keys to `factory run` children (secrets.child_env).
+  - SPEC §10.3, §15 (Layout, Models), §21, §23.8 and REQUIREMENTS AC-16.7 updated.
+  - Tests: test_models_page.py (26). 696 → 722 passed (`uv run pytest -q -o addopts=""`).
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in
@@ -164,6 +176,12 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - M4 leaves clean seams for later milestones: the Reviewer slots between gate-pass and `approved` (M6); the Tester
   track + final gate + Fixer sit after `building` (M5); `shipping`/`ci_wait` + `GitHubVCS` are M10; `standards_check`
   on `GateContext` is still `None` until M12.
+
+## For the human to check (M7.5)
+- Start `factory dashboard` in a terminal WITHOUT `source secrets.env`: the Models page should show groq / gptoss with
+  "set, ends in …" and Test should say OK (real network call); New run should start without the terminal keys.
+- The first save from the Models page rewrites factory.yaml without its comments (the original is factory.yaml.bak).
+- A secrets-file value now overrides the same name exported in the terminal (SPEC §23.8).
 
 ## For the human to check (M7)
 - BUILD_PLAN M7 "Check it yourself": compare a status report character by character with the slides format
