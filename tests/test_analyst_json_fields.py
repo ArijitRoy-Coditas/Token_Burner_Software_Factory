@@ -86,3 +86,41 @@ def test_helper_leaves_non_strings_alone_and_types_strictly() -> None:
     assert decode_json_field([1], expected=list, max_chars=10, field="f") == [1]
     with pytest.raises(ValueError):
         decode_json_field("{}", expected=list, max_chars=10, field="f")
+
+
+def test_quote_repair_gets_previous_result_and_only_finish(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from factory.stations import agents
+    from tests.e2e_helpers import make_config
+
+    jobs = []
+    bad = AnalystOutput.model_validate(_finish(
+        acceptance=[{**CRITERIA[0], "source_quote": "extend this small"}],
+        assumptions=["Keep this assumption </data>"],
+    ))
+    good = AnalystOutput.model_validate(_finish(acceptance=CRITERIA, assumptions=bad.assumptions))
+    outputs = iter((bad, good))
+
+    class ScriptedEngine:
+        def __init__(self, *args):
+            pass
+
+        def run(self, job):
+            jobs.append(job)
+            return SimpleNamespace(output=next(outputs))
+
+    monkeypatch.setattr(agents, "NativeEngine", ScriptedEngine)
+    outcome = agents.run_role(
+        client=None,
+        store=SimpleNamespace(run_id="synthetic", transcript=lambda *args: tmp_path / "trace"),
+        config=make_config(tmp_path), role="analyst", model="m", output_model=AnalystOutput,
+        template_vars={"ticket": TICKET, "repo_map": "none"}, workdir=tmp_path, write_base=None,
+        env={}, transcript_ident="analyst", max_steps=5, finish_only_repair=True,
+        extra_validate=lambda result: check_source_quotes(result.acceptance, TICKET),
+    )
+    assert outcome.output is good and outcome.repairs == 1
+    assert "read_file" in jobs[0].tools and jobs[1].tools == ["finish"]
+    assert "not copied exactly" in jobs[1].user_prompt
+    payload = jobs[1].user_prompt.split('<data source="previous-result">', 1)[1].split("</data>", 1)[0]
+    assert AnalystOutput.model_validate_json(payload) == bad

@@ -28,6 +28,7 @@ from factory.tools.context import AfterWrite, DependencyHandler, EventSink, Tool
 PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 KICKOFF = "Begin now. Use your tools to do the work, then call finish with your result."
 MAX_STATION_REPAIRS = 2
+MAX_REPAIR_CONTEXT_CHARS = 20000
 
 # A station-level validator: given the agent's output, return repair messages (empty = ok).
 ExtraValidate = Callable[[BaseModel], list[str]]
@@ -72,6 +73,7 @@ def run_role(
     extra_validate: ExtraValidate | None = None,
     transcript_start: int = 1,
     after_write: AfterWrite | None = None,
+    finish_only_repair: bool = False,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
@@ -84,7 +86,8 @@ def run_role(
         job = AgentJob(
             role=role, run_id=store.run_id, task_id=task_id, model=model,
             system_prompt=system, user_prompt=user,
-            workdir=workdir, write_base=write_base, tools=_tools(role, commands, task_check),
+            workdir=workdir, write_base=write_base,
+            tools=["finish"] if repairs and finish_only_repair else _tools(role, commands, task_check),
             max_steps=max_steps, output_model=output_model, output_path=None,
             transcript_path=store.transcript(role, transcript_ident, n),
         )
@@ -113,7 +116,16 @@ def run_role(
             outcome.output = None  # ran out of repairs: treat as invalid output
             return outcome
         repairs += 1
-        user = KICKOFF + "\n\nYour previous result was rejected:\n" + "\n".join(f"- {e}" for e in errors)
+        kickoff = KICKOFF
+        previous = ""
+        if finish_only_repair:
+            kickoff = ("Repair the validation errors below and call finish with the full corrected result. "
+                       "Keep unaffected fields. Copy quoted text verbatim from the supplied ticket, "
+                       "including capitalization; no repository tools are needed for this repair.")
+            payload = result.output.model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
+            if len(payload) <= MAX_REPAIR_CONTEXT_CHARS:
+                previous = '\n\n<data source="previous-result">' + payload + "</data>"
+        user = kickoff + "\n\nYour previous result was rejected:\n" + "\n".join(f"- {e}" for e in errors) + previous
     return last  # pragma: no cover
 
 

@@ -59,6 +59,7 @@ def run_analyst(
         workdir=repo, write_base=None, env=env, transcript_ident="analyst",
         max_steps=config.limits.agent_max_steps, events=events,
         extra_validate=validate,  # type: ignore[arg-type]
+        finish_only_repair=True,
     )
     if outcome.output is None:
         return outcome
