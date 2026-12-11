@@ -16,13 +16,13 @@ Steps:
 6. For anything unclear: choose the most reasonable reading that fits the existing code, and record it under Assumptions. Only if two readings would lead to very different software AND the code gives no hint, set blocking_question (with 2-3 options and your recommended default).
 7. Call finish with spec_md (all headings below), acceptance (array), assumptions (array), and blocking_question (null unless needed). Every acceptance object must include all five keys: id, statement, type, source_quote, how_to_verify. For example: {"id":"AC-1","statement":"The public function returns the requested value","type":"logic","source_quote":"<exact words copied from the ticket above>","how_to_verify":"Call the public function with specified input and assert the required output"}. The example explains the shape only; use the actual ticket for every value. Keep all other valid fields when repairing one field. Use the ticket already supplied above; do not look for a ticket file, and use only repo-relative paths when reading project files.
 
-spec_md sections, in order:
+Use exactly the following Markdown headings, in this order. Do not append any words, punctuation or explanations to a heading. Put numbered behaviour and AC references below its heading, and write none below an inapplicable API or UI section.
 # Spec: <title>
 ## Goal
 ## Users and scenarios
-## Functional behaviour      (numbered; reference AC ids)
-## API / data changes        ("none" if none)
-## UI changes                ("none" if none)
+## Functional behaviour
+## API / data changes
+## UI changes
 ## Rules that apply
 ## Out of scope
 ## Assumptions
