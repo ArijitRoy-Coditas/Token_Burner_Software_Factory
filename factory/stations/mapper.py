@@ -122,10 +122,17 @@ def _rules_blob(repo: Path) -> str:
 def _merge_commands(repo: Path, out: MapperOutput) -> Commands:
     detected = detect(repo)
     mc = out.commands
+    # Setup already runs before baseline. Repeating it as a build may try to
+    # recreate a linked dependency directory in a later gate worktree.
+    proposed_build = mc.build
+    if proposed_build:
+        stages = [stage.strip() for stage in proposed_build.split("&&")]
+        if all(stage in detected.install for stage in stages):
+            proposed_build = None
     commands = Commands(
         runner=detected.runner,
         install=list(detected.install),
-        build=mc.build or detected.build,
+        build=proposed_build or detected.build,
         lint=mc.lint,
         start=mc.start,
         start_url=mc.start_url,

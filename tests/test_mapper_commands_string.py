@@ -64,3 +64,25 @@ def test_no_ui_auth_labels_mean_absent(value):
 def test_does_not_accept_an_invalid_real_auth_shape():
     with pytest.raises(ValidationError):
         _out({"ui_auth": {"kind": "env", "vars": {}}})
+
+
+@pytest.mark.parametrize("build", [
+    "python3 -m venv .venv",
+    "python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -q -r requirements.txt",
+])
+def test_mapper_does_not_repeat_detected_setup_as_a_build(tmp_path, build):
+    from factory.stations.mapper import _merge_commands
+
+    (tmp_path / "requirements.txt").write_text("pytest\n")
+    commands = _merge_commands(tmp_path, _out({"build": build}))
+    assert commands.runner == "pytest"
+    assert "python3 -m venv .venv" in commands.install
+    assert commands.build is None
+    assert commands.test and commands.test.startswith("pytest ")
+
+
+def test_mapper_preserves_distinct_build_command(tmp_path):
+    from factory.stations.mapper import _merge_commands
+
+    (tmp_path / "requirements.txt").write_text("pytest\n")
+    assert _merge_commands(tmp_path, _out({"build": "python3 -m build"})).build == "python3 -m build"
