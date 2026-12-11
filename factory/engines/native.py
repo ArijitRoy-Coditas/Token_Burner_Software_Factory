@@ -6,7 +6,20 @@ the model calls ``finish`` with arguments that validate against the role's outpu
 model. Up to 2 finish repairs are allowed; a ``ContextTooLargeForProvider`` is
 caught and the context trimmed before retrying; a step with no tool call gets a
 reminder. The whole conversation is written to a redacted JSONL transcript.
+
+Provider rejections (§9.2): a ``ToolCallRejected`` (the provider refused the
+model's tool call) costs a step and is retried once with the provider's message
+as a user turn; twice in a row ends the job. Any other ``ModelCallFailed`` ends
+the job with that error. ``ModelUnavailable`` (an outage) propagates to the
+orchestrator, which escalates (§16 a).
+
+Repeats (§8.2): a tool call identical (normalised) to the previous one, or one
+whose result equals the previous result, is answered with REPEAT_MESSAGE instead
+of its result (an identical call is not run again). The MAX_REPEATS-th repeat
+in a job ends it.
 """
+
+import posixpath
 
 import json
 import time
@@ -25,8 +38,10 @@ from factory.llm.client import (
     ContextTooLargeForProvider,
     LLMClient,
     Message,
+    ModelCallFailed,
     ModelUnavailable,
     ToolCall,
+    ToolCallRejected,
     trim_tool_results,
 )
 from factory.llm.pricing import estimate_prompt_tokens
@@ -40,6 +55,10 @@ TRIM_THRESHOLD = 0.7  # trim when estimated tokens exceed this fraction of conte
 TRIM_KEEP_LAST = 6
 MAX_TOOL_RESULT_CHARS = 16000
 NUDGE = "You did not call a tool. Use a tool or call finish."
+REPEAT_MESSAGE = "You already have this result; use it or finish."
+MAX_REPEATS = 4  # the 4th repeated tool call in a job ends it
+REJECTED_TOOL_CALL = ("The provider rejected your last tool call before it ran:\n{detail}\n"
+                      "Call the tool again with arguments that match its schema exactly, or call finish.")
 
 ContextFactory = Callable[[AgentJob], ToolContext]
 
@@ -48,6 +67,10 @@ ContextFactory = Callable[[AgentJob], ToolContext]
 class _State:
     repairs: int = 0
     denials: int = 0
+    repeats: int = 0
+    rejected_in_a_row: int = 0
+    last_call: str | None = None  # normalised signature of the previous tool call
+    last_result: str | None = None
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd: float = 0.0
@@ -116,6 +139,19 @@ class NativeEngine:
                 # every model failed: not this job's fault. The orchestrator escalates
                 # (§16 a) instead of counting a failed builder run or failing the station.
                 raise
+            except ToolCallRejected as exc:
+                steps += 1  # a rejected tool call is a normal step
+                state.rejected_in_a_row += 1
+                if state.rejected_in_a_row > 1:
+                    return self._result(job, "error", None, steps, state, start,
+                                        f"the provider rejected the model's tool call twice in a row: {exc.detail}")
+                note: Message = {"role": "user", "content": REJECTED_TOOL_CALL.format(detail=exc.detail)}
+                state.messages.append(note)
+                transcript.write(note)
+                continue
+            except ModelCallFailed as exc:
+                return self._result(job, "error", None, steps, state, start, str(exc))
+            state.rejected_in_a_row = 0
             steps += 1
             self._account(state, resp)
             state.messages.append(resp.message)
@@ -148,6 +184,11 @@ class NativeEngine:
         finished = False
         output: BaseModel | None = None
         for call in calls:
+            signature = _signature(call)
+            if call.name != FINISH_NAME and signature is not None and signature == state.last_call:
+                state.repeats += 1  # identical to the previous call: not run again
+                self._append_tool_result(state.messages, call, REPEAT_MESSAGE, transcript)
+                continue
             outcome = self.registry.execute(call, ctx)
             if outcome.is_finish:
                 obj, error = _validate_finish(job.output_model, outcome.finish_args or {})
@@ -161,7 +202,14 @@ class NativeEngine:
             else:
                 content = outcome.content
                 if outcome.denied:
-                    state.denials += 1
+                    state.denials += 1  # denials have their own limit (MAX_DENIALS), not repeats
+                else:
+                    if state.last_result is not None and content == state.last_result:
+                        state.repeats += 1  # same result as the previous call
+                        content = REPEAT_MESSAGE
+                    else:
+                        state.last_result = content
+                    state.last_call = signature
             self._append_tool_result(state.messages, call, content, transcript)
 
         if finished:
@@ -173,6 +221,9 @@ class NativeEngine:
         if state.denials >= MAX_DENIALS:
             return self._result(job, "error", None, steps, state, start,
                                 f"too many denied tool calls ({state.denials})")
+        if state.repeats >= MAX_REPEATS:
+            return self._result(job, "error", None, steps, state, start,
+                                f"repeated the same tool call or result {state.repeats} times; stopped the job")
         return None
 
     def _append_tool_result(
@@ -233,6 +284,30 @@ class NativeEngine:
 
 
 # --- helpers ----------------------------------------------------------------
+
+FINISH_NAME = "finish"
+_PATH_KEYS = frozenset({"path", "glob"})
+
+
+def _signature(call: ToolCall) -> str | None:
+    """The call's name + arguments, normalised (key order, ``./x`` vs ``x/``,
+    whitespace around strings); None if the arguments are not a JSON object."""
+    try:
+        args = json.loads(call.arguments or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(args, dict):
+        return None
+    norm: dict[str, Any] = {}
+    for key, value in args.items():
+        if isinstance(value, str):
+            value = value.strip()
+            if key in _PATH_KEYS:
+                value = posixpath.normpath(value) if value else "."
+        norm[key] = value
+    if call.name == "list_files":
+        norm.setdefault("path", ".")
+    return call.name + json.dumps(norm, sort_keys=True, ensure_ascii=False)
 
 
 def _validate_finish(

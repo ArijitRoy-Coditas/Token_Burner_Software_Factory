@@ -32,6 +32,15 @@
   .provider { border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:10px; }
   .provider h3 { margin:0 0 4px; font-size:15px; }
   .model-row { display:grid; grid-template-columns:2fr 1fr 110px auto; gap:6px; align-items:center; margin-bottom:6px; }
+  .provider .head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between; }
+  .provider .head .row { gap:6px; }
+  .mark-ok { color:var(--ok); font-weight:600; } .mark-bad { color:var(--bad); font-weight:600; }
+  .confirm { border:1px solid var(--bad); border-radius:8px; padding:8px; margin:8px 0; }
+  .fetch { border:1px solid var(--line); border-radius:8px; padding:8px; margin-top:8px; }
+  .fetch-list { max-height:240px; overflow:auto; display:flex; flex-direction:column; gap:2px; margin-top:6px; }
+  .fetch-list button { text-align:left; font:12px/1.4 ui-monospace, monospace; overflow-wrap:anywhere; }
+  td input { min-width:80px; }
+  .warn { color:var(--warn); }
   .roles { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; }
   @media (max-width: 640px) { .counters { grid-template-columns:repeat(2, 1fr); } .model-row { grid-template-columns:1fr; } }
 </style>
@@ -72,7 +81,8 @@
     <h2 class="card">New run</h2>
     <p class="muted">Writes ticket.md and starts <code>factory run</code> in the background with this dashboard's config and the keys from the Models page. Only on 127.0.0.1.</p>
     <label>Ticket (markdown; the first heading is the title)<textarea id="ticket-text" placeholder="# Add a price filter&#10;&#10;…"></textarea></label>
-    <label>Repo path (local git repo; the factory works on its own clone)<input id="repo-path" placeholder="/home/me/code/target-repo"></label>
+    <label>Repo path (local git repo; the factory works on its own clone)<input id="repo-path" placeholder="/home/me/code/target-repo" autocomplete="off"></label>
+    <div id="repo-check" class="muted" aria-live="polite"></div>
     <label id="create-row" class="row" hidden><input type="checkbox" id="create-project" style="width:auto"> Create new project here (new folder, <code>git init</code>, one empty initial commit)</label>
     <div class="row" style="margin-top:8px"><button id="start" class="primary">Start</button><span id="launch-msg" class="muted"></span></div>
     <div id="launch-error" class="error"></div>
@@ -87,7 +97,7 @@
       <div id="providers"></div>
     </section>
     <section>
-      <h2 class="card">Add or update a provider</h2>
+      <div class="row" style="justify-content:space-between"><h2 class="card" id="p-title" style="margin:0">Add a provider</h2><button id="p-cancel" hidden>Cancel edit</button></div>
       <label>Provider <select id="p-preset"></select></label>
       <label>Name (used in factory.yaml)<input id="p-name" autocomplete="off"></label>
       <label>Base URL<input id="p-url" autocomplete="off"></label>
@@ -104,6 +114,7 @@
       <div id="a-fallbacks"></div>
       <div class="muted" style="margin-top:8px">Per role (optional)</div>
       <div class="roles" id="a-roles"></div>
+      <div id="a-warn" class="warn" style="margin-top:8px"></div>
       <div class="row" style="margin-top:8px"><button id="a-save" class="primary">Save choices</button><span id="a-msg" class="muted"></span></div>
       <div id="a-err" class="error"></div>
     </section>
@@ -251,34 +262,183 @@ document.getElementById("start").addEventListener("click", async () => {
     if (e.canCreate) document.getElementById("create-row").hidden = false;
   }
 });
+// check the repo path as it is typed (debounced): new project / existing repo / error
+let repoTimer = null, repoSeq = 0;
 document.getElementById("repo-path").addEventListener("input", () => {
-  document.getElementById("create-row").hidden = true; document.getElementById("create-project").checked = false;
+  clearTimeout(repoTimer);
+  repoTimer = setTimeout(checkRepoPath, 400);
 });
+async function checkRepoPath() {
+  const seq = ++repoSeq, path = document.getElementById("repo-path").value;
+  const out = document.getElementById("repo-check"), row = document.getElementById("create-row"), box = document.getElementById("create-project");
+  let r;
+  try { r = await getJSON("/api/repo-check?" + new URLSearchParams({path})); } catch (e) { r = {state: "error", message: e.message}; }
+  if (seq !== repoSeq) return; // a newer check is on its way
+  const creatable = r.state === "missing" || r.state === "empty";
+  row.hidden = !creatable; box.checked = creatable;
+  out.className = r.state === "git" ? "ok" : (r.state === "not_git" || r.state === "not_dir" || r.state === "error") ? "error" : "muted";
+  out.textContent = r.message || "";
+}
 
 // --- models ----------------------------------------------------------------------
+let editing = null;            // provider name loaded into the form, or null (adding)
+const fetched = {};            // provider -> {ids, error, filter, open}
+const testing = new Set();     // models with a Test in flight
 function allModels() { return models ? models.providers.flatMap(p => p.models.map(m => m.name)) : []; }
+function findModel(name) { for (const p of models.providers) for (const m of p.models) if (m.name === name) return m; return null; }
+function failedTest(name) { const m = findModel(name); return m && m.last_test && !m.last_test.ok ? m.last_test : null; }
 function keyText(k) { return k.set ? (k.hint ? `set, ends in ${k.hint}` : "set") : "not set"; }
 
 async function loadModels() {
   try { models = await getJSON("/api/models"); } catch (e) { document.getElementById("cfg-errors").textContent = e.message; return; }
   document.getElementById("cfg-path").textContent = models.config_path;
   document.getElementById("cfg-errors").textContent = models.errors.length ? "factory.yaml problems:\n" + models.errors.join("\n") : "";
-  document.getElementById("providers").replaceChildren(...(models.providers.length ? models.providers.map(p => {
-    const rows = p.models.map(m => {
-      const out = el("span", {class: "muted"});
-      const btn = el("button", {onclick: async () => {
-        btn.disabled = true; out.className = "muted"; out.textContent = "testing…";
-        try { const r = await postJSON("/api/models/test", {model: m.name}); out.className = r.ok ? "ok" : "error"; out.textContent = (r.ok ? "OK · " : "Failed · ") + r.detail; }
-        catch (e) { out.className = "error"; out.textContent = e.message; }
-        btn.disabled = false;
-      }}, "Test");
-      return el("tr", {}, el("td", {}, m.name), el("td", {}, m.id), el("td", {}, m.context), el("td", {}, el("div", {class: "row"}, btn, out)));
-    });
-    return el("div", {class: "provider"},
-      el("h3", {}, p.name), el("div", {class: "muted"}, `${p.base_url || "(no base URL)"} · key ${p.api_key_env || "–"}: `, el("b", {class: p.key.set ? "ok" : "error"}, keyText(p.key))),
-      el("div", {class: "scroll-x"}, el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "name"), el("th", {}, "model id"), el("th", {}, "context"), el("th", {}, ""))), el("tbody", {}, ...rows))));
-  }) : [el("p", {class: "muted"}, "No providers yet. Add one below.")]));
-  fillPresetSelect(); fillAssign();
+  if (editing && !models.providers.some(p => p.name === editing)) resetProviderForm();
+  renderProviders(); fillPresetSelect(); fillAssign();
+}
+
+function renderProviders() {
+  document.getElementById("providers").replaceChildren(...(models.providers.length ? models.providers.map(providerCard)
+    : [el("p", {class: "muted"}, "No providers yet. Add one below.")]));
+}
+
+function markFor(m) {
+  if (testing.has(m.name)) return el("span", {class: "muted", id: "mark-" + m.name}, "testing…");
+  const t = m.last_test;
+  if (!t) return el("span", {class: "muted", id: "mark-" + m.name, title: "not tested since the dashboard started"}, "–");
+  return el("span", {class: t.ok ? "mark-ok" : "mark-bad", id: "mark-" + m.name, title: t.detail}, (t.ok ? "✓ OK · " : "✗ Failed · ") + t.detail);
+}
+function setMark(name) { const old = document.getElementById("mark-" + name), m = findModel(name); if (old && m) old.replaceWith(markFor(m)); }
+
+async function runTest(name) {
+  testing.add(name); setMark(name);
+  let result;
+  try { result = await postJSON("/api/models/test", {model: name}); }
+  catch (e) { result = {ok: false, detail: e.message}; }
+  testing.delete(name);
+  const m = findModel(name); if (m) m.last_test = {ok: result.ok, detail: result.detail};
+  setMark(name); fillAssign();
+}
+async function testAll(names) { for (const n of names) await runTest(n); }  // one at a time: free tiers rate-limit
+
+function providerCard(p) {
+  const box = el("div", {class: "provider"});
+  const note = el("div");
+  const fetchBox = el("div");
+  const head = el("div", {class: "head"}, el("h3", {}, p.name), el("div", {class: "row"},
+    el("button", {onclick: () => editProvider(p)}, "Edit"),
+    el("button", {onclick: () => fetchModels(p, fetchBox)}, "Fetch models"),
+    el("button", {class: "danger", onclick: () => confirmDeleteProvider(p, note)}, "Delete")));
+  const rows = p.models.map(m => modelRow(p, m));
+  box.append(head,
+    el("div", {class: "muted"}, `${p.base_url || "(no base URL)"} · key ${p.api_key_env || "–"}: `, el("b", {class: p.key.set ? "ok" : "error"}, keyText(p.key))),
+    note,
+    el("div", {class: "scroll-x"}, el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "name"), el("th", {}, "model id"), el("th", {}, "context"), el("th", {}, "last Test"), el("th", {}, ""))), el("tbody", {}, ...rows))),
+    fetchBox);
+  if (fetched[p.name] && fetched[p.name].open) renderFetch(p, fetchBox);
+  return box;
+}
+
+function modelRow(p, m) {
+  const msg = el("div");
+  const tr = el("tr", {});
+  const view = () => {
+    tr.replaceChildren(el("td", {}, m.name), el("td", {}, m.id), el("td", {}, m.context), el("td", {}, markFor(m)),
+      el("td", {}, el("div", {class: "row"},
+        el("button", {onclick: () => runTest(m.name)}, "Test"),
+        el("button", {onclick: edit}, "Edit"),
+        el("button", {class: "danger", onclick: () => confirmDeleteModel(m, msg)}, "Delete")), msg));
+  };
+  const edit = () => {
+    const id = el("input", {value: m.id}), name = el("input", {value: m.name}), ctx = el("input", {type: "number", min: "1", value: m.context || 32768});
+    const err = el("div", {class: "error"});
+    const save = el("button", {class: "primary", onclick: async () => {
+      save.disabled = true; err.textContent = "";
+      try {
+        const r = await postJSON("/api/models/model", {model: m.name, id: id.value.trim(), name: name.value.trim() || null, context: parseInt(ctx.value, 10) || 32768});
+        await loadModels(); testAll(r.test);
+      } catch (e) { err.textContent = e.message; save.disabled = false; }
+    }}, "Save");
+    tr.replaceChildren(el("td", {}, name), el("td", {}, id), el("td", {}, ctx), el("td", {}, markFor(m)),
+      el("td", {}, el("div", {class: "row"}, save, el("button", {onclick: view}, "Cancel")), err));
+  };
+  view();
+  return tr;
+}
+
+function inUseText(name, uses) { return `${name} is ${uses.join(" and ")}. Change that under Model choices first.`; }
+
+function confirmBox(target, text, extra, onYes) {
+  const err = el("div", {class: "error"});
+  const yes = el("button", {class: "danger", onclick: async () => {
+    yes.disabled = true; err.textContent = "";
+    try { await onYes(); target.replaceChildren(); } catch (e) { err.textContent = e.message; yes.disabled = false; }
+  }}, "Delete");
+  target.replaceChildren(el("div", {class: "confirm"}, el("div", {}, text), ...extra,
+    el("div", {class: "row", style: "margin-top:6px"}, yes, el("button", {onclick: () => target.replaceChildren()}, "Cancel")), err));
+}
+
+function confirmDeleteModel(m, target) {
+  if (m.used_by.length) { target.replaceChildren(el("div", {class: "error"}, "Cannot delete: " + inUseText(m.name, m.used_by))); return; }
+  confirmBox(target, `Delete model ${m.name} (${m.id})? It is removed from factory.yaml (the old file is kept as .bak).`, [],
+    async () => { await postJSON("/api/models/delete-model", {model: m.name}); await loadModels(); });
+}
+
+function confirmDeleteProvider(p, target) {
+  const used = p.models.filter(m => m.used_by.length);
+  if (used.length) {
+    target.replaceChildren(el("div", {class: "error"}, `Cannot delete ${p.name}: ` + used.map(m => inUseText(m.name, m.used_by)).join(" ")));
+    return;
+  }
+  const box = el("input", {type: "checkbox", style: "width:auto"}); box.checked = true;
+  const extra = p.api_key_env ? [el("label", {class: "row"}, box, `Also remove ${p.api_key_env} from the secrets file`)] : [];
+  const names = p.models.map(m => m.name);
+  confirmBox(target, `Delete provider ${p.name}` + (names.length ? ` and its models ${names.join(", ")}?` : "?"), extra, async () => {
+    const r = await postJSON("/api/models/delete-provider", {provider: p.name, remove_key: !!(p.api_key_env && box.checked)});
+    delete fetched[p.name];
+    document.getElementById("p-msg").textContent = `deleted ${r.deleted_provider}` + (r.key_removed ? `, removed ${r.api_key_env}` : "") + (r.note ? ` · ${r.note}` : "");
+    await loadModels();
+  });
+}
+
+async function fetchModels(p, target) {
+  fetched[p.name] = {ids: [], error: "", filter: (fetched[p.name] || {}).filter || "", open: true, loading: true};
+  renderFetch(p, target);
+  try {
+    const r = await postJSON("/api/models/fetch", {provider: p.name});
+    Object.assign(fetched[p.name], {ids: r.ids, error: r.ok ? "" : r.error, loading: false});
+  } catch (e) { Object.assign(fetched[p.name], {error: e.message, loading: false}); }
+  renderFetch(p, target);
+}
+
+function renderFetch(p, target) {
+  const f = fetched[p.name];
+  const list = el("div", {class: "fetch-list"});
+  const fill = () => {
+    const needle = f.filter.toLowerCase(), hits = f.ids.filter(id => id.toLowerCase().includes(needle));
+    list.replaceChildren(...hits.slice(0, 300).map(id => el("button", {onclick: () => pickFetched(p, id)}, id)),
+      ...(hits.length > 300 ? [el("span", {class: "muted"}, `… ${hits.length - 300} more; narrow the search`)] : []),
+      ...(!hits.length && !f.loading && !f.error ? [el("span", {class: "muted"}, "no match")] : []));
+  };
+  const search = el("input", {placeholder: "search model ids", value: f.filter, autocomplete: "off"});
+  search.addEventListener("input", () => { f.filter = search.value; fill(); });
+  const status = f.loading ? el("div", {class: "muted"}, "asking the provider…")
+    : f.error ? el("div", {class: "error"}, "Provider error: " + f.error)
+    : el("div", {class: "muted"}, `${f.ids.length} models · click one to put it in the form`);
+  target.replaceChildren(el("div", {class: "fetch"},
+    el("div", {class: "row", style: "justify-content:space-between"}, el("b", {}, `${p.name} models`), el("button", {onclick: () => { f.open = false; target.replaceChildren(); }}, "Close")),
+    status, f.ids.length ? search : "", list));
+  fill();
+}
+
+function pickFetched(p, id) {
+  if (editing !== p.name) editProvider(p);
+  const rows = [...document.querySelectorAll("#p-models .model-row")].filter(r => !r.dataset.original);
+  let row = rows.find(r => !r.querySelector(".m-id").value.trim());
+  if (!row) row = addModelRow();
+  row.querySelector(".m-id").value = id;
+  row.querySelector(".m-id").focus();
+  document.getElementById("p-msg").textContent = `${id} added to the form; Save provider to keep it`;
 }
 
 function fillPresetSelect() {
@@ -293,54 +453,115 @@ function fillPresetSelect() {
 
 function syncProviderForm(presetChanged) {
   const preset = document.getElementById("p-preset").value, name = document.getElementById("p-name"), url = document.getElementById("p-url");
-  if (presetChanged) { name.value = preset === "custom" ? "" : preset; url.value = models.presets[preset].base_url; }
+  if (presetChanged && !editing) { name.value = preset === "custom" ? "" : preset; url.value = models.presets[preset].base_url; }
   const existing = models.providers.find(p => p.name === name.value.trim().toLowerCase());
-  if (presetChanged && existing && existing.base_url) url.value = existing.base_url;
+  if (presetChanged && existing && existing.base_url && !editing) url.value = existing.base_url;
   const keyState = document.getElementById("p-key-state"), key = document.getElementById("p-key");
   if (existing && existing.key.set) { keyState.textContent = `(${existing.api_key_env} ${keyText(existing.key)}; leave empty to keep it)`; key.placeholder = "keep the saved key"; }
   else { keyState.textContent = existing ? `(${existing.api_key_env} not set)` : ""; key.placeholder = "paste the API key"; }
 }
 
-function addModelRow() {
-  const row = el("div", {class: "model-row"},
-    el("input", {placeholder: "model id, e.g. openai/gpt-oss-120b", class: "m-id"}),
-    el("input", {placeholder: "name (optional)", class: "m-name"}),
-    el("input", {type: "number", min: "1", value: "32768", title: "context window (tokens)", class: "m-ctx"}),
-    el("button", {onclick: () => row.remove(), "aria-label": "Remove model"}, "✕"));
-  document.getElementById("p-models").append(row);
+function editProvider(p) {
+  editing = p.name;
+  document.getElementById("p-title").textContent = `Edit provider ${p.name}`;
+  document.getElementById("p-cancel").hidden = false;
+  document.getElementById("p-preset").value = models.presets[p.name] ? p.name : "custom";
+  const name = document.getElementById("p-name"); name.value = p.name; name.disabled = true;
+  document.getElementById("p-url").value = p.base_url || "";
+  document.getElementById("p-key").value = "";
+  document.getElementById("p-msg").textContent = ""; document.getElementById("p-err").textContent = "";
+  document.getElementById("p-models").replaceChildren();
+  p.models.forEach(m => addModelRow(m));
+  addModelRow();
+  syncProviderForm(false);
+  document.getElementById("p-title").scrollIntoView({behavior: "smooth", block: "start"});
 }
-document.getElementById("p-add-model").addEventListener("click", addModelRow);
+
+function resetProviderForm() {
+  editing = null;
+  document.getElementById("p-title").textContent = "Add a provider";
+  document.getElementById("p-cancel").hidden = true;
+  document.getElementById("p-name").disabled = false;
+  document.getElementById("p-key").value = "";
+  document.getElementById("p-models").replaceChildren(); addModelRow();
+  syncProviderForm(true);
+}
+document.getElementById("p-cancel").addEventListener("click", resetProviderForm);
+
+function addModelRow(m) {
+  const row = el("div", {class: "model-row"},
+    el("input", {placeholder: "model id, e.g. openai/gpt-oss-120b", class: "m-id", value: m ? m.id : ""}),
+    el("input", {placeholder: "name (optional)", class: "m-name", value: m ? m.name : ""}),
+    el("input", {type: "number", min: "1", value: m ? (m.context || 32768) : "32768", title: "context window (tokens)", class: "m-ctx"}),
+    m ? el("span", {class: "muted", title: "Use Delete on the model's row to remove it"}, "saved")
+      : el("button", {onclick: () => row.remove(), "aria-label": "Remove model"}, "✕"));
+  if (m) { row.dataset.original = m.name; row.dataset.was = JSON.stringify([m.id, m.name, String(m.context || 32768)]); }
+  document.getElementById("p-models").append(row);
+  return row;
+}
+document.getElementById("p-add-model").addEventListener("click", () => addModelRow());
 
 document.getElementById("p-save").addEventListener("click", async () => {
   const msg = document.getElementById("p-msg"), err = document.getElementById("p-err"), key = document.getElementById("p-key");
   msg.textContent = "saving…"; err.textContent = "";
   const rows = [...document.querySelectorAll("#p-models .model-row")].map(r => ({
     id: r.querySelector(".m-id").value.trim(), name: r.querySelector(".m-name").value.trim() || null,
-    context: parseInt(r.querySelector(".m-ctx").value, 10) || 32768})).filter(m => m.id);
+    context: parseInt(r.querySelector(".m-ctx").value, 10) || 32768, original: r.dataset.original || null,
+    changed: !r.dataset.was || r.dataset.was !== JSON.stringify([r.querySelector(".m-id").value.trim(), r.querySelector(".m-name").value.trim(), r.querySelector(".m-ctx").value])}))
+    .filter(m => m.id && m.changed).map(({changed, ...m}) => m);  // unchanged saved models are not re-sent (nor re-tested)
   try {
     const r = await postJSON("/api/models/provider", {preset: document.getElementById("p-preset").value,
       name: document.getElementById("p-name").value.trim() || null, base_url: document.getElementById("p-url").value.trim(),
       api_key: key.value.trim() || null, models: rows});
     key.value = "";
-    document.getElementById("p-models").replaceChildren(); addModelRow();
-    msg.textContent = `saved ${r.provider}: ${r.models.join(", ") || "no model changes"}` + (r.missing_keys.length ? ` · still missing: ${r.missing_keys.join(", ")}` : "");
-    loadModels();
+    msg.textContent = `saved ${r.provider}: ${r.models.join(", ") || "no model changes"}` + (r.missing_keys.length ? ` · still missing: ${r.missing_keys.join(", ")}` : "")
+      + (r.test.length ? " · testing…" : "");
+    resetProviderForm();
+    await loadModels();
+    await testAll(r.test);
+    if (r.test.length) msg.textContent = msg.textContent.replace(" · testing…", " · tested (see each row)");
   } catch (e) { msg.textContent = ""; err.textContent = e.message; }
 });
 
+function label(n) { return failedTest(n) ? `${n} ✗ (failed Test)` : n; }
+
 function fillAssign() {
+  if (document.getElementById("view-models").contains(document.activeElement) && document.activeElement.closest("#a-roles, #a-default")) return;
   const names = allModels();
-  const def = document.getElementById("a-default");
-  def.replaceChildren(...names.map(n => el("option", {value: n}, n))); def.value = models.default || names[0] || "";
+  const def = document.getElementById("a-default"), keep = def.value;
+  def.replaceChildren(...names.map(n => el("option", {value: n}, label(n)))); def.value = keep && names.includes(keep) && def.dataset.touched ? keep : (models.default || names[0] || "");
+  const checked = new Set(document.getElementById("a-fallbacks").dataset.touched
+    ? [...document.querySelectorAll("#a-fallbacks input:checked")].map(b => b.value) : models.fallbacks);
   document.getElementById("a-fallbacks").replaceChildren(...names.map(n => {
-    const box = el("input", {type: "checkbox", value: n, style: "width:auto"}); box.checked = models.fallbacks.includes(n);
-    return el("label", {class: "row"}, box, n);
+    const box = el("input", {type: "checkbox", value: n, style: "width:auto"}); box.checked = checked.has(n);
+    return el("label", {class: "row"}, box, el("span", {class: failedTest(n) ? "mark-bad" : ""}, label(n)));
   }));
+  const touchedRoles = document.getElementById("a-roles").dataset.touched;
+  const current = {}; document.querySelectorAll("#a-roles select").forEach(s => current[s.dataset.role] = s.value);
   document.getElementById("a-roles").replaceChildren(...models.role_names.map(role => {
-    const sel = el("select", {"data-role": role}, el("option", {value: ""}, "(default)"), ...names.map(n => el("option", {value: n}, n)));
-    sel.value = models.roles[role] || "";
+    const sel = el("select", {"data-role": role}, el("option", {value: ""}, "(default)"), ...names.map(n => el("option", {value: n}, label(n))));
+    sel.value = touchedRoles && role in current ? current[role] : (models.roles[role] || "");
     return el("label", {}, role, sel);
   }));
+  assignWarnings();
+}
+
+function chosenModels() {
+  const def = document.getElementById("a-default").value;
+  const uses = [];
+  if (def) uses.push([def, "the default model"]);
+  document.querySelectorAll("#a-fallbacks input:checked").forEach(b => { if (b.value !== def) uses.push([b.value, "a fallback"]); });
+  document.querySelectorAll("#a-roles select").forEach(s => { if (s.value) uses.push([s.value, `the ${s.dataset.role} role`]); });
+  return uses;
+}
+function assignWarnings() {
+  const lines = chosenModels().filter(([n]) => failedTest(n)).map(([n, where]) => `⚠ ${n} (${where}) failed its last Test: ${failedTest(n).detail}`);
+  document.getElementById("a-warn").textContent = lines.length ? lines.join("\n") + "\nYou can still save; runs may fail on this model." : "";
+  document.getElementById("a-warn").style.whiteSpace = "pre-wrap";
+  return lines;
+}
+for (const id of ["a-default", "a-fallbacks", "a-roles"]) {
+  document.getElementById(id).addEventListener("change", () => { document.getElementById(id).dataset.touched = "1"; assignWarnings(); });
 }
 
 document.getElementById("a-save").addEventListener("click", async () => {
@@ -349,9 +570,11 @@ document.getElementById("a-save").addEventListener("click", async () => {
   const roles = {}; document.querySelectorAll("#a-roles select").forEach(s => roles[s.dataset.role] = s.value || null);
   const def = document.getElementById("a-default").value;
   const fallbacks = [...document.querySelectorAll("#a-fallbacks input:checked")].map(b => b.value).filter(n => n !== def);
+  const warned = assignWarnings().length;
   try {
     const r = await postJSON("/api/models/assign", {default: def, fallbacks, roles});
-    msg.textContent = "saved" + (r.missing_keys.length ? ` · missing keys: ${r.missing_keys.join(", ")}` : "");
+    msg.textContent = "saved" + (warned ? " (with models that failed Test)" : "") + (r.missing_keys.length ? ` · missing keys: ${r.missing_keys.join(", ")}` : "");
+    for (const id of ["a-default", "a-fallbacks", "a-roles"]) delete document.getElementById(id).dataset.touched;
     loadModels();
   } catch (e) { msg.textContent = ""; err.textContent = e.message; }
 });

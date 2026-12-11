@@ -19,6 +19,7 @@ is sent, and a JSON body, so a cross-site form cannot start a run, answer or sto
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -38,7 +39,7 @@ from factory import secrets
 from factory.config import ConfigError, FactoryConfig, load_config, missing_env_vars
 from factory.dashboard import models_api
 from factory.events import complete_lines
-from factory.gates.integrity import GitError, run_git_checked
+from factory.gates.integrity import GitError, run_git, run_git_checked
 from factory.questions import QuestionError, answer_open_question, open_questions
 from factory.reporting.report import build_report, compare_runs, list_run_ids
 from factory.runstore import RunStore, is_valid_run_id
@@ -99,8 +100,9 @@ class DashboardContext:
     launcher: Launcher = spawn_detached
     launches: dict[str, Launch] = field(default_factory=dict)
     secrets_path: Path | None = None  # None = ~/.config/factory/secrets.env
-    client_factory: Callable[[FactoryConfig], Any] = _llm_client  # Models "Test" ping
+    client_factory: Callable[[FactoryConfig], Any] = _llm_client  # Models "Test" ping and "Fetch models"
     config_lock: Any = field(default_factory=threading.Lock)
+    model_tests: dict[str, dict[str, Any]] = field(default_factory=dict)  # last Test per model (this process)
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -256,12 +258,39 @@ def create_app(ctx: DashboardContext) -> FastAPI:
     @app.get("/api/models")
     def models_view() -> dict[str, Any]:
         secrets.load_file(ctx.secrets_path)  # pick up hand edits of the secrets file
-        return _models_call(lambda: models_api.view(ctx.config_path))
+        result = _models_call(lambda: models_api.view(ctx.config_path))
+        for provider in result["providers"]:
+            for model in provider["models"]:
+                model["last_test"] = ctx.model_tests.get(model["name"])
+        return result
 
     @app.post("/api/models/provider")
     def models_provider(body: models_api.ProviderIn) -> dict[str, Any]:
         with ctx.config_lock:
-            return _models_call(lambda: models_api.add_provider(ctx.config_path, body, ctx.secrets_path))
+            result = _models_call(lambda: models_api.add_provider(ctx.config_path, body, ctx.secrets_path))
+        _forget_tests(ctx, [*result["test"], *result["renamed"]])
+        return result
+
+    @app.post("/api/models/model")
+    def models_edit(body: models_api.ModelEditIn) -> dict[str, Any]:
+        with ctx.config_lock:
+            result = _models_call(lambda: models_api.edit_model(ctx.config_path, body))
+        _forget_tests(ctx, [body.model, result["model"]])
+        return result
+
+    @app.post("/api/models/delete-model")
+    def models_delete(body: models_api.DeleteModelIn) -> dict[str, Any]:
+        with ctx.config_lock:
+            result = _models_call(lambda: models_api.delete_model(ctx.config_path, body))
+        _forget_tests(ctx, result["deleted"])
+        return result
+
+    @app.post("/api/models/delete-provider")
+    def models_delete_provider(body: models_api.DeleteProviderIn) -> dict[str, Any]:
+        with ctx.config_lock:
+            result = _models_call(lambda: models_api.delete_provider(ctx.config_path, body, ctx.secrets_path))
+        _forget_tests(ctx, result["deleted"])
+        return result
 
     @app.post("/api/models/assign")
     def models_assign(body: models_api.AssignIn) -> dict[str, Any]:
@@ -270,7 +299,13 @@ def create_app(ctx: DashboardContext) -> FastAPI:
 
     @app.post("/api/models/test")
     def models_test(body: TestModelBody) -> dict[str, Any]:
-        return _models_call(lambda: models_api.test_model(ctx.config_path, body.model, ctx.client_factory))
+        result = _models_call(lambda: models_api.test_model(ctx.config_path, body.model, ctx.client_factory))
+        ctx.model_tests[body.model] = {"ok": result["ok"], "detail": result["detail"]}
+        return result
+
+    @app.post("/api/models/fetch")
+    def models_fetch(body: models_api.FetchIn) -> dict[str, Any]:
+        return _models_call(lambda: models_api.fetch_models(ctx.config_path, body.provider, ctx.client_factory))
 
     # --- New run (AC-16.4) ---------------------------------------------
 
@@ -278,6 +313,10 @@ def create_app(ctx: DashboardContext) -> FastAPI:
     def new_run(body: NewRunBody) -> dict[str, str]:
         launch = start_run(ctx, body.ticket_text, body.repo_path, create_project=body.create_project)
         return {"launch_id": launch.id}
+
+    @app.get("/api/repo-check")
+    def repo_check(path: Annotated[str, Query(max_length=4096)] = "") -> dict[str, Any]:
+        return inspect_repo_path(ctx, path)
 
     @app.get("/api/launch/{launch_id}")
     def launch_status(launch_id: str) -> dict[str, Any]:
@@ -287,6 +326,12 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         return describe_launch(launch)
 
     return app
+
+
+def _forget_tests(ctx: DashboardContext, names: list[str]) -> None:
+    """A changed, renamed or deleted model's last Test no longer says anything."""
+    for name in names:
+        ctx.model_tests.pop(name, None)
 
 
 def _models_call(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -355,6 +400,51 @@ def _offer_create(message: str) -> HTTPException:
     return HTTPException(400, {"message": message, "can_create": True})
 
 
+def resolve_repo_path(ctx: DashboardContext, raw: str) -> Path:
+    repo = Path(raw.strip()).expanduser()
+    if not repo.is_absolute():
+        repo = ctx.cwd / repo
+    return repo.resolve()
+
+
+def count_tracked_files(repo: Path, home: Path) -> int | None:
+    """``git ls-files`` count, or None if git cannot read the repo. ``core.fsmonitor``
+    is forced off: a repo's own config must not run a command just because the
+    operator typed its path."""
+    env = scrubbed_env(home / "sandbox_home")
+    try:
+        proc = run_git(repo, ["-c", "core.fsmonitor=false", "ls-files", "-z"], env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return sum(1 for f in proc.stdout.split("\0") if f)
+
+
+def inspect_repo_path(ctx: DashboardContext, raw: str) -> dict[str, Any]:
+    """What the New run form shows as the operator types a repo path:
+    ``state`` is blank | missing | empty | git | not_git | not_dir."""
+    if not raw.strip():
+        return {"state": "blank", "path": "", "files": None, "message": ""}
+    repo = resolve_repo_path(ctx, raw)
+    out: dict[str, Any] = {"path": str(repo), "files": None}
+    if _can_create(repo):
+        what = "does not exist" if not repo.exists() else "is an empty folder"
+        out.update(state="missing" if not repo.exists() else "empty",
+                   message=f"This folder {what}: a new project will be created here "
+                           "(new folder, git init, one empty initial commit).")
+    elif not repo.is_dir():
+        out.update(state="not_dir", message=f"{repo} is not a folder.")
+    elif not (repo / ".git").exists():
+        out.update(state="not_git", message=f"{repo} has files but is not a git repository. "
+                                            "Pick a git repo, or an empty folder for a new project.")
+    else:
+        files = count_tracked_files(repo, ctx.home)
+        out.update(state="git", files=files,
+                   message=f"existing repo, {files} files" if files is not None else "existing git repo")
+    return out
+
+
 def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
                   create_project: bool = False) -> tuple[Path, FactoryConfig]:
     """Validate a New run request; returns the resolved repo path and the config.
@@ -366,10 +456,7 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         raise HTTPException(400, f"the ticket is larger than {MAX_TICKET_BYTES} bytes")
     if not repo_path.strip():
         raise HTTPException(400, "the repo path is empty")
-    repo = Path(repo_path.strip()).expanduser()
-    if not repo.is_absolute():
-        repo = ctx.cwd / repo
-    repo = repo.resolve()
+    repo = resolve_repo_path(ctx, repo_path)
     if _can_create(repo):
         if not create_project:
             what = "does not exist" if not repo.exists() else "is an empty folder"
@@ -459,14 +546,27 @@ def describe_launch(launch: Launch) -> dict[str, Any]:
 # --- serving ------------------------------------------------------------------
 
 
-def port_free(port: int) -> bool:
-    import socket
+def bind_socket(port: int) -> socket.socket:
+    """The dashboard's socket on HOST:port, bound with SO_REUSEADDR as uvicorn binds
+    its own: a port a stopped dashboard left in TIME_WAIT is free, and only a live
+    listener makes it busy. Raises OSError (EADDRINUSE) if it is taken."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((HOST, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        try:
-            sock.bind((HOST, port))
-        except OSError:
-            return False
+
+def port_free(port: int) -> bool:
+    """True unless something is listening on HOST:port (same bind as the server)."""
+    try:
+        sock = bind_socket(port)
+    except OSError:
+        return False
+    sock.close()
     return True
 
 
@@ -478,19 +578,20 @@ def make_server(ctx: DashboardContext):  # noqa: ANN201 - uvicorn.Server
 
 
 def serve(ctx: DashboardContext) -> None:
-    """Blocking: ``factory dashboard``."""
-    make_server(ctx).run()
+    """Blocking: ``factory dashboard``. Serves on the ``bind_socket`` socket."""
+    make_server(ctx).run(sockets=[bind_socket(ctx.port)])
 
 
 def serve_in_background(ctx: DashboardContext):  # noqa: ANN201 - threading.Thread | None
     """For ``factory run``: start the dashboard on a daemon thread. Returns None if
-    the port is taken (another dashboard is up); the run continues either way."""
-    import threading
-
-    if not port_free(ctx.port):
+    the port is taken (another dashboard is up); the run continues either way. The
+    socket is bound here and handed to uvicorn, so check and bind cannot disagree."""
+    try:
+        sock = bind_socket(ctx.port)
+    except OSError:
         return None
     server = make_server(ctx)
-    thread = threading.Thread(target=server.run, name="factory-dashboard", daemon=True)
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="factory-dashboard", daemon=True)
     thread.start()
     return thread
 

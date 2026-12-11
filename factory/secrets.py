@@ -5,7 +5,7 @@ or from the secrets file (``~/.config/factory/secrets.env``, §15 Models).
   ``engines/opencode.py`` may call it.
 - ``is_set(name)``: a bool. Used by ``config.py``; never exposes the value.
 - ``redaction_values()`` / ``redact()``: used by the event and transcript writers.
-- ``load_file`` / ``save_key`` / ``key_hint`` / ``child_env``: the dashboard's
+- ``load_file`` / ``save_key`` / ``remove_key`` / ``key_hint`` / ``child_env``: the dashboard's
   secrets file. Loaded values live in this module only (``os.environ`` is not
   changed); they win over the environment for the names the file defines. A key
   is only ever shown as its last 4 characters.
@@ -161,6 +161,25 @@ def save_key(name: str, value: str, path: Path | None = None) -> None:
     _write_private(target, "\n".join(out) + "\n")
     register_names([name])
     load_file(target)
+
+
+def remove_key(name: str, path: Path | None = None) -> bool:
+    """Remove every ``name=…`` line from the secrets file (atomic, mode 600, other
+    lines kept), then reload it. True if a line was removed. The name stays
+    registered for redaction."""
+    if not ENV_NAME_RE.match(name):
+        raise SecretsFileError(f"invalid env var name {name!r}")
+    target = secrets_file_path(path)
+    if not target.is_file():
+        return False
+    lines = target.read_text(encoding="utf-8").splitlines()
+    out = [line for line in lines
+           if line.lstrip().startswith("#") or not ((m := _LINE_RE.match(line)) and m.group(1) == name)]
+    if len(out) == len(lines):
+        return False
+    _write_private(target, "\n".join(out) + "\n" if out else "")
+    load_file(target)
+    return True
 
 
 def _write_private(path: Path, text: str) -> None:

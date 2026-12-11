@@ -7,13 +7,21 @@ the runner adapter (§11.6), validates the commands for dangerous strings (§10.
 and writes ``repo_map.md`` and ``commands.json``. The Baseline section of
 ``repo_map.md`` and the active standards packs are filled later (baseline station,
 M12).
+
+An **empty project** (no tracked files except a README and/or ``.gitignore``)
+skips the model entirely: code writes a deterministic repo map saying so
+(``empty_repo_map``) and the detected commands. There is nothing to map, and a
+model asked to map nothing only lists the same empty tree again and again.
 """
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
 from factory.config import FactoryConfig
+from factory.engines.base import AgentResult
+from factory.gates.integrity import run_git_checked
 from factory.gates.runner import detect, write_test_commands
 from factory.llm.client import LLMClient
 from factory.models import Commands, MapperOutput
@@ -32,6 +40,59 @@ RULES_MAX_CHARS = 8000  # ~2,000 tokens per the §8.3 truncation rule, across al
 
 class MapperError(Exception):
     """commands.json produced by the Mapper is dangerous (§10.2)."""
+
+
+# Files an "empty project" may already have (case-insensitive README.*, .gitignore).
+_EMPTY_ALLOWED_RE = re.compile(r"^(readme(\.[A-Za-z0-9]+)?|\.gitignore)$", re.IGNORECASE)
+
+
+def tracked_files(repo: Path, env: Mapping[str, str]) -> list[str]:
+    out = run_git_checked(repo, ["ls-files", "-z"], env).stdout
+    return [f for f in out.split("\0") if f]
+
+
+def is_empty_project(files: list[str]) -> bool:
+    """True when the only tracked files are a README and/or a .gitignore at the root."""
+    return all(_EMPTY_ALLOWED_RE.match(f) for f in files)
+
+
+def empty_repo_map(files: list[str], commands: Commands) -> str:
+    """The deterministic repo map of an empty project (§6.2 headings, in order)."""
+    present = ", ".join(sorted(files)) if files else "nothing (only the initial commit)"
+    readme = next((f for f in sorted(files) if f.lower().startswith("readme")), None)
+    return "\n".join([
+        "# Repo map",
+        "",
+        "## Stack",
+        "Empty project: no source code yet. The stack is whatever the ticket asks for.",
+        "",
+        "## Layout",
+        f"Tracked files: {present}. No directories yet.",
+        "",
+        "## Commands",
+        f"None detected (runner: {commands.runner}). Build and test commands come with the first code.",
+        "",
+        "## Conventions",
+        "None yet (empty project). Follow the ticket and common conventions of the chosen stack.",
+        "",
+        "## Rules",
+        "none found",
+        "",
+        "## Key files",
+        readme or "none yet",
+        "",
+        "## Test auth",
+        "none found",
+        "",
+        "## Baseline",
+        "(filled by the baseline station)",
+        "",
+    ])
+
+
+def _skip_outcome(output: MapperOutput) -> AgentOutcome:
+    """An AgentOutcome for a station that did not need the model (no tokens, no steps)."""
+    return AgentOutcome(result=AgentResult("done", output, Path(), 0, 0, 0, 0.0, 0.0, None), output=output)
 
 
 def _detections_blob(repo: Path) -> str:
@@ -86,7 +147,11 @@ def run_mapper(
     events: EventSink | None = None,
 ) -> AgentOutcome:
     """Run the Mapper agent and write repo_map.md + commands.json. Raises on a
-    dangerous commands.json. Returns the agent outcome (None output = agent failed)."""
+    dangerous commands.json. Returns the agent outcome (None output = agent failed).
+    An empty project skips the agent (see module docstring)."""
+    files = tracked_files(repo, env)
+    if is_empty_project(files):
+        return _write_empty_project(store, repo, files, events)
     outcome = run_role(
         client=client, store=store, config=config, role="mapper",
         model=config.model_for_role("mapper"), output_model=MapperOutput,
@@ -104,3 +169,23 @@ def run_mapper(
     atomic_write_text(Path(store.repo_map_md), out.repo_map_md.rstrip() + "\n")
     atomic_write_json(Path(store.commands_json), commands)
     return outcome
+
+
+def _write_empty_project(store: RunStore, repo: Path, files: list[str], events: EventSink | None) -> AgentOutcome:
+    detected = detect(repo)
+    commands = write_test_commands(Commands(runner=detected.runner, install=list(detected.install),
+                                            build=detected.build))
+    errors = validate_commands(commands)
+    if errors:
+        raise MapperError("; ".join(errors))
+    output = MapperOutput(repo_map_md=empty_repo_map(files, commands), notes="empty project")
+    atomic_write_text(Path(store.repo_map_md), output.repo_map_md)
+    atomic_write_json(Path(store.commands_json), commands)
+    if events is not None:
+        events.emit("decision", station="mapper", detail={
+            "decision": "empty project: repo map written by code, Mapper model skipped", "files": files})
+    from factory.reporting.summary import append_decision
+
+    append_decision(store, "mapper", "wrote the empty-project repo map without calling the model",
+                    f"the repo tracks no files except {', '.join(files) or 'nothing'}")
+    return _skip_outcome(output)

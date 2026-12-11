@@ -78,6 +78,40 @@
   - SPEC §10.3, §15 (Layout, Models), §21, §23.8 and REQUIREMENTS AC-16.7 updated.
   - Tests: test_models_page.py (26). 696 → 722 passed (`uv run pytest -q -o addopts=""`).
 
+- First real run fixes (Groq gpt-oss-120b; SPEC §23.9) — NOT yet committed/tagged
+  - llm/client.py: only connection errors, timeouts, 429, 5xx fall back / escalate. Other 4xx, missing key, context
+    still too long → `ModelCallFailed` (no fallback, never escalated). Groq "tool call validation failed" /
+    `tool_use_failed` → `ToolCallRejected` with the provider's message.
+  - engines/native.py: a rejected tool call costs a step and is retried once with Groq's error text as a user
+    message (twice in a row → job error); other `ModelCallFailed` → job error. Repeats: identical consecutive call
+    is not run, identical consecutive result is replaced, both answer "You already have this result; use it or
+    finish."; the 4th repeat ends the job.
+  - tools/registry.py `relax_schema`: no minimum/maximum/enum/length/pattern/additionalProperties:false in any
+    schema sent (tools and finish); limits kept as description text; fs tools clamp and say "(depth clamped to 3)".
+  - stations/mapper.py: empty project (no tracked files except README/.gitignore) → deterministic repo map, no model.
+  - dashboard: `GET /api/repo-check` + debounced (400 ms) check in the New run form (new project pre-ticked /
+    "existing repo, N files" / error before Start); git runs with core.fsmonitor forced off.
+  - Tests: test_provider_errors.py (28), new repo-check tests in test_dashboard.py, updated test_llm_client.py
+    (4xx never falls back, Groq 400 → ToolCallRejected, outage+bad reply ≠ unavailable). 722 → 760 passed.
+
+- Models page: edit, delete, fetch models, test on save (SPEC §15 Models, §23.10) — NOT yet committed/tagged
+  - Provider "Edit" loads it into the form (name fixed, empty key = keep); model rows edit inline (id, name, context;
+    a rename follows default/fallbacks/roles). Only changed/new rows are sent.
+  - Delete model / provider: 409 naming each use (default, fallback, role) so it can be changed first; in-page
+    confirm; provider delete can remove its key from secrets.env (`secrets.remove_key`, ticked by default; kept if
+    another provider shares the env var).
+  - "Fetch models": `LLMClient.list_models` (GET <base_url>/models, key only in the header), searchable list;
+    clicking an id fills the form. Provider errors shown as redacted text.
+  - Test on save: new/changed models (all of a provider's models after a key change) are tested one at a time;
+    `last_test` kept in the dashboard process; failed models are marked ✗ and picking one for default/fallback/role
+    shows a warning (save still allowed).
+  - Tests: tests/test_models_edit.py (28). 760 → 788 passed (`uv run pytest -q -o addopts=""`). Checked in the
+    browser against a scratch config with a fake client (desktop + phone width).
+
+- Dashboard port fix (SPEC §23.11) — NOT yet committed: "port 8765 is busy" after a stop (TIME_WAIT, no listener).
+  `bind_socket` (SO_REUSEADDR) is used by `port_free` and is the socket uvicorn serves on. Tests:
+  tests/test_dashboard_port.py (4). 788 → 792 passed.
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in
@@ -176,6 +210,13 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - M4 leaves clean seams for later milestones: the Reviewer slots between gate-pass and `approved` (M6); the Tester
   track + final gate + Fixer sit after `building` (M5); `shipping`/`ci_wait` + `GitHubVCS` are M10; `standards_check`
   on `GateContext` is still `None` until M12.
+
+## For the human to check (first real run fixes)
+- Re-run the same ticket on Groq. Expect: no escalation question on a 400; a depth-5 `list_files` now runs with
+  "(depth clamped to 3)"; on an empty repo the Mapper makes no model call (decisions.md says so).
+- Behaviour change: an HTTP 401/403/404 on the main model no longer tries the fallback model; the job fails with the
+  error (SPEC §23.9). Say if you want fallback for those back.
+- An empty project then goes to the baseline with no test command (generic runner); that path is still untested live.
 
 ## For the human to check (M7.5)
 - Start `factory dashboard` in a terminal WITHOUT `source secrets.env`: the Models page should show groq / gptoss with

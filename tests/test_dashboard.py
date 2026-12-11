@@ -329,3 +329,49 @@ def test_create_on_existing_git_repo_refused(setup, tmp_path: Path, monkeypatch:
     assert resp.status_code == 400 and launcher.calls == []
     assert _log(repo) == ["init"]
 
+
+
+# --- repo path check while typing (§23.9) ------------------------------------------------
+
+
+def _check(client: TestClient, path: Path | str) -> dict:
+    resp = client.get("/api/repo-check", params={"path": str(path)})
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_repo_check_states(setup, tmp_path: Path) -> None:
+    _, client, _, _ = setup
+    assert _check(client, "")["state"] == "blank"
+    missing = _check(client, tmp_path / "nope")
+    assert missing["state"] == "missing" and "new project will be created" in missing["message"]
+    (tmp_path / "empty").mkdir()
+    assert _check(client, tmp_path / "empty")["state"] == "empty"
+    repo = tmp_path / "repo"
+    init_repo(repo, {"a.py": "x\n", "b.py": "y\n", "pkg/c.py": "z\n"})
+    git = _check(client, repo)
+    assert git == {"path": str(repo.resolve()), "files": 3, "state": "git", "message": "existing repo, 3 files"}
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "notes.txt").write_text("hi\n")
+    not_git = _check(client, plain)
+    assert not_git["state"] == "not_git" and "not a git repository" in not_git["message"]
+    (tmp_path / "file.txt").write_text("x")
+    assert _check(client, tmp_path / "file.txt")["state"] == "not_dir"
+    assert _check(client, "target")["path"] == str((tmp_path / "target").resolve())  # relative to cwd
+
+
+def test_repo_check_never_runs_the_repos_fsmonitor(setup, tmp_path: Path) -> None:
+    _, client, _, _ = setup
+    repo = tmp_path / "repo"
+    init_repo(repo, {"a.py": "x\n"})
+    marker = tmp_path / "pwned"
+    subprocess.run(["git", "-C", str(repo), "config", "core.fsmonitor", f"touch {marker}; false"], check=True)
+    assert _check(client, repo)["files"] == 1
+    assert not marker.exists()
+
+
+def test_new_run_page_checks_the_path_as_you_type(setup) -> None:
+    _, client, _, _ = setup
+    page = client.get("/").text
+    assert "/api/repo-check" in page and "setTimeout(checkRepoPath, 400)" in page

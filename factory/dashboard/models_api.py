@@ -8,6 +8,11 @@ in factory.yaml without editing it by hand.
   ``load_config``, keeps the old file as ``factory.yaml.bak`` and then replaces
   factory.yaml atomically. An invalid candidate changes nothing.
 - Responses never contain a key: only ``{set, hint}`` (last 4 characters).
+- Edits (§23.10): a model row may carry ``original`` (its current name) to change
+  its id, name or context; a rename also renames every reference (default,
+  fallbacks, roles). Deletes are refused while a model is the default, a fallback
+  or a role's model, naming each use. "Fetch models" asks the provider's
+  ``GET /models`` through ``LLMClient.list_models`` (the only key reader).
 """
 
 import os
@@ -22,7 +27,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from factory import secrets
-from factory.config import ConfigError, FactoryConfig, load_config, missing_env_vars
+from factory.config import ConfigError, FactoryConfig, load_config, missing_env_vars, model_references
 from factory.models import ROLES
 
 PRESETS: dict[str, dict[str, str]] = {
@@ -52,6 +57,27 @@ class ModelIn(BaseModel):
     id: str = Field(max_length=200)
     name: str | None = Field(default=None, max_length=64)
     context: int = Field(default=DEFAULT_CONTEXT, ge=1, le=10_000_000)
+    original: str | None = Field(default=None, max_length=64)  # set when editing an existing model
+
+
+class ModelEditIn(BaseModel):
+    model: str = Field(max_length=64)  # current name
+    id: str = Field(max_length=200)
+    name: str | None = Field(default=None, max_length=64)  # empty = keep the current name
+    context: int = Field(default=DEFAULT_CONTEXT, ge=1, le=10_000_000)
+
+
+class DeleteModelIn(BaseModel):
+    model: str = Field(max_length=64)
+
+
+class DeleteProviderIn(BaseModel):
+    provider: str = Field(max_length=32)
+    remove_key: bool = True
+
+
+class FetchIn(BaseModel):
+    provider: str = Field(max_length=32)
 
 
 class ProviderIn(BaseModel):
@@ -106,7 +132,8 @@ def view(config_path: Path) -> dict[str, Any]:
         out_providers.append({
             "name": name, "type": p.get("type", "openai"), "base_url": p.get("base_url"),
             "api_key_env": env, "key": secrets.key_hint(env) if env else {"set": False, "hint": ""},
-            "models": [{"name": m, "id": spec.get("id"), "context": spec.get("context")}
+            "models": [{"name": m, "id": spec.get("id"), "context": spec.get("context"),
+                        "used_by": model_usage(raw, m)}
                        for m, spec in models.items() if isinstance(spec, dict) and spec.get("provider") == name],
         })
     try:
@@ -190,9 +217,9 @@ def add_provider(config_path: Path, body: ProviderIn, secrets_path: Path | None)
     provider["base_url"] = base_url
     provider["api_key_env"] = env
     providers[name] = provider
-    added = _merge_models(models, name, body.models)
+    added, renamed = _merge_models(raw, name, body.models)
     default = raw.get("default") if isinstance(raw.get("default"), dict) else None
-    if default is None or not default.get("model"):
+    if (default is None or not default.get("model")) and added:
         raw["default"] = {**(default or {}), "model": added[0]}
 
     def store_key() -> None:
@@ -205,33 +232,190 @@ def add_provider(config_path: Path, body: ProviderIn, secrets_path: Path | None)
     if key and not secrets.valid_key_value(key):  # before anything is written
         raise ModelsError([secrets.KEY_SHAPE_MESSAGE])
     config = save_config(config_path, raw, before_replace=store_key)
-    return {"provider": name, "api_key_env": env, "models": added, "missing_keys": missing_env_vars(config)}
+    own = [m for m, spec in config.models.items() if spec.provider == name]
+    return {"provider": name, "api_key_env": env, "models": added, "renamed": renamed,
+            "key_changed": bool(key), "test": own if key else added,
+            "missing_keys": missing_env_vars(config)}
 
 
-def _merge_models(models: dict[str, Any], provider: str, items: list[ModelIn]) -> list[str]:
+def _merge_models(raw: dict[str, Any], provider: str, items: list[ModelIn]) -> tuple[list[str], dict[str, str]]:
+    """Add new models and apply edits (``original`` set) for one provider.
+    Returns (names saved, {old name: new name} for renames)."""
+    models = _section(raw, "models")
     added: list[str] = []
+    renamed: dict[str, str] = {}
     errors: list[str] = []
     for item in items:
-        model_id = item.id.strip()
-        if not _MODEL_ID_RE.match(model_id):
-            errors.append(f"model id {item.id!r}: no spaces, 1-200 characters")
+        try:
+            mname, old = _apply_model(raw, models, provider, item.original, item.id, item.name, item.context)
+        except ModelsError as exc:
+            errors += exc.errors
             continue
-        mname = (item.name or "").strip() or _default_model_name(model_id)
-        if not _MODEL_NAME_RE.match(mname):
-            errors.append(f"model name {mname!r}: letters, digits, . _ - only")
-            continue
-        current = models.get(mname) if isinstance(models.get(mname), dict) else None
-        if current is not None and current.get("provider") != provider:
-            errors.append(f"model name {mname!r} is already used by provider {current.get('provider')!r}")
-            continue
-        spec = current if current is not None else {}
-        spec.update({"provider": provider, "id": model_id, "context": item.context})
-        spec.setdefault("tool_mode", "native")
-        models[mname] = spec
         added.append(mname)
+        if old and old != mname:
+            renamed[old] = mname
     if errors:
         raise ModelsError(errors)
-    return added
+    return added, renamed
+
+
+def _apply_model(raw: dict[str, Any], models: dict[str, Any], provider: str, original: str | None,
+                 model_id: str, name: str | None, context: int) -> tuple[str, str | None]:
+    """Add one model, or edit ``original`` (id, context, and a rename that follows
+    every reference). Returns (new name, original)."""
+    model_id = model_id.strip()
+    if not _MODEL_ID_RE.match(model_id):
+        raise ModelsError([f"model id {model_id!r}: no spaces, 1-200 characters"])
+    original = (original or "").strip() or None
+    mname = (name or "").strip() or original or _default_model_name(model_id)
+    if not _MODEL_NAME_RE.match(mname):
+        raise ModelsError([f"model name {mname!r}: letters, digits, . _ - only"])
+    if original is not None:
+        spec = models.get(original)
+        if not isinstance(spec, dict):
+            raise ModelsError([f"unknown model {original!r}"], status=404)
+        if spec.get("provider") != provider:
+            raise ModelsError([f"model {original!r} belongs to provider {spec.get('provider')!r}"])
+        if mname != original:
+            if mname in models:
+                raise ModelsError([f"model name {mname!r} is already used"])
+            models[mname] = models.pop(original)
+            _rename_references(raw, original, mname)
+        models[mname].update({"id": model_id, "context": context})
+        return mname, original
+    current = models.get(mname) if isinstance(models.get(mname), dict) else None
+    if current is not None and current.get("provider") != provider:
+        raise ModelsError([f"model name {mname!r} is already used by provider {current.get('provider')!r}"])
+    spec = current if current is not None else {}
+    spec.update({"provider": provider, "id": model_id, "context": context})
+    spec.setdefault("tool_mode", "native")
+    models[mname] = spec
+    return mname, None
+
+
+def _rename_references(raw: dict[str, Any], old: str, new: str) -> None:
+    default = raw.get("default")
+    if isinstance(default, dict):
+        if default.get("model") == old:
+            default["model"] = new
+        if isinstance(default.get("fallbacks"), list):
+            default["fallbacks"] = [new if f == old else f for f in default["fallbacks"]]
+    roles = raw.get("roles")
+    if isinstance(roles, dict):
+        for entry in roles.values():
+            if isinstance(entry, dict) and entry.get("model") == old:
+                entry["model"] = new
+
+
+def model_usage(raw: dict[str, Any], model: str) -> list[str]:
+    """Where ``model`` is used, as page text: "the default model", "a fallback",
+    "the builder role" (empty = free to delete)."""
+    uses: list[str] = []
+    for loc, name in model_references(raw):
+        if name != model:
+            continue
+        if loc == "default.model":
+            uses.append("the default model")
+        elif loc.startswith("default.fallbacks"):
+            uses.append("a fallback")
+        else:
+            uses.append(f"the {loc.split('.')[1]} role")
+    return list(dict.fromkeys(uses))
+
+
+def edit_model(config_path: Path, body: ModelEditIn) -> dict[str, Any]:
+    """Change one model's id, name or context (a rename follows its references)."""
+    raw = read_raw(config_path)
+    models = _section(raw, "models")
+    spec = models.get(body.model)
+    if not isinstance(spec, dict):
+        raise ModelsError([f"unknown model {body.model!r}"], status=404)
+    mname, _ = _apply_model(raw, models, str(spec.get("provider")), body.model, body.id, body.name, body.context)
+    config = save_config(config_path, raw)
+    return {"model": mname, "renamed": {body.model: mname} if mname != body.model else {},
+            "test": [mname], "missing_keys": missing_env_vars(config)}
+
+
+def _in_use_error(uses: dict[str, list[str]], what: str) -> ModelsError:
+    lines = [f"{m} is {' and '.join(u)}" for m, u in uses.items()]
+    return ModelsError([f"cannot delete {what}: " + "; ".join(lines)
+                        + ". Change these under Model choices first."], status=409)
+
+
+def delete_model(config_path: Path, body: DeleteModelIn) -> dict[str, Any]:
+    """Remove one model; refused (409, naming each use) while anything uses it."""
+    raw = read_raw(config_path)
+    models = _section(raw, "models")
+    if body.model not in models:
+        raise ModelsError([f"unknown model {body.model!r}"], status=404)
+    uses = model_usage(raw, body.model)
+    if uses:
+        raise _in_use_error({body.model: uses}, f"model {body.model}")
+    del models[body.model]
+    save_config(config_path, raw)
+    return {"deleted": [body.model]}
+
+
+def delete_provider(config_path: Path, body: DeleteProviderIn, secrets_path: Path | None) -> dict[str, Any]:
+    """Remove a provider and all its models; refused while any of them is used.
+    With ``remove_key``, also remove its key line from the secrets file (unless
+    another provider names the same env var)."""
+    raw = read_raw(config_path)
+    providers, models = _section(raw, "providers"), _section(raw, "models")
+    provider = providers.get(body.provider)
+    if provider is None:
+        raise ModelsError([f"unknown provider {body.provider!r}"], status=404)
+    own = [m for m, spec in models.items() if isinstance(spec, dict) and spec.get("provider") == body.provider]
+    uses = {m: u for m in own if (u := model_usage(raw, m))}
+    if uses:
+        raise _in_use_error(uses, f"provider {body.provider}")
+    for m in own:
+        del models[m]
+    del providers[body.provider]
+    env = provider.get("api_key_env") if isinstance(provider, dict) else None
+    shared = any(isinstance(p, dict) and p.get("api_key_env") == env for p in providers.values())
+    removed = {"done": False}
+
+    def drop_key() -> None:
+        if body.remove_key and env and not shared:
+            try:
+                removed["done"] = secrets.remove_key(env, secrets_path)
+            except secrets.SecretsFileError as exc:
+                raise ModelsError([str(exc)]) from exc
+
+    save_config(config_path, raw, before_replace=drop_key)
+    note = ""
+    if body.remove_key and env and shared:
+        note = f"{env} kept: another provider uses it"
+    elif removed["done"] and secrets.is_set(env):
+        note = f"{env} removed from the secrets file but still set in the dashboard's environment"
+    return {"deleted_provider": body.provider, "deleted": own, "api_key_env": env,
+            "key_removed": removed["done"], "note": note}
+
+
+# --- fetch models ------------------------------------------------------------------
+
+
+def fetch_models(config_path: Path, provider: str, client_factory: Callable[[FactoryConfig], Any]) -> dict[str, Any]:
+    """The provider's own model list (``GET <base_url>/models`` with the saved key).
+    Errors come back as text (redacted), never with the key."""
+    from factory.llm.client import ModelListError
+
+    try:
+        config = load_config(Path(config_path), check_env=False)
+    except ConfigError as exc:
+        raise ModelsError(exc.errors) from exc
+    if provider not in config.providers:
+        raise ModelsError([f"unknown provider {provider!r}"], status=404)
+    env = config.providers[provider].api_key_env
+    if config.providers[provider].type == "openai" and env and not secrets.is_set(env):
+        return {"provider": provider, "ok": False, "ids": [], "error": f"{env} is not set"}
+    try:
+        with client_factory(config) as client:
+            ids = list(client.list_models(provider))
+    except ModelListError as exc:
+        return {"provider": provider, "ok": False, "ids": [], "error": secrets.redact(str(exc))}
+    return {"provider": provider, "ok": True, "ids": ids, "error": ""}
 
 
 def assign(config_path: Path, body: AssignIn) -> dict[str, Any]:

@@ -8,9 +8,15 @@ One client per process. ``chat()`` tries the requested model, then each of
 - HTTP 5xx, timeout, connection error, unreadable body: 2, 4, 8 s + jitter;
   after 3 retries, next model.
 - HTTP 400 about context length: trim old tool results (``trim_tool_results``,
-  in place) and retry once; if nothing can be trimmed or it fails again, next model.
-- Any other HTTP 4xx, or the API key is not set: next model at once (retrying
-  cannot fix a bad key, an unknown model id or a malformed request).
+  in place) and retry once; if nothing can be trimmed or it fails again,
+  ``ModelCallFailed``.
+- HTTP 400 "tool call validation failed" / ``tool_use_failed`` (the provider
+  checked the *model's* tool call against our schema and rejected it): raise
+  ``ToolCallRejected`` with the provider's message at once; the agent loop tells
+  the model what was wrong and retries the step once.
+- Any other HTTP 4xx, or the API key is not set: ``ModelCallFailed`` at once. No
+  retry and **no fallback**: a bad key, an unknown model id or a malformed request
+  is not an outage, so it must never become "all models unavailable" (§16 a).
 - A reply with no content and no tool call, cut off by ``finish_reason: length``
   (a reasoning model spent its budget thinking): retry once with double
   ``max_tokens``, capped by the room left in the model's context; if there is no
@@ -18,9 +24,13 @@ One client per process. ``chat()`` tries the requested model, then each of
 - Any other reply with no content and no tool call: retry once with a reminder;
   if the retry is empty too, it is returned as is (the agent loop counts it as a step).
 
+Only outages — connection errors, timeouts, HTTP 429 and 5xx (and unreadable
+bodies) — count towards "model unavailable": when every model in the chain ended
+on an outage, ``ModelUnavailable`` (the orchestrator escalates); when any ended
+otherwise (an empty reply cut off by length), ``ModelCallFailed``.
+
 A separate reasoning field in the reply (``reasoning``, ``reasoning_content``,
 ``thinking``) is ignored: it is never content, never sent back in the history.
-- Every model failed: raise ``ModelUnavailable``.
 
 Provider ``tokens_per_minute`` (§9.1): ``max_tokens`` is capped so the estimated
 prompt + ``max_tokens`` fits the limit (never below MIN_MAX_TOKENS). If the prompt
@@ -69,6 +79,7 @@ REQUEST_TIMEOUT_S = 300.0
 PING_TIMEOUT_S = 60.0
 PING_MAX_TOKENS = 256  # room for reasoning models to think before answering
 PING_PROMPT = "Reply with the word OK"
+MAX_LISTED_MODELS = 5000  # list_models keeps at most this many ids
 _PING_OK_RE = re.compile(r"\bOK\b", re.I)
 TRIM_KEEP_LAST = 6
 EMPTY_REMINDER = "Your reply was empty. Use a tool or call finish."
@@ -77,7 +88,10 @@ _CONTEXT_RE = re.compile(
     r"context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long", re.I
 )
 
-FailureKind = Literal["rate_limit", "server", "context", "client"]
+_TOOL_CALL_RE = re.compile(r"tool[ _]call validation failed|tool_use_failed", re.I)
+
+FailureKind = Literal["rate_limit", "server", "context", "client", "tool_call"]
+OUTAGE_KINDS = frozenset({"rate_limit", "server"})  # the only failures that fall back / escalate
 
 
 class ModelUnavailable(Exception):
@@ -87,6 +101,26 @@ class ModelUnavailable(Exception):
         super().__init__("all models unavailable: " + "; ".join(reasons))
         self.models = models
         self.reasons = reasons
+
+
+class ModelCallFailed(Exception):
+    """A request that waiting or another model will not fix (HTTP 4xx other than
+    429, missing key, context still too long, empty replies). Ends the agent job;
+    never escalated as an outage."""
+
+    def __init__(self, model: str, reason: str):
+        super().__init__(f"model {model!r}: {reason}")
+        self.model = model
+        self.reason = reason
+
+
+class ToolCallRejected(ModelCallFailed):
+    """The provider rejected the model's own tool call (e.g. Groq HTTP 400
+    ``tool_use_failed``). ``detail`` is the provider's message, for the model."""
+
+    def __init__(self, model: str, detail: str):
+        super().__init__(model, f"provider rejected the tool call: {detail}")
+        self.detail = detail
 
 
 class ContextTooLargeForProvider(Exception):
@@ -132,6 +166,10 @@ class ChatResponse:
         return not (self.content and self.content.strip()) and not self.tool_calls
 
 
+class ModelListError(Exception):
+    """``list_models`` failed; the message is safe to show (no key, provider text capped)."""
+
+
 @dataclass
 class PingResult:
     model: str
@@ -150,7 +188,12 @@ class _Failure(Exception):
 
 
 class _ModelFailed(Exception):
-    """One model gave up; ``chat`` moves to the next fallback."""
+    """One model gave up; ``chat`` moves to the next fallback. ``outage`` is True
+    only for connection errors, timeouts, 429 and 5xx (§16 a)."""
+
+    def __init__(self, reason: str, outage: bool):
+        super().__init__(reason)
+        self.outage = outage
 
 
 @dataclass
@@ -275,9 +318,25 @@ def _classify_status(status: int, text: str, retry_after: float | None) -> _Fail
         return _Failure("rate_limit", f"HTTP 429 {snippet}".strip(), retry_after)
     if status >= 500:
         return _Failure("server", f"HTTP {status} {snippet}".strip())
+    if status == 400 and _TOOL_CALL_RE.search(text):
+        return _Failure("tool_call", _provider_message(text))
     if status == 400 and _CONTEXT_RE.search(text):
         return _Failure("context", f"HTTP 400 context length: {snippet}")
     return _Failure("client", f"HTTP {status} {snippet}".strip())
+
+
+def _provider_message(text: str, limit: int = 500) -> str:
+    """The ``error.message`` of a JSON error body (else the text), one line, capped."""
+    message = text
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            message = error["message"]
+    return " ".join(message.split())[:limit]
 
 
 def _parse_body(
@@ -296,7 +355,7 @@ def _parse_body(
         error = body.get("error")
         if isinstance(error, dict):  # some gateways send errors with HTTP 200
             code = error.get("code")
-            status = code if isinstance(code, int) else 500
+            status = code if isinstance(code, int) else 400 if code == "tool_use_failed" else 500
             raise _classify_status(status, json.dumps(error, ensure_ascii=False), retry_after)
         raise _Failure("server", "response has no choices")
     choice = choices[0] if isinstance(choices[0], dict) else {}
@@ -385,9 +444,15 @@ class LLMClient:
         call = _Call(role=role, run_id=run_id, task=task, station=station)
         chain = self.fallback_chain(model)
         reasons: list[str] = []
+        all_outages = True
         for i, name in enumerate(chain):
             try:
                 return self._call_model(name, messages, tools, call, max_tokens)
+            except ModelCallFailed as exc:
+                self._emit("error", call, name, {
+                    "reason": "tool_call_rejected" if isinstance(exc, ToolCallRejected) else "model_call_failed",
+                    "error": str(exc)})
+                raise
             except ContextTooLargeForProvider as exc:
                 self._emit("error", call, name, {
                     "reason": "context_too_large_for_provider", "provider": exc.provider,
@@ -397,9 +462,14 @@ class LLMClient:
                 raise
             except _ModelFailed as exc:
                 reasons.append(f"{name}: {exc}")
+                all_outages = all_outages and exc.outage
                 if i + 1 < len(chain):
                     self._emit("fallback", call, name, {"from": name, "to": chain[i + 1], "reason": str(exc)})
-        raise ModelUnavailable(chain, reasons)
+        if all_outages:
+            raise ModelUnavailable(chain, reasons)
+        failed = ModelCallFailed(chain[-1], "every model failed: " + "; ".join(reasons))
+        self._emit("error", call, chain[-1], {"reason": "model_call_failed", "error": str(failed)})
+        raise failed
 
     def fallback_chain(self, model: str) -> list[str]:
         if model not in self.config.models:
@@ -434,6 +504,38 @@ class LLMClient:
             detail = f"empty reply (finish_reason={reply.finish_reason})"
         return PingResult(model, False, detail, reply.duration_ms)
 
+    def list_models(self, provider_name: str) -> list[str]:
+        """``GET <base_url>/models`` for one OpenAI-compatible provider (Models page
+        "Fetch models"): the sorted model ids. One request, no retry, no rate limiter.
+        Raises ``ModelListError`` with the provider's error text, never the key."""
+        provider = self.config.providers.get(provider_name)
+        if provider is None:
+            raise ModelListError(f"unknown provider {provider_name!r}")
+        if provider.type != "openai" or not provider.base_url or not provider.api_key_env:
+            raise ModelListError(f"provider {provider_name!r} has no model list (type {provider.type})")
+        try:
+            key = secrets.get(provider.api_key_env)
+        except secrets.SecretNotSet as exc:
+            raise ModelListError(f"{provider.api_key_env} is not set") from exc
+        url = provider.base_url.rstrip("/") + "/models"
+        try:
+            response = self._http.get(url, headers={"Authorization": f"Bearer {key}"}, timeout=PING_TIMEOUT_S)
+        except httpx.TimeoutException as exc:
+            raise ModelListError(f"timeout: {type(exc).__name__}") from exc
+        except httpx.TransportError as exc:
+            raise ModelListError(f"connection error: {type(exc).__name__}") from exc
+        if not response.is_success:
+            raise ModelListError(f"HTTP {response.status_code} {_provider_message(response.text)}".strip())
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ModelListError("the provider's reply is not JSON") from exc
+        items = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ModelListError("the provider's reply has no model list (expected {\"data\": [...]})")
+        ids = {item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        return sorted(ids)[:MAX_LISTED_MODELS]
+
     # -- one model ------------------------------------------------------------
 
     def _call_model(
@@ -441,7 +543,7 @@ class LLMClient:
     ) -> ChatResponse:
         cfg = self.config.models[name]
         if cfg.tool_mode != "native":
-            raise _ModelFailed(f"tool_mode {cfg.tool_mode!r} is not built")
+            raise ModelCallFailed(name, f"tool_mode {cfg.tool_mode!r} is not built")
         cached = self._from_cache(name, cfg, messages, tools, call)
         if cached is not None:
             return cached
@@ -469,17 +571,23 @@ class LLMClient:
 
     def _recover(self, name: str, failure: _Failure, messages: list[Message], call: _Call,
                  state: _ModelState) -> None:
-        """Trim or wait so the next try can succeed; raise _ModelFailed when this model is done."""
+        """Trim or wait so the next try can succeed. An outage that is out of retries
+        raises _ModelFailed (next model); anything else raises ModelCallFailed /
+        ToolCallRejected at once (no fallback, never an outage)."""
+        if failure.kind == "tool_call":
+            raise ToolCallRejected(name, str(failure)) from failure
         if failure.kind == "context" and not state.trimmed:
             state.trimmed = True
             count = trim_tool_results(messages)
             if not count:
-                raise _ModelFailed(f"{failure} (nothing left to trim)") from failure
+                raise ModelCallFailed(name, f"{failure} (nothing left to trim)") from failure
             self._emit_retry(call, name, "context_length", 0.0, {"trimmed": count})
             return
+        if failure.kind not in OUTAGE_KINDS:
+            raise ModelCallFailed(name, str(failure)) from failure
         wait = self._retry_wait(failure, state.retries)
         if wait is None:
-            raise _ModelFailed(str(failure)) from failure
+            raise _ModelFailed(str(failure), outage=True) from failure
         attempt = state.retries[failure.kind]
         self._emit_retry(call, name, failure.kind, wait, {"error": str(failure), "attempt": attempt})
         self._sleep(wait)
@@ -490,7 +598,8 @@ class LLMClient:
         grown = None if state.grown else self._grown_max_tokens(cfg, limit, sent, tools)
         if grown is None:
             again = "again " if state.grown else ""
-            raise _ModelFailed(f"empty reply cut off by max_tokens {limit} {again}(finish_reason=length)")
+            raise _ModelFailed(f"empty reply cut off by max_tokens {limit} {again}(finish_reason=length)",
+                               outage=False)
         state.grown = True
         self._emit_retry(call, name, "length", 0.0, {"max_tokens": grown, "previous_max_tokens": limit})
         return grown

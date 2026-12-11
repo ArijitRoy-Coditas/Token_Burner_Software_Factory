@@ -15,7 +15,9 @@ from factory.llm.client import (
     MIN_MAX_TOKENS,
     ContextTooLargeForProvider,
     RETRY_AFTER_MAX_S,
+    ModelCallFailed,
     ModelUnavailable,
+    ToolCallRejected,
     parse_retry_after,
     trim_tool_results,
 )
@@ -253,22 +255,68 @@ def test_all_fallbacks_exhausted_raises_model_unavailable(tmp_path: Path) -> Non
 # --- §9.2 other failures ----------------------------------------------------
 
 
-def test_other_4xx_falls_back_without_retrying(tmp_path: Path) -> None:
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 422])
+def test_other_4xx_never_falls_back_or_escalates(tmp_path: Path, code: int) -> None:
     sleeps: list[float] = []
-    router = Router(main_test=[status(401, text="bad key")], second_test=[ok()])
+    router = Router(main_test=[status(code, text="bad request")], second_test=[ok()])
     with make_client(make_config(tmp_path), router, sleeps) as client:
-        assert _chat(client).model == "other"
-    assert sleeps == [] and router.hosts() == ["main.test", "second.test"]
+        with pytest.raises(ModelCallFailed) as info:
+            _chat(client)
+    assert not isinstance(info.value, ModelUnavailable)
+    assert f"HTTP {code}" in str(info.value)
+    assert sleeps == [] and router.hosts() == ["main.test"]
+    assert _events(tmp_path, "fallback") == []
+    [error] = _events(tmp_path, "error")
+    assert error.detail["reason"] == "model_call_failed"
 
 
-def test_missing_key_falls_back_and_names_only_the_variable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_key_is_not_an_outage_and_names_only_the_variable(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TEST_MAIN_KEY")
-    monkeypatch.delenv("TEST_SECOND_KEY")
     router = Router(main_test=[ok()], second_test=[ok()])
     with make_client(make_config(tmp_path), router) as client:
-        with pytest.raises(ModelUnavailable) as info:
+        with pytest.raises(ModelCallFailed) as info:
             _chat(client)
     assert "TEST_MAIN_KEY" in str(info.value) and router.requests == []
+
+
+GROQ_TOOL_ERROR = json.dumps({"error": {
+    "message": "Tool call validation failed: parameters for tool list_files did not match schema: "
+               "errors: [`/depth`: maximum: got 5, want 3]",
+    "type": "invalid_request_error", "code": "tool_use_failed",
+    "failed_generation": '{"name": "list_files", "arguments": {"depth": 5}}'}})
+
+
+def test_groq_tool_validation_400_is_a_rejected_tool_call(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    router = Router(main_test=[status(400, text=GROQ_TOOL_ERROR)], second_test=[ok()])
+    with make_client(make_config(tmp_path), router, sleeps) as client:
+        with pytest.raises(ToolCallRejected) as info:
+            _chat(client)
+    assert "maximum: got 5, want 3" in info.value.detail
+    assert info.value.detail.startswith("Tool call validation failed")
+    assert router.hosts() == ["main.test"] and sleeps == []  # no retry, no fallback
+    [error] = _events(tmp_path, "error")
+    assert error.detail["reason"] == "tool_call_rejected"
+
+
+def test_tool_use_failed_in_http_200_body_is_a_rejected_tool_call(tmp_path: Path) -> None:
+    body = httpx.Response(200, json={"error": {"message": "Tool call validation failed: bad", "code": "tool_use_failed"}})
+    with make_client(make_config(tmp_path), Router(main_test=[body])) as client:
+        with pytest.raises(ToolCallRejected):
+            _chat(client)
+
+
+def test_outage_then_bad_reply_is_not_all_unavailable(tmp_path: Path) -> None:
+    router = Router(main_test=[status(503)], second_test=[_truncated()])
+    models = {
+        "strong": {"provider": "main", "id": "vendor/large", "context": 128000},
+        "other": {"provider": "second", "id": "vendor2/x", "context": 1000, "max_tokens": 1000},
+    }
+    with make_client(make_config(tmp_path, models=models), router) as client:
+        with pytest.raises(ModelCallFailed) as info:
+            _chat(client)
+    assert not isinstance(info.value, ModelUnavailable) and "finish_reason=length" in str(info.value)
 
 
 def _history_with_tool_results(n: int) -> list[dict]:
@@ -296,11 +344,13 @@ def test_context_length_400_trims_and_retries_once(tmp_path: Path) -> None:
     assert retry.detail == {"reason": "context_length", "wait_s": 0.0, "trimmed": 2}
 
 
-def test_context_length_with_nothing_to_trim_falls_back(tmp_path: Path) -> None:
+def test_context_length_with_nothing_to_trim_fails_without_fallback(tmp_path: Path) -> None:
     router = Router(main_test=[status(400, text="context_length_exceeded")], second_test=[ok()])
     with make_client(make_config(tmp_path), router) as client:
-        assert _chat(client).model == "other"
-    assert router.hosts() == ["main.test", "second.test"]
+        with pytest.raises(ModelCallFailed) as info:
+            _chat(client)
+    assert "nothing left to trim" in str(info.value)
+    assert router.hosts() == ["main.test"]
 
 
 def test_empty_reply_is_retried_once_with_reminder(tmp_path: Path) -> None:
@@ -555,7 +605,7 @@ def test_tpm_failed_request_counts_its_prompt_only(tmp_path: Path) -> None:
     long_prompt = [{"role": "user", "content": "x" * 2000}]  # ~500 tokens
     router = Router(main_test=[status(400, text="bad request"), ok(content="a")])
     with _tpm_client(tmp_path, router, clock, tpm=2000) as client:
-        with pytest.raises(ModelUnavailable):
+        with pytest.raises(ModelCallFailed):
             _chat(client, messages=long_prompt)
         _chat(client, messages=long_prompt)  # 500 (failed prompt) + 1500 estimate = 2000: fits
     assert max(clock.slept, default=0) < 1  # only the 10 ms rpm spacing

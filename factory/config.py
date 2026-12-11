@@ -274,6 +274,11 @@ def _used_models(raw: dict[str, Any]) -> list[tuple[str, Any]]:
     return refs
 
 
+def model_references(raw: dict[str, Any]) -> list[tuple[str, Any]]:
+    """Public view of ``_used_models`` (the Models page refuses deletes of used models)."""
+    return _used_models(raw)
+
+
 def _check_references(raw: dict[str, Any]) -> list[str]:
     providers = _mapping(raw, "providers")
     models = _mapping(raw, "models")

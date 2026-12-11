@@ -30,18 +30,20 @@ def list_files(ctx: ToolContext, args: dict[str, object]) -> str:
     """Tree listing under ``path`` (default workdir root), depth ≤ 3; ignores
     ``.git``, ``node_modules``, build output and ``.venv``."""
     raw = str(args.get("path") or ".")
-    depth = max(1, min(_int_arg(args, "depth", 2), MAX_DEPTH))
+    asked = _int_arg(args, "depth", 2)
+    depth = max(1, min(asked, MAX_DEPTH))
+    note = f"(depth clamped to {depth})\n" if depth != asked else ""
     root = resolve_read(ctx.workdir, raw)
     if not root.exists():
-        return f"path not found: {raw!r}"
+        return f"{note}path not found: {raw!r}"
     if root.is_file():
-        return raw
+        return note + raw
     lines: list[str] = []
     truncated = _walk(root, depth, 0, lines)
     body = "\n".join(lines) if lines else "(empty)"
     if truncated:
         body += f"\n… (listing truncated at {MAX_LIST_ENTRIES} entries)"
-    return body
+    return note + body
 
 
 def _walk(directory: Path, depth: int, level: int, lines: list[str]) -> bool:
@@ -85,8 +87,9 @@ def read_file(ctx: ToolContext, args: dict[str, object]) -> str:
     except OSError as exc:
         return f"cannot read {raw!r}: {exc.strerror or exc}"
     lines = text.splitlines()
-    start = _int_arg(args, "start_line", 1)
-    start = max(1, start)
+    asked_start = _int_arg(args, "start_line", 1)
+    start = max(1, asked_start)
+    note = f"(start_line clamped to {start})\n" if start != asked_start else ""
     end = _int_arg(args, "end_line", start + ctx.read_file_max_lines - 1)
     end = min(end, len(lines), start + ctx.read_file_max_lines - 1)
     if start > len(lines):
@@ -94,7 +97,7 @@ def read_file(ctx: ToolContext, args: dict[str, object]) -> str:
     width = len(str(end))
     shown = [f"{i:>{width}}\t{lines[i - 1]}" for i in range(start, end + 1)]
     header = f"{raw} (lines {start}-{end} of {len(lines)})"
-    return header + "\n" + "\n".join(shown)
+    return note + header + "\n" + "\n".join(shown)
 
 
 def write_file(ctx: ToolContext, args: dict[str, object]) -> str:

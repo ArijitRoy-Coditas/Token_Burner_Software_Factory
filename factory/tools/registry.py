@@ -2,7 +2,11 @@
 
 ``tools_for_role`` is the list a station puts on a job; ``tool_schemas`` turns a
 job's tools into OpenAI tool definitions (``finish`` gets the role's output model
-as its argument schema); ``Registry.execute`` dispatches one tool call, enforcing
+as its argument schema). Every schema sent is *relaxed* (``relax_schema``): value
+limits a provider could enforce server-side (minimum/maximum, enum, lengths,
+patterns, ``additionalProperties: false`` …) are moved into the description text,
+so a provider never rejects a request over them; our code enforces them instead
+(tool handlers clamp and say so, ``finish`` is validated by pydantic); ``Registry.execute`` dispatches one tool call, enforcing
 the matrix and turning any policy :class:`Denied` into ``DENIED: <reason>`` plus a
 ``tool_denied`` event.
 """
@@ -92,7 +96,7 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
         "description": "List files as a tree under path (default repo root), depth ≤ 3.",
         "parameters": {
             "type": "object",
-            "properties": {"path": _STR, "depth": {"type": "integer", "minimum": 1, "maximum": 3}},
+            "properties": {"path": _STR, "depth": {"type": "integer", "minimum": 1, "maximum": fs.MAX_DEPTH}},
         },
     },
     "read_file": {
@@ -154,6 +158,59 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+# JSON-schema keywords a provider may enforce on the model's tool call (Groq does,
+# HTTP 400 tool_use_failed). Removed from what we send; see relax_schema.
+_LIMIT_KEYS = (
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "uniqueItems",
+    "minProperties", "maxProperties", "enum", "const",
+)
+_LIMIT_WORDS = {
+    "minimum": "min", "maximum": "max", "exclusiveMinimum": "more than", "exclusiveMaximum": "less than",
+    "minLength": "min length", "maxLength": "max length", "minItems": "min items", "maxItems": "max items",
+}
+
+
+def relax_schema(schema: Any) -> Any:
+    """A copy of ``schema`` without server-enforceable limits. Each removed limit is
+    kept as words in the property's ``description`` (e.g. "max 3", "one of: a, b"),
+    so the model still sees it. ``additionalProperties: false`` is dropped too
+    (our pydantic models still forbid extra fields)."""
+    if isinstance(schema, list):
+        return [relax_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    notes: list[str] = []
+    for key, value in schema.items():
+        if key in _LIMIT_KEYS:
+            notes.append(_limit_note(key, value))
+        elif key == "additionalProperties" and value is False:
+            continue
+        elif key in ("properties", "$defs", "definitions", "patternProperties") and isinstance(value, dict):
+            out[key] = {k: relax_schema(v) for k, v in value.items()}
+        else:
+            out[key] = relax_schema(value)
+    notes = [n for n in notes if n]
+    if notes:
+        text = "; ".join(notes)
+        out["description"] = f"{out['description']} ({text})" if out.get("description") else text
+    return out
+
+
+def _limit_note(key: str, value: Any) -> str:
+    if key == "enum" and isinstance(value, list):
+        return "one of: " + ", ".join(json.dumps(v) for v in value)
+    if key == "const":
+        return f"must be {json.dumps(value)}"
+    if key == "pattern":
+        return f"pattern {value}"
+    if key in ("uniqueItems", "format"):
+        return "unique items" if key == "uniqueItems" and value else (f"format {value}" if key == "format" else "")
+    word = _LIMIT_WORDS.get(key, key)
+    return f"{word} {value}"
+
+
 def _tool_schema(name: str) -> dict[str, Any]:
     spec = _SCHEMAS[name]
     return {
@@ -161,7 +218,7 @@ def _tool_schema(name: str) -> dict[str, Any]:
         "function": {
             "name": name,
             "description": spec["description"],
-            "parameters": spec["parameters"],
+            "parameters": relax_schema(spec["parameters"]),
         },
     }
 
@@ -171,7 +228,7 @@ def finish_schema(output_model: type[BaseModel] | None) -> dict[str, Any]:
     if output_model is None:
         parameters: dict[str, Any] = {"type": "object", "properties": {}}
     else:
-        parameters = output_model.model_json_schema()
+        parameters = relax_schema(output_model.model_json_schema())
     return {
         "type": "function",
         "function": {

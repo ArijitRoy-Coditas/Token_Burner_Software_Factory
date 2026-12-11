@@ -118,7 +118,8 @@ def test_existing_setup_shows_key_set_with_last_four(env) -> None:
     groq = data["providers"][0]
     assert groq["name"] == "groq" and groq["api_key_env"] == "FACTORY_GROQ_KEY"
     assert groq["key"] == {"set": True, "hint": "…abcd"}
-    assert groq["models"] == [{"name": "gptoss", "id": "openai/gpt-oss-120b", "context": 131072}]
+    assert groq["models"] == [{"name": "gptoss", "id": "openai/gpt-oss-120b", "context": 131072,
+                               "used_by": ["the default model"], "last_test": None}]
     assert data["default"] == "gptoss" and data["errors"] == []
     assert set(data["presets"]) == {"openrouter", "groq", "nvidia", "xai", "custom"}
     assert data["presets"]["nvidia"]["base_url"] == "https://integrate.api.nvidia.com/v1"
