@@ -20,6 +20,8 @@ from factory.gates import integrity as integrity_mod
 from factory.gates.integrity import run_git, run_git_checked
 from factory.gates.ratchet import TestRatchet, build_passes, lint_passes, test_ratchet
 from factory.gates.runner import (
+    CmdOutcome,
+    LintOutcome,
     RunEnv,
     TestOutcome,
     run_build,
@@ -164,13 +166,17 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
             output_tail=None if passed else lint.output_tail,
         ))
 
-    # 4. the task's own check (only test_single adds work; build/test/lint are covered above/below).
-    task_check = _task_check(ctx, renv)
+    # 5. full test suite: run before the task's check is judged, because a ``test``
+    # check is judged by what this run executed.
+    tests = run_tests(ctx.commands, renv)
+
+    # 4. the task's own check: ``test_single`` runs here; ``build``/``lint``/``test``
+    # are ratcheted by their own steps, but must actually have checked something.
+    task_check = _task_check(ctx, renv, build, lint, tests)
     if task_check is not None:
         checks.append(task_check)
 
-    # 5. full test suite (informational) + 6. ratchet (authoritative for test regressions).
-    tests = run_tests(ctx.commands, renv)
+    # 5. the suite's row (informational) + 6. ratchet (authoritative for test regressions).
     if tests.ran:
         checks.append(_tests_check(ctx.baseline, tests))
         checks.append(_ratchet_check(ctx, renv, tests))
@@ -187,10 +193,27 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
     return finish()
 
 
-def _task_check(ctx: GateContext, renv: RunEnv) -> GateCheck | None:
+def _task_check(ctx: GateContext, renv: RunEnv, build: CmdOutcome, lint: LintOutcome,
+                tests: TestOutcome) -> GateCheck | None:
+    """The task's own ``check`` (§11.1). ``test_single`` is run here. ``build``,
+    ``lint`` and ``test`` are judged by their own ratcheted steps, so they add a
+    row only when they checked nothing: a check whose command is not set, or a
+    ``test`` suite that executed no test. Without this a task passed the gate
+    (and was merged) with zero checks run (§23.19)."""
     check = ctx.task_check
-    if not check or not check.startswith("test_single:"):
-        return None  # build/test/lint checks are already run as their own steps
+    if not check:
+        return None
+    if check in ("build", "lint"):
+        outcome = build if check == "build" else lint
+        if outcome.ran:
+            return None
+        return _unchecked(f"The task's check is `{check}`, but commands.json has no {check} command, "
+                          "so nothing checked this task.")
+    if check == "test":
+        problem = _empty_suite_problem(ctx, tests)
+        return None if problem is None else _unchecked(problem)
+    if not check.startswith("test_single:"):
+        return None
     arg = check.split(":", 1)[1]
     start = time.monotonic()
     passed = run_test_single(ctx.commands, renv, arg)
@@ -198,6 +221,34 @@ def _task_check(ctx: GateContext, renv: RunEnv) -> GateCheck | None:
         name="task_check", passed=passed, duration_s=round(time.monotonic() - start, 3),
         output_tail=None if passed else f"the task's check did not pass: {check}",
     )
+
+
+_NEW_PROJECT_TEST_HINT = (" Add a test for this task and declare the test runner (pytest in requirements.txt "
+                          "for Python, or jest/vitest in package.json) so the factory can run it.")
+
+
+def _empty_suite_problem(ctx: GateContext, tests: TestOutcome) -> str | None:
+    """Why a ``test`` check checked nothing, or None when it ran tests (or timed
+    out, which the ``tests`` row already fails). The ``generic`` runner has no
+    per-test results, so only a missing command is detectable there (§11.2)."""
+    hint = _NEW_PROJECT_TEST_HINT if ctx.new_project else ""
+    if not tests.ran:
+        return "The task's check is `test`, but no test command is set, so nothing checked this task." + hint
+    if tests.timed_out:
+        return None
+    if tests.parsed:
+        if tests.passing or tests.failing:
+            return None
+        return ("The task's check is `test`, but the test suite executed no tests "
+                f"(0 passed, 0 failed, {len(tests.skipped)} skipped), so nothing checked this task." + hint)
+    if ctx.commands.runner != "generic":
+        return (f"The task's check is `test`, but the {ctx.commands.runner} test command produced no test "
+                f"results (exit code {tests.exit_code}), so nothing checked this task.")
+    return None
+
+
+def _unchecked(message: str) -> GateCheck:
+    return GateCheck(name="task_check", passed=False, output_tail=message)
 
 
 def _tests_check(baseline: Baseline, tests: TestOutcome) -> GateCheck:

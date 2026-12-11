@@ -1,0 +1,12 @@
+{
+  "tool_calls": [
+    {
+      "name": "write_file",
+      "arguments": {
+        "path": "calc.py",
+        "content": "def subtract(a, b):\n    return a - b\n"
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 160, "completion_tokens": 40}
+}

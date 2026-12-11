@@ -170,6 +170,15 @@
     repo path as you type again (lost in the rewrite). SPEC section renumbered 23.12 → 23.18.
   - Old-page tests now read frontend/src; `test_ui_type_checks` runs tsc. 884 passed on Linux.
 
+- A task's check must check something (SPEC §11.1, §23.19) — branch buildathon/readiness-dec11, NOT yet committed
+  - Found: a task whose check was `test`/`build`/`lint` passed the gate and was merged when that command was unset or
+    the suite executed 0 tests. Reproduced via `factory run` on an empty project (FakeLLM): gate.json = integrity +
+    secrets only, T1 merged, run done.
+  - gates/task_gate.py: failing `task_check` row + builder feedback when nothing was checked; new-project hint.
+  - Not fixed (noted in §23.19): `test_single` on go with no matching test exits 0; `pytest.importorskip` in a new test.
+  - Tests: tests/test_gate_task_check.py (8) + fixture scenario tests/fixtures/fake/e2e_empty. 889 passed, 3 failed
+    (`test_tools.py` search tests: rg not found on the sandbox PATH; they fail the same without this change).
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in

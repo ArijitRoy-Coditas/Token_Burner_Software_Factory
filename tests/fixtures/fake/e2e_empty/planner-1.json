@@ -1,0 +1,23 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T1",
+            "title": "Add subtract function",
+            "kind": "feature",
+            "description": "Add a subtract(a, b) function to calc.py that returns a - b. Create calc.py with the function.",
+            "files_hint": ["calc.py"],
+            "depends_on": [],
+            "covers": ["AC-1"],
+            "check": "test",
+            "parallel_safe": false
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 50}
+}
