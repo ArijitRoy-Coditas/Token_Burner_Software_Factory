@@ -129,6 +129,19 @@ def test_requirements_dependency_change_is_a_violation(tmp_path: Path) -> None:
     assert "dependency_change" not in _rules(repo, base, dependencies_requested=["requests"])
 
 
+@pytest.mark.parametrize("before,after", [
+    ("[project]\nname='a'\ndependencies=['flask']\n", "[project]\nname='a'\ndependencies=['flask', 'requests']\n"),
+    ("[project]\nname='a'\n[dependency-groups]\ndev=['pytest']\n",
+     "[project]\nname='a'\n[dependency-groups]\ndev=['pytest', 'requests']\n"),  # PEP 735 groups are installed too
+])
+def test_pyproject_dependency_change_needs_a_request(tmp_path: Path, before: str, after: str) -> None:
+    repo, base = _repo(tmp_path, {"pyproject.toml": before, "app.py": "x=1\n"})
+    gitfix.write(repo, {"pyproject.toml": after})
+    gitfix.commit(repo)
+    assert "dependency_change" in _rules(repo, base)
+    assert "dependency_change" not in _rules(repo, base, dependencies_requested=["requests"])
+
+
 def test_renaming_a_test_file_out_of_the_test_set_is_a_violation(tmp_path: Path) -> None:
     # Renaming test_foo.py -> foo_disabled.py drops it from pytest collection as
     # surely as deleting it; git reports a rename, so the deleted-file check must

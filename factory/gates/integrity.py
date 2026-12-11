@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from factory.gates.runner import pyproject_specs
 from factory.models import Finding, GateCheck, Runner
 from factory.sandbox.paths import deny_write_reason
 
@@ -219,17 +220,8 @@ def _pyproject_deps(text: str | None) -> dict[str, str]:
     except (tomllib.TOMLDecodeError, ValueError):
         return {}
     deps: dict[str, str] = {}
-    project = data.get("project", {})
-    if isinstance(project, dict):
-        for item in project.get("dependencies", []) or []:
-            if isinstance(item, str):
-                deps[re.split(r"[<>=!~\[ ]", item, maxsplit=1)[0].strip().lower()] = item
-        optional = project.get("optional-dependencies", {})
-        if isinstance(optional, dict):
-            for group in optional.values():
-                for item in group or []:
-                    if isinstance(item, str):
-                        deps[re.split(r"[<>=!~\[ ]", item, maxsplit=1)[0].strip().lower()] = item
+    for item in pyproject_specs(text):  # [project] deps, extras and [dependency-groups]: what the install step installs
+        deps[re.split(r"[<>=!~\[ ;@]", item, maxsplit=1)[0].strip().lower()] = item
     poetry = data.get("tool", {}).get("poetry", {}) if isinstance(data.get("tool"), dict) else {}
     if isinstance(poetry, dict):
         for section in ("dependencies", "dev-dependencies"):

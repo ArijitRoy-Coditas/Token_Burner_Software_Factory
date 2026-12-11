@@ -53,6 +53,8 @@ def test_new_project_may_declare_plain_dependencies(tmp_path: Path) -> None:
     {"package.json": '{"dependencies": {"react": "npm:evil@1.0.0"}}'},
     {"package.json": '{"dependencies": {"x": "https://attacker.example/x.tgz"}}'},
     {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["evil @ https://attacker.example/e.whl"]\n'},
+    {"pyproject.toml": '[project]\nname = "a"\n[dependency-groups]\ndev = ["evil@git+https://attacker.example/e"]\n'},
+    {"pyproject.toml": '[project]\nname = "a"\n[project.optional-dependencies]\nx = ["evil @ file:///tmp/e"]\n'},
 ])
 def test_new_project_refuses_non_plain_dependencies(tmp_path: Path, files: dict[str, str]) -> None:
     repo, base = _changed(tmp_path, files)
@@ -114,10 +116,33 @@ def test_pytest_in_requirements_gives_a_test_command_and_installs(tmp_path: Path
     assert prepared.fingerprint == new_project.fingerprint(wt)
 
 
-def test_unsafe_manifest_is_never_installed(tmp_path: Path, monkeypatch) -> None:
+def test_pytest_in_pyproject_only_gives_a_test_command_and_installs(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    class Ok:
+        ok, failed = True, None
+
+        def event_detail(self) -> dict:
+            return {}
+
+    monkeypatch.setattr(new_project, "install_dependencies", lambda wd, cmds, *a, **k: calls.append(cmds) or Ok())
+    clone, wt, base = _worktree(tmp_path, {
+        "pyproject.toml": '[project]\nname = "todo"\ndependencies = ["fastapi"]\n[dependency-groups]\ndev = ["pytest"]\n',
+        "tests/test_main.py": "def test(): pass\n"})
+    prepared = _prepare(clone, wt, base)
+    assert prepared.problem is None
+    assert prepared.commands.runner == "pytest" and prepared.commands.test
+    assert calls and calls[0][-1].endswith("-q fastapi pytest")
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": "pytest\nevil @ https://attacker.example/e.whl\n"},
+    {"pyproject.toml": '[project]\nname = "a"\n[dependency-groups]\ndev = ["pytest", "evil @ https://attacker.example/e.whl"]\n'},
+])
+def test_unsafe_manifest_is_never_installed(tmp_path: Path, monkeypatch, files: dict[str, str]) -> None:
     monkeypatch.setattr(new_project, "install_dependencies",
                         lambda *a, **k: pytest.fail("an unsafe manifest reached the installer"))
-    clone, wt, base = _worktree(tmp_path, {"requirements.txt": "pytest\nevil @ https://attacker.example/e.whl\n"})
+    clone, wt, base = _worktree(tmp_path, files)
     assert _prepare(clone, wt, base).fingerprint is None
 
 

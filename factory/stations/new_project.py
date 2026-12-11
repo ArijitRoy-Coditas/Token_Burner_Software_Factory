@@ -110,7 +110,8 @@ def prepare_worktree(worktree: Path, repo: Path, base: str, current: Commands, *
     if not commands.test and _tests_added(worktree, base, git_env):
         return Prepared(commands, installed, (
             "You added tests, but the factory cannot tell how to run them, so nothing checks your work. "
-            "Declare the test runner as a dependency: pytest in requirements.txt for Python, or jest/vitest "
+            "Declare the test runner as a dependency: pytest in requirements.txt (or in pyproject.toml "
+            "dependencies) for Python, or jest/vitest "
             "in package.json devDependencies for JavaScript. Then finish."))
     return Prepared(commands, installed, None)
 

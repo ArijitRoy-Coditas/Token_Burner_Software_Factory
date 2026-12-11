@@ -1,6 +1,7 @@
 """Runner and build detection by heuristics (SPEC §11.6, AC-1.5)."""
 
 import json
+import shlex
 from pathlib import Path
 
 import pytest
@@ -75,13 +76,42 @@ PIP = ".venv/bin/python -m pip install --disable-pip-version-check -q"
     ({"Pipfile": "", "Pipfile.lock": ""}, ["pipenv install --dev --deploy"]),
     ({"requirements.txt": "", "requirements-dev.txt": ""},
      ["python3 -m venv .venv", f"{PIP} -r requirements-dev.txt -r requirements.txt"]),
-    ({"pyproject.toml": "[project]\nname='x'"}, []),  # no lockfile, no requirements: nothing
+    ({"pyproject.toml": "[project]\nname='x'"}, []),  # no lockfile, no requirements, no dependencies: nothing
+    ({"pyproject.toml": "[project]\nname='x'\ndependencies = []\n[dependency-groups]\ndev = []"}, []),
+    ({"pyproject.toml": "this is not = = toml"}, []),
+    # pyproject.toml only: its dependencies, every extra and every PEP 735 group, each quoted for shlex.split
+    ({"pyproject.toml": "[project]\nname='x'\ndependencies = ['fastapi>=0.110', 'sqlalchemy']\n"
+                        "[project.optional-dependencies]\ntest = ['pytest>=8', 'httpx']\n"
+                        "[dependency-groups]\ndev = ['ruff', {include-group = 'test'}, 'httpx']"},
+     ["python3 -m venv .venv", f"{PIP} 'fastapi>=0.110' sqlalchemy 'pytest>=8' httpx ruff"]),
+    # requirements files and pyproject dependencies go into one pip resolve
+    ({"requirements.txt": "flask\n", "pyproject.toml": "[project]\ndependencies = [\"tomli; python_version < '3.11'\"]"},
+     ["python3 -m venv .venv", f"{PIP} -r requirements.txt 'tomli; python_version < '\"'\"'3.11'\"'\"''"]),
+    ({"pyproject.toml": "[project]\ndependencies = ['fastapi']", "uv.lock": ""}, ["uv sync --frozen --all-extras"]),
+    # poetry tables are not PEP 508: not passed to pip
+    ({"pyproject.toml": "[tool.poetry.dependencies]\npython = '^3.11'\nfastapi = '^0.110'"}, []),
     ({"pom.xml": "<project/>"}, []),
     ({"go.mod": "module x"}, []),
     ({"build.gradle": ""}, []),
 ])
 def test_detect_install(tmp_path: Path, files: dict[str, str], install: list[str]) -> None:
     assert detect_install(_write(tmp_path, files)) == install
+
+
+def test_pyproject_install_command_splits_back_to_the_specs(tmp_path: Path) -> None:
+    """Commands run via shlex.split, never a shell: every spec must come back as one argument."""
+    specs = ["fastapi[standard]>=0.110,<1", "tomli; python_version < '3.11'", 'pywin32; sys_platform == "win32"']
+    repo = _write(tmp_path, {"pyproject.toml": "[project]\ndependencies = " + json.dumps(specs)})
+    argv = shlex.split(detect_install(repo)[-1])
+    assert argv[:6] == [".venv/bin/python", "-m", "pip", "install", "--disable-pip-version-check", "-q"]
+    assert argv[6:] == specs
+
+
+def test_pyproject_only_project_gets_pytest_and_an_install(tmp_path: Path) -> None:
+    repo = _write(tmp_path, {"pyproject.toml": "[project]\nname='todo'\ndependencies=['fastapi']\n"
+                                               "[dependency-groups]\ndev=['pytest']"})
+    detected = detect(repo)
+    assert detected.runner == "pytest" and detected.install[0] == "python3 -m venv .venv"
 
 
 def test_detect_install_full_stack_repo(tmp_path: Path) -> None:

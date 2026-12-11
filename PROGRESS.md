@@ -170,6 +170,12 @@
     repo path as you type again (lost in the rewrite). SPEC section renumbered 23.12 → 23.18.
   - Old-page tests now read frontend/src; `test_ui_type_checks` runs tsc. 884 passed on Linux.
 
+- pyproject.toml-only Python projects get an install step (SPEC §23.19, §6.2) — branch fix/pyproject-install
+  - No Python lockfile: requirements*.txt and pyproject [project] deps / extras / [dependency-groups] → one pip install
+    into .venv (specs shell-quoted for shlex.split). The project itself is not installed (no egg-info in the tree).
+  - Integrity reads [dependency-groups] too (dependency_change; new-project plain-spec check before install).
+  - Checked for real: pyproject-only repo → .venv with pydantic + pytest, detected pytest command passed.
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in

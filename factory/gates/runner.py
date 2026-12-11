@@ -9,7 +9,9 @@ recording ``baseline.json`` (§11.2) for the ratchet.
 
 import json
 import re
+import shlex
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -172,15 +174,40 @@ def _js_install(repo: Path) -> list[str]:
     return [_JS_NO_LOCKFILE]  # writes no lockfile, so the clone stays clean
 
 
+def pyproject_specs(text: str | None) -> list[str]:
+    """The PEP 508 requirement strings a ``pyproject.toml`` declares, in file order:
+    ``[project] dependencies``, every ``[project.optional-dependencies]`` extra and
+    every PEP 735 ``[dependency-groups]`` group (``{include-group = …}`` entries are
+    skipped: the included group is listed itself). Poetry tables are not PEP 508
+    and are left out. ``[]`` for unreadable TOML."""
+    try:
+        data = tomllib.loads(text or "")
+    except (tomllib.TOMLDecodeError, ValueError):
+        return []
+    project = data.get("project")
+    project = project if isinstance(project, dict) else {}
+    lists: list[object] = [project.get("dependencies")]
+    for table in (project.get("optional-dependencies"), data.get("dependency-groups")):
+        if isinstance(table, dict):
+            lists.extend(table.values())
+    specs: list[str] = []
+    for items in lists:
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, str) and item.strip() and item.strip() not in specs:
+                specs.append(item.strip())
+    return specs
+
+
 def _py_install(repo: Path) -> list[str]:
     for name, command in _PY_LOCKFILES:
         if (repo / name).is_file():
             return [command]
-    requirements = sorted(p.name for p in repo.glob("requirements*.txt") if p.is_file())
-    if not requirements:
+    requirements = [f"-r {p.name}" for p in sorted(repo.glob("requirements*.txt")) if p.is_file()]
+    pyproject = pyproject_specs(_read(repo / "pyproject.toml")) if (repo / "pyproject.toml").is_file() else []
+    if not requirements and not pyproject:
         return []
-    files = " ".join(f"-r {name}" for name in requirements)
-    return [VENV_CREATE, f".venv/bin/python -m pip install --disable-pip-version-check -q {files}"]
+    args = " ".join(requirements + [shlex.quote(spec) for spec in pyproject])  # quoted: run via shlex.split
+    return [VENV_CREATE, f".venv/bin/python -m pip install --disable-pip-version-check -q {args}"]
 
 
 def detect_install(repo: Path) -> list[str]:
