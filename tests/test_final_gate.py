@@ -11,7 +11,7 @@ from pathlib import Path
 from factory.gates.final_gate import run_final_check
 from factory.gates.runner import RunEnv, record_baseline, write_test_commands
 from factory.llm.client import LLMClient
-from factory.models import Commands, GateResult
+from factory.models import Commands, FinalGateResult, GateResult
 from factory.orchestrator import Orchestrator
 from factory.runstore import RunStore
 from factory.sandbox.env import scrubbed_env
@@ -100,8 +100,8 @@ def test_run_whose_merged_tree_undoes_a_task_ends_failed(tmp_path: Path) -> None
     state = store.load_state()
     assert outcome == "failed"
     assert [(t.id, t.status) for t in state.tasks] == [("T1", "merged"), ("T2", "merged")]
-    assert "final check" in (state.stuck_on or "")
-    final = GateResult.model_validate_json(store.final_gate_json(1).read_text())
+    assert "final gate failed" in (state.stuck_on or "")
+    final = FinalGateResult.model_validate_json(store.final_gate_json(1).read_text())
     assert not final.passed
     assert "T1: the task's check did not pass" in final.feedback_for_builder
     assert store.summary_md.exists()
@@ -111,6 +111,6 @@ def test_a_good_run_passes_the_final_check(tmp_path: Path) -> None:
     outcome, store, _ = run_scenario(tmp_path, "e2e")
 
     assert outcome == "done"
-    final = GateResult.model_validate_json(store.final_gate_json(1).read_text())
+    final = FinalGateResult.model_validate_json(store.final_gate_json(1).read_text())
     assert final.passed
     assert store.load_state().tests.passing == 1

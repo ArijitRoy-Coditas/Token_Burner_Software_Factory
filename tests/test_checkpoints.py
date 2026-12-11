@@ -273,7 +273,8 @@ def test_failed_task_keeps_its_branch(tmp_path: Path) -> None:
         with pytest.raises(KeyboardInterrupt):
             orch.run()
     with LLMClient(config) as client:
-        assert Orchestrator.resume(config, client, run_id, skip_doctor=True).run() == "done"
+        # T1 failed, so AC-1's hidden test fails and no fix task appears: fail closed (§23.21).
+        assert Orchestrator.resume(config, client, run_id, skip_doctor=True).run() == "failed"
 
     store = RunStore.open(config.home_path(), run_id)
     t1 = store.load_state().tasks[0]

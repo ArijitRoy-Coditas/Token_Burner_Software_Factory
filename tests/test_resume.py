@@ -150,7 +150,8 @@ def test_resume_never_exceeds_task_max_builder_runs(tmp_path: Path) -> None:
     builder_calls = _role_calls(store)["builder"]
 
     with LLMClient(config) as client:
-        assert Orchestrator.resume(config, client, run_id, skip_doctor=True).run() == "done"
+        # T1 failed, so AC-1's hidden test fails and no fix task appears: fail closed (§23.21).
+        assert Orchestrator.resume(config, client, run_id, skip_doctor=True).run() == "failed"
 
     # The one allowed run was spent before the kill: no new builder run on resume.
     t1 = store.load_state().tasks[0]

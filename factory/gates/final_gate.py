@@ -9,19 +9,34 @@ Each task gate judged one task on its own branch. Before the run may end
   task added, must pass;
 - every merged task's own ``check`` is re-run on the merged tree and must still
   check something and pass (a later task may have undone an earlier task's fix
-  of a test that was red at baseline, which the ratchet alone allows).
+  of a test that was red at baseline, which the ratchet alone allows);
+- the Tester's hidden tests (§6.4) are copied in **after** the suite, so the
+  ratchet never counts them, and run one file at a time; they fail closed
+  (``gates/hidden.run_hidden``).
 
-Hidden tests, UI checks, secrets/standards over the whole diff and the fixer
-loop are M5; until then a failing final check ends the run ``failed``.
+It runs in the throwaway ``gate/`` worktree (the only place besides ``red/``
+hidden tests are copied to). UI checks and secrets/standards over the whole
+diff are not done yet (§23.21).
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from factory.gates.ratchet import build_passes, lint_passes
 from factory.gates.runner import RunEnv, TestOutcome, run_build, run_lint, run_tests
+from factory.gates.hidden import run_hidden
 from factory.gates.task_gate import check_task, gate_feedback, ratchet_check, tests_check
-from factory.models import Baseline, Commands, GateCheck, GateResult
+from factory.models import Acceptance, Baseline, Commands, FinalGateResult, GateCheck, HiddenTestManifest
+
+
+@dataclass(frozen=True)
+class Hidden:
+    """The Tester's output for the final gate. ``manifest`` None = missing (fails closed)."""
+
+    manifest: HiddenTestManifest | None
+    files_root: Path
+    acceptance: Acceptance
 
 
 def run_final_check(
@@ -31,11 +46,13 @@ def run_final_check(
     env: Mapping[str, str],
     merged_checks: Sequence[tuple[str, str]],
     *,
+    hidden: Hidden | None = None,
     timeout_s: float = 600.0,
     max_lines: int = 200,
-) -> tuple[GateResult, TestOutcome]:
-    """Check the merged tree. ``merged_checks`` is ``(task_id, check)`` for every
-    merged task. Returns ``final_gate.json`` and the suite outcome (for counts)."""
+) -> tuple[FinalGateResult, TestOutcome]:
+    """Check the merged tree in ``repo`` (the ``gate/`` worktree when hidden tests
+    run). ``merged_checks`` is ``(task_id, check)`` for every merged task.
+    Returns ``final_gate.json`` and the suite outcome (for counts)."""
     renv = RunEnv(Path(repo), env, timeout_s, max_lines)
     checks: list[GateCheck] = []
 
@@ -62,7 +79,12 @@ def run_final_check(
             checks.append(row.model_copy(update={"output_tail": f"{task_id}: {row.output_tail}"
                                                  if row.output_tail else None}))
 
+    hidden_results = []
+    if hidden is not None:  # after the suite: the ratchet must never see hidden tests
+        row, hidden_results = run_hidden(commands, renv, hidden.manifest, hidden.files_root, hidden.acceptance)
+        checks.append(row)
+
     passed = all(c.passed for c in checks)
-    result = GateResult(passed=passed, checks=checks,
-                        feedback_for_builder="" if passed else gate_feedback(checks))
+    result = FinalGateResult(passed=passed, checks=checks, hidden_tests=hidden_results,
+                             feedback_for_builder="" if passed else gate_feedback(checks))
     return result, tests

@@ -184,6 +184,17 @@
     failure → run `failed`. New projects re-detect/install in repo/ without re-recording the baseline.
   - test_tools.py search tests use the machine's PATH (rg in /opt/homebrew/bin was "not installed").
   - Tests: tests/test_final_gate.py (7) + tests/fixtures/fake/e2e_final.
+- Independent Tester gate (part of M5; SPEC §23.21) — same branch, NOT yet committed
+  - stations/tester.py + prompts/tester.md: hidden tests from spec/acceptance + base commit, before planning,
+    stored in runs/<id>/hidden_tests/files/, code-validated, red check in red/.
+  - gates/hidden.py + final_gate.py: final gate in a gate/ worktree runs hidden tests after the suite; fails closed.
+  - stations/fixer.py + prompts/fixer.md: failed final gate → fix tasks (names + JUnit messages only), at most
+    final_gate_max_cycles, else run failed.
+  - Not done (rest of M5): UI checks, suspect-test re-check, whole-diff secrets/standards, concurrent tester track.
+  - Tests: tests/test_tester_gate.py (4); scenarios e2e_fixer, e2e_no_tester; tester fixtures in every e2e scenario.
+  - Self-review (SPEC §23.22): each required AC needs an executed, name-tied, non-skipped hidden test; non-zero
+    exit with only passes fails; hidden targets never replace an existing file or go through a symlink; model-facing
+    failures give the exception class only (no assertion values). tests/test_tester_gate.py now 12.
 
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.

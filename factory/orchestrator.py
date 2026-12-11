@@ -33,6 +33,10 @@ from factory.models import (
     Acceptance,
     Baseline,
     Commands,
+    FinalGateResult,
+    FixerOutput,
+    GateResult,
+    HiddenTestManifest,
     Plan,
     RunState,
     Task,
@@ -47,12 +51,14 @@ from factory.sandbox.env import scrubbed_env
 from factory.stations import analyst as analyst_station
 from factory.stations import baseline as baseline_station
 from factory.stations import builder as builder_station
+from factory.stations import fixer as fixer_station
 from factory.stations import intake as intake_station
 from factory.stations import integrate as integrate_station
 from factory.stations import mapper as mapper_station
 from factory.stations import new_project as new_project_station
 from factory.stations import planner as planner_station
 from factory.stations import preflight as preflight_station
+from factory.stations import tester as tester_station
 from factory.stations.builder import BuildContext
 from factory.vcs.local import LocalVCS
 
@@ -251,6 +257,7 @@ class Orchestrator:
         self._advance("planning")
 
     def _planning(self) -> None:
+        self._ensure_hidden_tests()
         if read_model_or_none(self.store.plan_json, Plan) is None:
             acceptance = self._acceptance()
             outcome = planner_station.run_planner(
@@ -266,6 +273,41 @@ class Orchestrator:
                 raise RunFailed(f"planner failed: {outcome.result.error}")
         self._init_task_states()
         self._advance("building")
+
+    def _ensure_hidden_tests(self) -> None:
+        """The Tester writes hidden acceptance tests before anything is planned or
+        built, at the base commit (§6.4, §23.21). Fails closed: no valid manifest
+        means no run."""
+        if read_model_or_none(self.store.manifest_json, HiddenTestManifest) is not None:
+            return
+        if self.state.commits:  # never derive acceptance tests from builder work
+            raise RunFailed("hidden tests are missing after tasks were merged")
+        repo = self.store.repo_dir
+        base = run_git(repo, ["rev-parse", "HEAD"], self._git_env()).stdout.strip()
+        self.state.tester.status = "running"
+        self._save()
+        result = tester_station.run_tester(
+            self.client, self.store, self.config, repo=repo, base=base,
+            spec_text=Path(self.store.spec_md).read_text(encoding="utf-8"),
+            acceptance=self._acceptance(),
+            acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
+            repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
+            commands=self._commands(), env=self._git_env(),
+            test_env_for=lambda wt: scrubbed_env(self.sandbox_home, caches=self.caches, workdir=wt),
+            events=self.events,
+        )
+        self._account(result.outcome.result)
+        if result.manifest is None:
+            self.state.tester.status = "failed"
+            self._save()
+            raise RunFailed(f"tester failed: {result.outcome.result.error or 'no valid hidden tests'}")
+        self.state.tester.status = "done"
+        self.state.tester.files = len(result.manifest.files)
+        self._save()
+        red = result.manifest.red_check
+        append_decision(self.store, "tester", f"{len(result.manifest.files)} hidden test file(s) written",
+                        "red check: " + ("not run (no test_single at base)" if not red.ran else
+                                         f"{len(red.unexpected_passes)} test(s) already pass at base"))
 
     def _building(self) -> None:
         self._load_plan()
@@ -389,7 +431,10 @@ class Orchestrator:
         return None
 
     def _finalize(self) -> None:
-        self._final_check()
+        result = self._final_check()
+        if not result.passed:
+            self._fix_or_fail(result)  # appends fix tasks (building continues) or raises RunFailed
+            return
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
         self.state.current_task = None
@@ -400,11 +445,12 @@ class Orchestrator:
                       code_location=self.vcs.location(self.vcs.run_branch))
         self._write_report()
 
-    def _final_check(self) -> None:
-        """Check the merged run branch before ``done`` (§11.7 step 2, §23.20):
-        ratchet build/lint/tests against the baseline and re-run every merged
-        task's own check. Records the suite counts; a failure fails the run."""
-        from factory.gates.final_gate import run_final_check
+    def _final_check(self) -> FinalGateResult:
+        """Check the merged run branch before ``done`` (§11.7, §23.20, §23.21) in
+        a throwaway ``gate/`` worktree: ratchet build/lint/tests against the
+        baseline, re-run every merged task's own check, then run the Tester's
+        hidden tests (fail closed). Records counts and ``final_gate-<n>.json``."""
+        from factory.gates.final_gate import Hidden, run_final_check
 
         repo = self.store.repo_dir
         limits = self.config.limits
@@ -417,14 +463,24 @@ class Orchestrator:
             )
         merged = [(ts.id, self._plan_tasks[ts.id].check) for ts in self.state.tasks
                   if ts.status == "merged" and ts.id in self._plan_tasks]
-        result, tests = run_final_check(
-            repo, commands, self._baseline(),
-            scrubbed_env(self.sandbox_home, caches=self.caches, workdir=repo), merged,
-            timeout_s=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
-        )
+        hidden = Hidden(read_model_or_none(self.store.manifest_json, HiddenTestManifest),
+                        self.store.hidden_files_dir, self._acceptance())
+        gate = self.store.gate_worktree
+        head = run_git(repo, ["rev-parse", "HEAD"], self._git_env()).stdout.strip()
+        tester_station.add_detached_worktree(repo, gate, head, self._git_env())
+        try:
+            result, tests = run_final_check(
+                gate, commands, self._baseline(),
+                scrubbed_env(self.sandbox_home, caches=self.caches, workdir=gate), merged, hidden=hidden,
+                timeout_s=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
+            )
+        finally:
+            tester_station.remove_worktree(repo, gate, self._git_env())
         if tests.parsed:
             self.state.tests.passing = len(tests.passing)
             self.state.tests.total = len(tests.all_ids)
+        self.state.hidden.passing = sum(r.passed for r in result.hidden_tests)
+        self.state.hidden.total = len(result.hidden_tests)
         self._save()
         n = 1
         while self.store.final_gate_json(n).exists():
@@ -433,9 +489,55 @@ class Orchestrator:
         failed = [c.name for c in result.checks if not c.passed]
         self.events.emit("gate_result", station=self.state.station,
                          detail={"final": True, "passed": result.passed, "failed": failed})
-        if not result.passed:
-            raise RunFailed("final check on the merged run branch failed ("
-                            + ", ".join(failed) + "): " + result.feedback_for_builder[:1000])
+        return result
+
+    def _fix_or_fail(self, result: FinalGateResult) -> None:
+        """A failed final gate: run the Fixer and append its tasks, at most
+        ``final_gate_max_cycles`` times (§11.7 step 7). Fails closed: no cycles
+        or budget left, or no valid fix tasks, ends the run ``failed``."""
+        failed = [c.name for c in result.checks if not c.passed]
+        reason = "final gate failed (" + ", ".join(failed) + "): " + result.feedback_for_builder[:1000]
+        cycles = self.state.final_gate_cycles
+        if cycles >= self.config.limits.final_gate_max_cycles or self.budget.exhausted():
+            raise RunFailed(f"{reason} [after {cycles} fix cycle(s)]")
+        self.state.final_gate_cycles = cycles + 1
+        self.state.stuck_on = f"final gate failed; fix cycle {cycles + 1}"
+        self._save()
+        existing = list(self._plan_tasks.values())
+        outcome = fixer_station.run_fixer(
+            self.client, self.store, self.config, repo=self.store.repo_dir, cycle=cycles + 1,
+            spec_text=Path(self.store.spec_md).read_text(encoding="utf-8"),
+            acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
+            existing=existing, failures=fixer_station.failures_text(result),
+            failed_tasks=self._failed_tasks_text(),
+            repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
+            env=self._git_env(), events=self.events,
+        )
+        self._account(outcome.result)
+        output: FixerOutput | None = outcome.output  # type: ignore[assignment]
+        if output is None:
+            raise RunFailed(f"{reason} [the fixer produced no valid fix tasks]")
+        if output.suspect_hidden_tests:  # re-check (§11.7 step 8) not built: the tests are kept
+            append_decision(self.store, "fixer", "suspect hidden tests kept (no re-check yet)",
+                            ", ".join(output.suspect_hidden_tests))
+        atomic_write_json(self.store.plan_json, Plan(tasks=[*existing, *output.tasks]))
+        self._plan_tasks.update({t.id: t for t in output.tasks})
+        self.state.tasks += [TaskState(id=t.id, title=t.title) for t in output.tasks]
+        self.state.stuck_on = None
+        append_decision(self.store, "fixer", f"fix cycle {cycles + 1}: added "
+                        + ", ".join(t.id for t in output.tasks), reason[:300])
+        self._save()
+
+    def _failed_tasks_text(self) -> str:
+        lines = []
+        for ts in self.state.tasks:
+            if ts.status not in ("failed", "skipped"):
+                continue
+            gate = read_model_or_none(self.store.task_gate_json(ts.id, ts.builder_runs), GateResult) \
+                if ts.builder_runs else None
+            feedback = (gate.feedback_for_builder[:500] if gate else "") or "no gate feedback"
+            lines.append(f"{ts.id} {ts.title} ({ts.status}): {feedback}")
+        return "\n".join(lines)
 
     # --- blocking question (§16) -------------------------------------------
 

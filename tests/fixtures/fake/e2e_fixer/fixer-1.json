@@ -1,0 +1,32 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T2",
+            "title": "Make subtract return a - b",
+            "kind": "fix",
+            "description": "The acceptance test for AC-1 fails with an AssertionError: subtract in calc.py adds instead of subtracting. Change it to return a - b.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          }
+        ],
+        "suspect_hidden_tests": [],
+        "notes": "one cause"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 60
+  }
+}

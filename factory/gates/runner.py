@@ -520,6 +520,34 @@ def run_test_single(commands: Commands, renv: RunEnv, arg: str) -> bool:
     return result.exit_code == 0
 
 
+def run_test_target(commands: Commands, renv: RunEnv, arg: str) -> TestOutcome:
+    """Run one target via ``test_single`` and parse per-test results like
+    :func:`run_tests` (hidden tests, §11.7 step 3). ``ran`` is False when the
+    runner has no ``test_single``."""
+    if not commands.test_single:
+        return TestOutcome(ran=False)
+    return run_tests(commands.model_copy(update={"test": commands.test_single.replace("{path}", arg)}), renv)
+
+
+def junit_messages(workdir: Path, runner: Runner) -> dict[str, str]:
+    """Test id -> the ``message`` attribute of its JUnit ``failure``/``error``
+    (never the element text: that holds stack traces and code frames, §6.8)."""
+    messages: dict[str, str] = {}
+    for path in _junit_files(workdir, RUNNERS[runner]):
+        try:
+            root = ET.fromstring(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ET.ParseError):
+            continue
+        for tc in root.iter("testcase"):
+            classname, name, file_attr = tc.get("classname", "") or "", tc.get("name", "") or "", tc.get("file")
+            tid = f"{classname}::{name}" if classname else (f"{file_attr}::{name}" if file_attr else f"::{name}")
+            for child in tc:
+                if child.tag in ("failure", "error"):
+                    messages[tid] = child.get("message", "") or child.tag
+                    break
+    return messages
+
+
 # --- baseline recording (§11.2), reusable by the baseline station ---------
 
 

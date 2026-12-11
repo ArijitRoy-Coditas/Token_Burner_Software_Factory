@@ -315,6 +315,8 @@ def gate_feedback(checks: list[GateCheck]) -> str:
                 parts.append("Test ratchet failed: " + c.output_tail)
         elif c.name == "secrets":
             parts.append("Possible secrets in changed files (remove them):\n" + _findings_text(c.findings))
+        elif c.name == "hidden_tests":
+            parts.append("Acceptance tests failed:\n" + (c.output_tail or "").strip())
         elif c.name == "standards":
             parts.append("Standards violations:\n" + _findings_text(c.blocked))
         else:
