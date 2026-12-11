@@ -23,3 +23,9 @@ Dedicated branch `buildathon/readiness-dec11` started at `ab62ec6`. Deadline 15:
 ## Scoring
 
 An unexecuted acceptance or hidden suite has an undefined pass rate. CLI preflight and deterministic fixture tests do not establish a live generated application pass. Keep the 90-point threshold unverified until independent end-to-end results support it.
+
+## Verified improvements and runner environment
+
+- Local commit 90aff48 rejects missing test, build and lint commands when the plan names them; a parsed suite with no executed test now fails a mandatory test check. An independent run of tests/test_gate_task_check.py passed all eight cases in 16.14 seconds. The deterministic full-run control verifies an unchecked task cannot merge. A separate real-model benchmark is required for functional credit.
+- Built the dashboard using Node 22.24.0 and locked optional dependencies. Headless Chrome loaded the failed run at desktop 1280×800 and mobile 390×844, and showed its real preflight error, zero tests and zero commits. These are factory-dashboard checks only.
+- Linux is the primary operating target. No native Linux execution was verified on this Mac. Linux-specific setup and preflight are in RUNBOOK.md.

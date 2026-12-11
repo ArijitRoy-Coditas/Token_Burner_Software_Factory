@@ -46,3 +46,20 @@ uv run factory report "$RUN_ID" --config factory.yaml
 Wait for a graceful stop to finish before resuming. If a provider fails preflight, inspect the model error, correct the permitted endpoint or local runtime and rerun doctor. For a busy dashboard port, use a different loopback port. For a missing web bundle, rebuild with a supported Node version. If a quality gate fails, retain the failed run and its feedback.
 
 Show the original ticket, status timeline, task commits, independent acceptance and regression results, and an actual user journey. Inspect runs/<id>/ under the configured home for events.jsonl, status.log, summary.md and report.json. Record any missing tests, cost or UI evidence explicitly. Use a local or sandbox demonstration. This revision's setup-repo and eval CLI commands are stubs.
+
+## Linux preflight
+
+From an existing Linux checkout with Python 3.11+, uv, git, ripgrep and Node 22.12+ available, use the same commands above. For a fresh shell:
+
+```sh
+command -v uv git rg node npm
+node --version
+uv sync --frozen --extra dev
+npm --prefix frontend ci --include=optional
+npm --prefix frontend run build
+uv run --frozen pytest -ra
+uv run playwright install --with-deps chromium
+uv run factory doctor --config factory.yaml --repo "$TARGET_REPO"
+```
+
+Playwright system dependencies may require the machine administrator. Keep the organizer's target path and provider settings specific to the Linux host. This preparation run exercised macOS; there was no local Docker, Podman or Colima executable for an independent Linux run. A terminal failure needs a fresh run after the cause is fixed; use resume for a stopped or interrupted run.
