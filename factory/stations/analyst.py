@@ -8,6 +8,7 @@ the source-quote substring check (§6.3, with up to two repairs) and appending
 the Analyst's spec already reflects its recommended default, so the run proceeds.
 """
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from factory.models import (
     AcceptanceCriterion,
     AnalystOutput,
     check_source_quotes,
+    normalise_whitespace,
 )
 from factory.runstore import RunStore, atomic_write_json, atomic_write_text
 from factory.stations.agents import AgentOutcome, run_role
@@ -32,6 +34,38 @@ AC0 = AcceptanceCriterion(
     source_quote=None,
     how_to_verify="the ratchet enforces that every baseline-passing test still passes",
 )
+
+
+def quote_repair_feedback(criteria: list[AcceptanceCriterion], ticket: str) -> list[str]:
+    """Retain strict validation and supply a bounded, literal repair hint.
+
+    Match word windows only to choose a hint; the candidate is copied from the
+    original ticket and never used to accept or alter the model's output.
+    """
+    errors = check_source_quotes(criteria, ticket)
+    if not errors:
+        return errors
+    ticket_words = list(re.finditer(r"\S+", ticket[:16000]))
+    terms = [m.group().casefold() for m in ticket_words]
+    locations: dict[str, list[int]] = {}
+    for i, term in enumerate(terms):
+        locations.setdefault(term, []).append(i)
+    by_id = {c.id: c.source_quote for c in criteria}
+    for i, error in enumerate(errors):
+        quote = by_id.get(error.partition(":")[0]) or ""
+        q = normalise_whitespace(quote[:1000]).casefold().split()[:64]
+        for n in range(min(8, len(q)), 2, -1):
+            candidates = set()
+            for a in range(len(q) - n + 1):
+                for b in locations.get(q[a], ()):
+                    if terms[b:b+n] == q[a:a+n]:
+                        candidates.add(ticket[ticket_words[b].start():ticket_words[b+n-1].end()])
+            if len(candidates) == 1:
+                errors[i] = error + f". Literal ticket excerpt to consider for this criterion: {next(iter(candidates))!r}"
+                break
+            if candidates:
+                break  # equal-scoring excerpts are ambiguous; do not guess
+    return errors
 
 
 def run_analyst(
@@ -50,7 +84,7 @@ def run_analyst(
     problem = ticket_problem(ticket_text)
 
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
-        return check_source_quotes(output.acceptance, problem)
+        return quote_repair_feedback(list(output.acceptance), problem)
 
     outcome = run_role(
         client=client, store=store, config=config, role="analyst",

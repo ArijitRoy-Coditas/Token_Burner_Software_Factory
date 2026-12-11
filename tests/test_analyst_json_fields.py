@@ -124,3 +124,17 @@ def test_quote_repair_gets_previous_result_and_only_finish(tmp_path, monkeypatch
     assert "not copied exactly" in jobs[1].user_prompt
     payload = jobs[1].user_prompt.split('<data source="previous-result">', 1)[1].split("</data>", 1)[0]
     assert AnalystOutput.model_validate_json(payload) == bad
+
+
+def test_quote_repair_hint_preserves_strict_validation_and_suggests_ticket_text():
+    from factory.stations.analyst import quote_repair_feedback
+
+    ticket = "Extend a Python module providing slugify(text: str) -> str."
+    bad = AnalystOutput.model_validate(_finish(acceptance=[
+        {**CRITERIA[0], "source_quote": "Provide slugify(text: str) -> str."},
+    ]))
+    errors = quote_repair_feedback(list(bad.acceptance), ticket)
+    assert len(errors) == 1
+    assert "not copied exactly" in errors[0]
+    assert "'slugify(text: str) -> str.'" in errors[0]
+    assert bad.acceptance[0].source_quote == "Provide slugify(text: str) -> str."
