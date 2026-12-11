@@ -40,6 +40,8 @@ export interface RunState {
   commits: number;
   tokens: { in: number; out: number };
   cost_usd: number;
+  budget_note?: string | null;
+  rechecks?: number;
   final_gate_cycles: number;
   ci_fix_cycles: number;
   open_questions: string[];

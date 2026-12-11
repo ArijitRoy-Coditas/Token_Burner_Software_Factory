@@ -53,8 +53,8 @@ roles:
     compact_batch_size: 1
 limits:
   max_parallel_agents: 1
-  run_max_minutes: 35
-  run_max_tokens: 1200000
+  run_max_minutes: 45
+  run_max_tokens: 2000000
   agent_max_steps: 16
   builder_max_steps: 32
   task_max_builder_runs: 2

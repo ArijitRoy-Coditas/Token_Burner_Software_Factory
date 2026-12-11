@@ -138,6 +138,13 @@ def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list
     return "\n".join(lines)
 
 
+RECHECKABLE = ("failed", "partial")
+
+
+class RecheckRefused(Exception):
+    """A re-check that cannot run (wrong phase, build not finished, no branch)."""
+
+
 class RunFailed(Exception):
     """The run cannot continue (e.g. preflight failed, an agent station failed)."""
 
@@ -158,9 +165,7 @@ class Orchestrator:
         self.events = EventWriter(store.events_jsonl, store.run_id)
         self.skip_doctor = False
         self.state = store.load_state()
-        self.budget = Budget(config.limits.run_max_tokens, config.limits.run_max_minutes)
-        # Tokens spent before a resume still count against run_max_tokens (§10.6).
-        self.budget.add_tokens(self.state.tokens.in_, self.state.tokens.out)
+        self.budget = self._fresh_budget()
         self.sandbox_home = store.sandbox_home
         self.caches = config.home_path() / "caches"
         self.inputs = self._load_inputs()
@@ -210,6 +215,66 @@ class Orchestrator:
         orch.events.emit("phase_change", station=orch.state.station,
                          detail={"phase": orch.state.phase, "reason": "resumed"})
         return orch
+
+    @classmethod
+    def recheck(cls, config: FactoryConfig, client: LLMClient, run_id: str,
+                skip_doctor: bool = True) -> "Orchestrator":
+        """Re-run the final checks of a finished build (§23.38), without planning or
+        building again: the final gate and QA run on the existing run branch with the
+        current factory and config, then the usual bug and fix cycles follow. Tasks
+        that failed only because the budget ran out get their remaining builder runs.
+        Refused (RecheckRefused) unless the run ended failed or partial after building."""
+        store = RunStore.open(config.home_path(), run_id)
+        lock = lock_run(store)
+        try:
+            Path(store.stop_file).unlink(missing_ok=True)
+            orch = cls(config, store, client)
+            orch._lock = lock
+            orch.skip_doctor = skip_doctor
+            orch._prepare_recheck()
+        except BaseException:
+            lock.close()
+            raise
+        return orch
+
+    def _prepare_recheck(self) -> None:
+        state = self.state
+        if state.phase not in RECHECKABLE:
+            raise RecheckRefused(f"run {state.run_id} is {state.phase}; a re-check needs a run that ended "
+                                 "failed or partial (resume a stopped run instead)")
+        if not state.tasks or any(t.status not in ("merged", "failed", "skipped") for t in state.tasks):
+            raise RecheckRefused(f"run {state.run_id} did not finish building; there is nothing to re-check")
+        if run_git(self.store.repo_dir, ["rev-parse", "--verify", "-q", self.vcs.run_branch],
+                   self._git_env()).returncode != 0:
+            raise RecheckRefused(f"run {state.run_id} has no run branch to check")
+        self._load_plan()
+        retried = []
+        for ts in state.tasks:  # a budget stop is not a task failure: give back its remaining runs
+            if ts.status == "failed" and ts.reason and "budget" in ts.reason \
+                    and ts.builder_runs < self.config.limits.task_max_builder_runs:
+                ts.status, ts.reason = "pending", None
+                retried.append(ts.id)
+        if retried:
+            for ts in state.tasks:
+                if ts.status == "skipped":
+                    ts.status, ts.reason = "pending", None
+        before = state.phase
+        state.rechecks += 1
+        state.budget_tokens_base = state.tokens.in_ + state.tokens.out
+        state.budget_started_at = self.now()
+        state.final_gate_cycles = 0
+        state.stuck_on = None
+        state.budget_note = None
+        state.current_task = None
+        self.budget = self._fresh_budget()
+        append_decision(self.store, "operator", f"re-check {state.rechecks} requested (was {before})",
+                        "re-run the final gate and QA on the existing branch with a fresh budget"
+                        + (f"; retrying {', '.join(retried)}, stopped only by the budget" if retried else ""))
+        self.events.emit("phase_change", station="build",
+                         detail={"from": before, "to": "building", "reason": "re-check"})
+        state.phase = "building"
+        state.station = _PHASE_STATION.get("building")
+        self._save()
 
     def _load_inputs(self) -> _Inputs:
         path = self.store.run_dir / INPUTS_FILE
@@ -264,8 +329,16 @@ class Orchestrator:
                 return "failed"
 
     def _elapsed_seconds(self) -> float:
-        delta = datetime.now(timezone.utc) - self.state.started_at
+        delta = datetime.now(timezone.utc) - (self.state.budget_started_at or self.state.started_at)
         return max(0.0, delta.total_seconds())
+
+    def _fresh_budget(self) -> Budget:
+        """Tokens spent before a resume still count against run_max_tokens (§10.6),
+        except those spent before the latest re-check (§23.38)."""
+        budget = Budget(self.config.limits.run_max_tokens, self.config.limits.run_max_minutes)
+        spent = self.state.tokens.in_ + self.state.tokens.out - self.state.budget_tokens_base
+        budget.add_tokens(max(spent, 0), 0)
+        return budget
 
     # --- phase handlers -----------------------------------------------------
 
@@ -946,9 +1019,6 @@ class Orchestrator:
         raise KeyError(task_id)
 
     def _stuck_on(self, task: Task) -> str | None:
-        warning = self.budget.warning()
-        if warning:
-            return warning
         ts = self._task_state(task.id)
         if ts.builder_runs >= self.config.limits.task_max_builder_runs - 1:
             return f"{task.id} is on its last builder run"
@@ -960,9 +1030,10 @@ class Orchestrator:
         self.state.cost_usd += result.cost_usd
         self.budget.add_tokens(result.tokens_in, result.tokens_out)
         warning = self.budget.warning()
-        if warning and self.state.stuck_on is None:
-            self.state.stuck_on = warning
-            self.events.emit("budget_warning", detail={"reason": warning})
+        if warning != self.state.budget_note:  # shown beside the run, never as "stuck on" (§23.38)
+            self.state.budget_note = warning
+            if warning:
+                self.events.emit("budget_warning", detail={"reason": warning})
 
     def _advance(self, phase: str) -> None:
         self.events.emit("phase_change", station=_PHASE_STATION.get(phase),

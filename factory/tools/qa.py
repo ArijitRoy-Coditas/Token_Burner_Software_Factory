@@ -108,7 +108,7 @@ class QASession:
             raise QAToolError("no start command: commands.json has none, so pass 'command' with the start "
                               "command from the ticket, using {port} for the port (and {data_dir} for any "
                               "data file path), e.g. python app.py --port {port} --db {data_dir}/app.db")
-        argv = self._argv(chosen, proposed=bool((command or "").strip()))
+        argv = with_port_placeholder(self._argv(chosen, proposed=bool((command or "").strip())))
         self.stop()
         self._port = _free_port()
         filled = [a.replace("{port}", str(self._port)).replace("{data_dir}", str(self.data_dir)) for a in argv]
@@ -175,7 +175,27 @@ class QASession:
         tail = _tail(log)
         self.stop()
         raise QAToolError(f"the app did not answer on {url} within {self.start_timeout_s:.0f}s. "
-                          f"Command: {shown}\nlog:\n{tail}")
+                          f"Command: {shown}. The factory chose port {self._port}; the command must listen on "
+                          "it, so write {port} where the port goes (it is also in the PORT environment "
+                          f"variable).\nlog:\n{tail}")
+
+
+_PORT_FLAGS = ("--port", "-p")
+
+
+def with_port_placeholder(argv: list[str]) -> list[str]:
+    """Use the factory's port when the command fixes its own (``--port 8000``,
+    ``--port=8000``, ``-p 8000``): the factory picks a free port and waits on it,
+    so a fixed number makes a healthy app look dead (§23.37)."""
+    if any("{port}" in a for a in argv):
+        return argv
+    out = list(argv)
+    for i, arg in enumerate(out):
+        if arg in _PORT_FLAGS and i + 1 < len(out) and out[i + 1].isdigit():
+            out[i + 1] = "{port}"
+        elif arg.startswith("--port=") and arg[len("--port="):].isdigit():
+            out[i] = "--port={port}"
+    return out
 
 
 def _free_port() -> int:

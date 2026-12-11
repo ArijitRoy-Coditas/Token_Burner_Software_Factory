@@ -351,6 +351,11 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         Path(store.stop_file).write_text("stop\n", encoding="utf-8")
         return {"run_id": store.run_id, "stop": "requested"}
 
+    @app.post("/api/recheck")
+    def recheck(body: ResumeBody) -> dict[str, str]:
+        launch = recheck_run(ctx, body.run)
+        return {"launch_id": launch.id}
+
     @app.post("/api/resume")
     def resume(body: ResumeBody) -> dict[str, str]:
         launch = resume_run(ctx, body.run)
@@ -821,6 +826,23 @@ def resume_run(ctx: DashboardContext, run_id: str) -> Launch:
     launch = _new_launch(ctx)
     argv = [sys.executable, "-m", "factory.cli", "run", "--resume", store.run_id,
             "--config", str(ctx.config_path), "--no-dashboard", "--run-id-file", str(launch.run_id_file)]
+    return _spawn(ctx, launch, argv, config)
+
+
+def recheck_run(ctx: DashboardContext, run_id: str) -> Launch:
+    """Start ``factory recheck`` for a run that ended failed or partial (§23.38)."""
+    store = _store(ctx, run_id)
+    if run_is_live(store):
+        raise HTTPException(409, f"run {store.run_id} is already running")
+    state = store.load_state()
+    if state.phase not in ("failed", "partial"):
+        raise HTTPException(409, f"run {store.run_id} is {state.phase}; only a failed or partial run can be re-checked")
+    if not state.tasks or any(t.status not in ("merged", "failed", "skipped") for t in state.tasks):
+        raise HTTPException(409, f"run {store.run_id} did not finish building; there is nothing to re-check")
+    config = config_with_keys(ctx)
+    launch = _new_launch(ctx)
+    argv = [sys.executable, "-m", "factory.cli", "recheck", store.run_id,
+            "--config", str(ctx.config_path), "--run-id-file", str(launch.run_id_file)]
     return _spawn(ctx, launch, argv, config)
 
 

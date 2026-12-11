@@ -211,7 +211,7 @@ def test_grounded_verdicts_are_accepted() -> None:
     out = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E1", "E2"], expected="201",
                          observed="HTTP 201; 'completed': false"),
                QAVerdict(id="AC-6", verdict="pass", evidence=["E3"], expected="400", observed="http 400"))
-    assert validate_qa_output(out, ["AC-3", "AC-6"], ["AC-3", "AC-6", "AC-11"], EVIDENCE) == []
+    assert validate_qa_output(out, ["AC-3", "AC-6"], ["AC-3", "AC-6", "AC-11"], EVIDENCE[:3]) == []
     assert grounded("HTTP 201; completed: true", EVIDENCE[1:2]) == ["completed: true"]
 
 
@@ -233,14 +233,15 @@ def test_reworded_observations_are_fine_because_code_recorded_the_evidence() -> 
     rule rejected the reworded 'observed' text 8 times and the run failed (§23.32)."""
     out = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E2"], expected="201",
                          observed="HTTP 201 body has id 1 and completed false."))
-    assert validate_qa_output(out, ["AC-3"], ["AC-3"], EVIDENCE) == []
-    mixed = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E4", "E2"], expected="201", observed="ok"))
-    assert validate_qa_output(mixed, ["AC-3"], ["AC-3"], EVIDENCE) == []  # one real success is enough
+    assert validate_qa_output(out, ["AC-3"], ["AC-3"], EVIDENCE[:3]) == []
+    mixed = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E4", "E2"], expected="201", observed="ok",
+                           reason="E4 hit a restart; the retry E2 shows the required 201"))
+    assert validate_qa_output(mixed, ["AC-3"], ["AC-3"], EVIDENCE) == []  # one real success, the error explained
 
 
 def test_every_api_and_logic_criterion_needs_a_verdict() -> None:
     out = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E2"], expected="201", observed="HTTP 201"))
-    errors = validate_qa_output(out, ["AC-3", "AC-6"], ["AC-3", "AC-6"], EVIDENCE)
+    errors = validate_qa_output(out, ["AC-3", "AC-6"], ["AC-3", "AC-6"], EVIDENCE[:3])
     assert errors == ["give a verdict for every api and logic criterion; missing: AC-6"]
 
 
@@ -356,3 +357,59 @@ def test_a_denied_file_read_points_the_qa_agent_at_its_real_tools(tmp_path: Path
                    output_model=QAOutput, output_path=None)
     out = Registry().execute(ToolCall("c", "read_file", '{"path": "app.py"}'), ToolContext(job=job, env={}))
     assert out.denied and "never read code" in out.content and "start_app" in out.content
+
+
+
+def test_a_fixed_port_in_the_start_command_becomes_the_factorys_port(session) -> None:
+    """Live run 20261212-011836: QA started the app with --port 8000, the factory waited on its
+    own free port, the healthy app 'never answered' and QA gave up (§23.37)."""
+    from factory.tools.qa import with_port_placeholder
+
+    assert with_port_placeholder(["python", "app.py", "--port", "8000"]) == ["python", "app.py", "--port", "{port}"]
+    assert with_port_placeholder(["node", "s.js", "--port=3000"]) == ["node", "s.js", "--port={port}"]
+    assert with_port_placeholder(["python", "app.py", "-p", "5000"])[-1] == "{port}"
+    kept = ["python", "app.py", "--port", "{port}", "--other", "8000"]
+    assert with_port_placeholder(kept) == kept
+    out = qa_tool.start_app(_ctx(session), {"command": "python app.py --port 8000 --db tasks.json"})
+    assert "app started" in out and "--port 8000" not in out
+
+
+def test_qa_out_of_steps_still_gives_verdicts_from_its_evidence(tmp_path: Path) -> None:
+    """Live re-check of 20261212-013249: QA recorded 116 actions covering all 19 criteria,
+    ran out of steps without calling finish, and the run failed with no verdicts (§23.39)."""
+    from factory.stations.qa import qa_steps, verdicts_kickoff
+    from tests.e2e_helpers import run_scenario
+
+    assert qa_steps(40, 19) == 57 and qa_steps(40, 5) == 40 and qa_steps(40, 40) == 80
+    outcome, store, _ = run_scenario(tmp_path, "e2e_qa_steps",
+                                     extra={"qa": {"enabled": True, "hidden_tests": "off", "max_steps": 1}})
+    assert outcome == "done"
+    report = QAReport.model_validate_json((store.run_dir / "qa" / "qa-1.json").read_text())
+    assert report.status == "done" and [(r.id, r.verdict) for r in report.results] == [("AC-1", "pass")]
+    assert [e.output for e in report.evidence] == ["returned 2 (int)", "returned 5 (int)", "returned 0 (int)"]
+    turn = store.transcript("qa", "cycle-1-verdicts", 1).read_text()
+    assert "Your steps are used up" in turn and "E1 [AC-1]" in turn and "returned 2 (int)" in turn
+    assert "E1 [AC-1] expected: returns 2" in verdicts_kickoff(report.evidence)
+
+
+
+def test_qa_may_not_drop_evidence_that_contradicts_its_own_expectation() -> None:
+    """Live re-check of 20261212-013249: QA expected 201 for {"due_date": null}, got HTTP 400,
+    cited that action nowhere and passed every criterion (§23.39)."""
+    from factory.stations.qa import surprise
+
+    seen = QAEvidence(id="E21", action="http_request", criterion="AC-1", request="POST /api/tasks json {...}",
+                      expect="returns 201 and due_date null", output="HTTP 400 content-type: application/json\nbody: {}")
+    ok = QAEvidence(id="E22", action="http_request", criterion="AC-1", request="POST /api/tasks", expect="HTTP 201",
+                    output="HTTP 201 content-type: application/json\nbody: {}")
+    assert surprise(seen) == "expected 201, got HTTP 400" and surprise(ok) is None
+    evidence = [seen, ok]
+    dropped = _out(QAVerdict(id="AC-1", verdict="pass", evidence=["E22"], expected="201"))
+    assert any("E21 (AC-1): expected 201, got HTTP 400" in e for e in validate_qa_output(dropped, ["AC-1"], ["AC-1"], evidence))
+    unexplained = _out(QAVerdict(id="AC-1", verdict="pass", evidence=["E21", "E22"], expected="201"))
+    assert any("say in reason why" in e for e in validate_qa_output(unexplained, ["AC-1"], ["AC-1"], evidence))
+    judged = _out(QAVerdict(id="AC-1", verdict="fail", evidence=["E21"], expected="201", observed="400 for null"))
+    assert validate_qa_output(judged, ["AC-1"], ["AC-1"], evidence) == []
+    explained = _out(QAVerdict(id="AC-1", verdict="pass", evidence=["E21", "E22"], expected="201",
+                               reason="the ticket does not allow null on create"))
+    assert validate_qa_output(explained, ["AC-1"], ["AC-1"], evidence) == []

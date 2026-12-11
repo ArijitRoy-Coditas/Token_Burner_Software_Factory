@@ -119,7 +119,7 @@ Use this to run the factory on another laptop with the setup behind the verified
 
 Notes:
 - Run data goes to `./.factory/nvidia-qa` in the factory folder (gitignored). Delivered code goes to a branch `factory/<run id>` in the target repo; nothing is pushed anywhere.
-- Each key has its own free-tier rate limit, so two people with their own keys do not slow each other down. A run takes about 4-10 minutes and 0.25-1.2 M tokens on the Todo ticket.
+- Each key has its own free-tier rate limit, so two people with their own keys do not slow each other down. A run takes about 4-15 minutes and 0.25-1.5 M tokens on the Todo tickets; changing existing code costs more, because the files are re-read on every step.
 - The dashboard binds to 127.0.0.1 only. To use another port: `--port 8766`, or `FACTORY_DASHBOARD_PORT` in `.env`.
 
 ## NVIDIA profile used in rehearsals

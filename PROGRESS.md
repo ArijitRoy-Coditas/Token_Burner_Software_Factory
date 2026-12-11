@@ -331,6 +331,16 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - Result page (SPEC §23.34): dashboard #result shows branch/repo/PR, checkout+diff commands, changed files with a
   code/diff viewer, Download .zip, Run app/Stop (delivered app from a preview worktree, QA start rules), proof
   counts. RunState.pr_url. tests/test_result_page.py (7).
+- Todo v2 (extend existing code) on Super 120B exposed three factory bugs, each fixed (SPEC §23.36-23.38): the
+  identical-result repeat rule killed builders making different edits; QA's fixed --port made a healthy app look
+  dead; a full rebuild was the only way past a QA problem. Added `factory recheck` / dashboard Re-check (final gate
+  + QA on the existing branch, fresh budget, budget-stopped tasks retried) and a budget note instead of 'stuck on'.
+  Run 20261212-013249: delivered 27/28 independent checks (PATCH due_date null rejected; QA missed it), v1 regression
+  passed, partial because T7's review hit the budget.
+- Re-check live on 20261212-013249: re-check 1 rebuilt budget-stopped T7 (67/67 tests, ~845K tokens) but QA ran out
+  of steps; re-check 2 ended DONE for ~67K tokens (QA 19/19). Independent: 27/28 (PATCH/POST due_date null -> 400;
+  QA saw it, expected 201, dropped it). Fixed: QA verdict turn from evidence, steps 3/criterion, contradicting
+  evidence must be judged (SPEC §23.39). Open: re-check is refused for 'done' runs.
 - Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
 
 ## Pending small items (do before or during M2)

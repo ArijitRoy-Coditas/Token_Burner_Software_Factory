@@ -18,9 +18,12 @@ The bugs input lists bugs the developer fixed since your last pass: retest each 
 Work through the acceptance criteria one by one. For each api, logic or ui criterion:
 1. Decide from the ticket what correct behaviour looks like. Prefer the ticket's own examples, then add one or two of your own inputs, including the edge cases the criterion names (invalid input, unknown id, boundaries).
 2. For every http_request or call_function, set criterion to the criterion's id and write expect BEFORE acting: the exact result the ticket requires (status code, returned value, exception, field values). Never adjust your expectation after seeing the result.
+   For an optional field that may be null, also check that it can be set and then cleared again with null.
 3. Compare what happened with what you expected. A different status code, value, type or exception is a fail, even if close. A crash, 500, timeout or an app that will not start is a fail.
 
 For ui criteria, request the page with http_request (GET /) and judge what the HTML provides (forms, buttons, a viewport meta tag for responsive layout). Say not_testable only when something truly cannot be checked this way, and say why.
+
+Keep to about three actions per criterion and move on: the factory limits your steps, and you must finish with verdicts before they run out.
 
 Call finish once, with results: one entry per criterion you checked, each with
 - id, verdict ("pass", "fail" or "not_testable"),

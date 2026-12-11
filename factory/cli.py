@@ -160,6 +160,39 @@ def run(
     _report_run(orch, outcome)
 
 
+@app.command()
+def recheck(
+    run_id: Annotated[str, typer.Argument(help="A run that ended failed or partial.")],
+    run_id_file: Annotated[Path | None, typer.Option("--run-id-file", hidden=True,
+                           help="Write the run id here once the re-check holds the run (dashboard).")] = None,
+    config: ConfigOption = DEFAULT_CONFIG,
+) -> None:
+    """Re-run only the final checks (final gate and QA) of a finished build, with a fresh
+    budget; tasks stopped only by the budget get their remaining builder runs (§23.38)."""
+    from factory.orchestrator import Orchestrator, RecheckRefused
+    from factory.runstore import RunBusy
+
+    cfg = _load(config)
+    with LLMClient(cfg) as client:
+        try:
+            orch = Orchestrator.recheck(cfg, client, run_id)
+        except (RecheckRefused, RunBusy, FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(EXIT_CONFIG) from None
+        console.print(f"re-checking run [bold]{orch.store.run_id}[/bold] (re-check {orch.state.rechecks})")
+        if run_id_file is not None:
+            from factory.runstore import atomic_write_text
+
+            atomic_write_text(run_id_file, orch.store.run_id + "\n")
+        reporter = _status_reporter(orch, cfg)
+        reporter.start()
+        try:
+            outcome = orch.run()
+        finally:
+            reporter.stop()
+    _report_run(orch, outcome)
+
+
 def _status_reporter(orch, cfg):  # noqa: ANN001, ANN202 - Orchestrator, FactoryConfig -> StatusReporter
     from factory.reporting.status import StatusReporter
 

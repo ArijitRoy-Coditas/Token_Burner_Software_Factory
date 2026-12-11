@@ -234,6 +234,25 @@ def test_identical_result_is_flagged(tmp_path: Path) -> None:
     assert _tool_results(tmp_path)[:2] == ["(empty: no files here yet)", REPEAT_MESSAGE]
 
 
+def test_different_edits_with_the_same_kind_of_result_are_not_repeats(tmp_path: Path) -> None:
+    """Live run 20261212-010915: five different successful edit_file calls all answered
+    "edited app.py (1 replacement)"; the 2nd-5th were called repeats and the job ended
+    before the Builder could finish (§23.36)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+    fixtures = tmp_path / "fx"
+    for n, name in enumerate("abcde", start=1):
+        write_fixture(fixtures, "builder", n, {"tool_calls": [
+            tool("edit_file", path="app.py", search=f"{name} = {n}", replace=f"{name} = {n * 10}")]})
+    write_fixture(fixtures, "builder", 6, {"tool_calls": [tool("finish", status="done", summary="ok")]})
+    result = engine_for(make_client(tmp_path, fixtures)).run(builder_job(repo))
+    assert result.status == "done", result.error
+    assert REPEAT_MESSAGE not in _tool_results(tmp_path)
+    assert (repo / "app.py").read_text() == "a = 10\nb = 20\nc = 30\nd = 40\ne = 50\n"
+    assert _tool_results(tmp_path)[2] == "edited app.py (1 replacement, now line 3)"
+
+
 def test_fourth_repeat_ends_the_job(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

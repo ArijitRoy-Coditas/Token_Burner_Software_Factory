@@ -162,3 +162,44 @@ def test_page_has_a_resume_button() -> None:
     src = ui_source("views/LiveView.tsx")
     assert '"/api/resume"' in src and ">Resume</button>" in src
     assert "!state.live && !finished" in src  # only for a run no process works on that can be resumed
+
+
+# --- dashboard Re-check (§23.38) ------------------------------------------------------------
+
+
+def _finish_tasks(store: RunStore, phase: str, statuses: tuple[str, ...] = ("merged",)) -> None:
+    state = store.load_state()
+    tasks = [state.tasks[i % len(state.tasks)].model_copy(update={"id": f"T{i + 1}", "status": s})
+             for i, s in enumerate(statuses)]
+    store.save_state(state.model_copy(update={"phase": phase, "tasks": tasks}))
+
+
+def test_recheck_button_starts_factory_recheck(setup, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    ctx, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    _finish_tasks(store, "partial", ("merged", "failed"))
+    resp = client.post("/api/recheck", json={"run": store.run_id})
+    assert resp.status_code == 200, resp.text
+    argv, _, _ = launcher.calls[0]
+    run_id_file = ctx.home / "launches" / resp.json()["launch_id"] / "run_id"
+    assert argv[1:] == ["-m", "factory.cli", "recheck", store.run_id, "--config", str(ctx.config_path),
+                        "--run-id-file", str(run_id_file)]
+
+
+@pytest.mark.parametrize("phase, statuses, message", [
+    ("done", ("merged",), "only a failed or partial run"),
+    ("building", ("merged",), "only a failed or partial run"),
+    ("failed", ("merged", "pending"), "did not finish building"),
+])
+def test_recheck_refused(setup, monkeypatch: pytest.MonkeyPatch, phase, statuses, message) -> None:  # noqa: F811
+    _, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    _finish_tasks(store, phase, statuses)
+    resp = client.post("/api/recheck", json={"run": store.run_id})
+    assert resp.status_code == 409 and message in resp.json()["detail"]
+    assert launcher.calls == []
+
+
+def test_page_has_a_recheck_button() -> None:
+    src = ui_source("views/LiveView.tsx")
+    assert '"/api/recheck"' in src and ">Re-check</button>" in src

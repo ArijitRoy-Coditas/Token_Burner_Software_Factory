@@ -414,8 +414,9 @@ def _review_step(ctx: BuildContext, task: Task, gate: GateResult, worktree: Path
         reason = f"review rounds exhausted ({rounds}/{max_rounds}) without approval: {why}"
         append_decision(ctx.store, who, "task not approved (fail closed)", reason)
         return _ReviewStep("rounds_exhausted", rounds, reason)
-    if ctx.budget.exhausted():
-        return _review_unavailable(ctx, who, rounds, "the run budget is exhausted")
+    # A task whose gate passed still gets its review when the budget has run out: the
+    # work is done, and failing it unreviewed would throw it away (§23.38). Review is
+    # bounded by review_max_rounds; a new builder run still needs budget.
     rounds += 1
     run = reviewer_station.run_review(
         client=ctx.client, store=ctx.store, config=ctx.config, task=task,

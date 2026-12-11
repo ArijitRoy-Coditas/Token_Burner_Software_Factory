@@ -84,6 +84,29 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
       setResuming(false); setResumeError(`resume: ${(e as Error).message}`);
     }
   };
+  const recheckRun = async () => {
+    if (resuming) return;
+    if (!confirm(`Re-check run ${run}? Only the final checks and QA run again on its existing code, with a fresh budget.`)) return;
+    setResuming(true); setResumeError("");
+    try {
+      const { launch_id } = await postJSON<{ launch_id: string }>("/api/recheck", { run });
+      while (alive.current) {
+        const l = await getJSON<Launch>(`/api/launch/${launch_id}`);
+        if (l.status === "started") break;
+        if (l.status === "exited") {
+          setResuming(false);
+          setResumeError(`factory recheck exited (code ${l.returncode}):\n${l.log_tail}`);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      void poll();
+    } catch (e) {
+      setResuming(false); setResumeError(`re-check: ${(e as Error).message}`);
+    }
+  };
+  const recheckable = !state.live && ["failed", "partial"].includes(state.phase) && state.tasks.length > 0
+    && state.tasks.every((t) => ["merged", "failed", "skipped"].includes(t.status));
   const ended = ENDED.includes(state.phase);
   const finished = FINISHED.includes(state.phase);
   const liveMsg = state.live ? "running" : resuming ? "resuming…" : finished ? "" : "not running (stopped or killed)";
@@ -96,6 +119,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
         <>
           {liveMsg && <span className={state.live ? "live-dot muted small" : "muted small"}>{liveMsg}</span>}
           {!state.live && !finished && <button className="btn btn-primary" disabled={resuming} onClick={resumeRun}>Resume</button>}
+          {recheckable && <button className="btn btn-primary" disabled={resuming} onClick={recheckRun}
+                                  title="Run the final checks and QA again on the existing code, with a fresh budget">Re-check</button>}
           {state.live && <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}
         </>
       }>
@@ -103,6 +128,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
         <div className="pipeline-foot">
           <div className="cmd-line"><span className="muted">Resume</span><code>{resume}</code><CopyButton text={resume} /></div>
           <span className={state.stuck_on ? "warn-text" : "muted"}>stuck on: {state.stuck_on || "nothing"}</span>
+          {state.budget_note && <span className="muted small">budget: {state.budget_note}</span>}
+          {(state.rechecks ?? 0) > 0 && <span className="muted small">re-checked {state.rechecks}×</span>}
         </div>
         <ErrorText text={resumeError} />
         <ErrorText text={error} />

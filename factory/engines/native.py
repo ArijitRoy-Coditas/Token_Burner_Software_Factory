@@ -19,8 +19,8 @@ call instead: our own validation accepts it or tells the model what is wrong. An
 the job with that error. ``ModelUnavailable`` (an outage) propagates to the
 orchestrator, which escalates (§16 a).
 
-Repeats (§8.2): a tool call identical (normalised) to the previous one, or one
-whose result equals the previous result, is answered with REPEAT_MESSAGE instead
+Repeats (§8.2): a tool call identical (normalised) to the previous one, or a
+non-writing call whose result equals the previous result, is answered with REPEAT_MESSAGE instead
 of its result (an identical call is not run again). The MAX_REPEATS-th repeat
 in a job ends it.
 """
@@ -55,7 +55,7 @@ from factory.llm.client import (
 from factory.llm.pricing import estimate_prompt_tokens
 from factory.runstore import atomic_write_json
 from factory.tools.context import ToolContext
-from factory.tools.registry import Registry, resolve_alias, tool_schemas
+from factory.tools.registry import WRITE_TOOLS, Registry, resolve_alias, tool_schemas
 
 MAX_REPAIRS = 2  # finish-argument repairs before giving up (§8.2)
 MAX_DENIALS = 5  # denied tool calls in one job before the job errors (§8.4)
@@ -237,7 +237,10 @@ class NativeEngine:
                 if outcome.denied:
                     state.denials += 1  # denials have their own limit (MAX_DENIALS), not repeats
                 else:
-                    if state.last_result is not None and content == state.last_result:
+                    # A write is never a repeat by its result: two different edits may both
+                    # answer "edited app.py" (live run 20261212-010915, §23.36).
+                    if (call.name not in WRITE_TOOLS and state.last_result is not None
+                            and content == state.last_result):
                         state.repeats += 1  # same result as the previous call
                         content = REPEAT_MESSAGE
                     else:

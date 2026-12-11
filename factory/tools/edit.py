@@ -31,8 +31,11 @@ def edit_file(ctx: ToolContext, args: dict[str, object]) -> str:
     text = target.read_text(encoding="utf-8", errors="replace")
     count = text.count(search)
     if count == 1:
+        start = text[: text.index(search)].count("\n") + 1
+        end = start + replace.count("\n")
         target.write_text(text.replace(search, replace, 1), encoding="utf-8")
-        return f"edited {raw} (1 replacement)"
+        where = f"line {start}" if end == start else f"lines {start}-{end}"
+        return f"edited {raw} (1 replacement, now {where})"
     if count == 0:
         return f"error: 'search' not found in {raw!r}.{_closest(text, search)}"
     return (

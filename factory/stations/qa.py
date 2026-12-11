@@ -14,7 +14,7 @@ otherwise). The verdicts become the ``qa`` row of the final gate.
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory.config import FactoryConfig
@@ -41,6 +41,27 @@ class QARun:
     outcome: AgentOutcome | None
     report: QAReport
     row: GateCheck
+
+
+QA_STEPS_PER_CRITERION = 3
+QA_STEPS_CAP = 80
+EVIDENCE_LINES_MAX = 120
+EVIDENCE_LINE_CHARS = 240
+
+
+def qa_steps(configured: int, criteria: int) -> int:
+    """At least three steps per criterion, so a long ticket does not run QA out of steps."""
+    return max(configured, min(QA_STEPS_CAP, QA_STEPS_PER_CRITERION * criteria))
+
+
+def verdicts_kickoff(evidence: Sequence[QAEvidence]) -> str:
+    """The finish-only turn after QA ran out of steps: its recorded evidence, newest last."""
+    lines = [f"{e.id} [{e.criterion or '-'}] expected: {e.expect[:80]} | {e.request} -> {e.output}"[:EVIDENCE_LINE_CHARS]
+             for e in evidence[-EVIDENCE_LINES_MAX:]]
+    return ("Your steps are used up and you have no tools now. Using ONLY the evidence you recorded, listed below, "
+            "call finish with a verdict for every api and logic criterion, citing evidence ids. Mark a criterion "
+            "not_testable (with the reason) if the evidence does not show it.\n\nRecorded evidence:\n"
+            + "\n".join(lines))
 
 
 def qa_report_path(store: RunStore, cycle: int) -> Path:
@@ -106,6 +127,43 @@ def validate_qa_output(output: QAOutput, required: Sequence[str], known: Sequenc
     absent = [ac for ac in required if ac not in seen]
     if absent:
         errors.append("give a verdict for every api and logic criterion; missing: " + ", ".join(absent))
+    errors += _unanswered_surprises(output, evidence)
+    return errors
+
+
+_EXPECTED_STATUS = re.compile(r"\b([1-5]\d\d)\b")
+_ACTUAL_STATUS = re.compile(r"^HTTP (\d{3})\b")
+
+
+def surprise(e: QAEvidence) -> str | None:
+    """'expected 201, got HTTP 400' when the action's own expectation names one HTTP
+    status and the app answered another; None otherwise."""
+    if e.action != "http_request" or not e.criterion:
+        return None
+    wanted = set(_EXPECTED_STATUS.findall(e.expect))
+    got = _ACTUAL_STATUS.match(e.output.strip())
+    if len(wanted) != 1 or got is None or got.group(1) in wanted:
+        return None
+    return f"expected {wanted.pop()}, got HTTP {got.group(1)}"
+
+
+def _unanswered_surprises(output: QAOutput, evidence: Sequence[QAEvidence]) -> list[str]:
+    """Every action that contradicted its own expectation must be judged: cited by a
+    verdict of its criterion, and a pass citing it must say why (§23.39). QA may not
+    drop evidence of a failure it saw."""
+    verdicts = {r.id: r for r in output.results}
+    errors = []
+    for e in evidence:
+        what = surprise(e)
+        if what is None:
+            continue
+        verdict = verdicts.get(e.criterion or "")
+        if verdict is None or e.id not in verdict.evidence:
+            errors.append(f"{e.id} ({e.criterion}): {what}. Cite {e.id} in {e.criterion}'s verdict and judge it: "
+                          "fail if the ticket requires your expectation, or explain in reason why it is right")
+        elif verdict.verdict == "pass" and not verdict.reason.strip():
+            errors.append(f"{e.criterion}: you cite {e.id} ({what}) in a pass; say in reason why that answer is "
+                          "what the ticket requires, or mark it fail")
     return errors
 
 
@@ -155,17 +213,38 @@ def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir
     files = "\n".join(listed[:FILES_MAX]) + (f"\n… {len(listed) - FILES_MAX} more" if len(listed) > FILES_MAX else "")
     shown = json.dumps([{"id": c.id, "type": c.type, "statement": c.statement, "ticket_quote": c.source_quote}
                         for c in criteria], indent=2)
+    template_vars = {"ticket": ticket_text, "acceptance": shown, "files": files or "(none)",
+                     "start_command": commands.start or "none", "bugs": bugs_text}
+
+    def validate(out: QAOutput) -> list[str]:
+        return validate_qa_output(out, required, known, session.evidence)
+
     try:
         outcome = run_role(
             client=client, store=store, config=config, role="qa", model=config.qa_model(), output_model=QAOutput,
-            template_vars={"ticket": ticket_text, "acceptance": shown, "files": files or "(none)",
-                           "start_command": commands.start or "none", "bugs": bugs_text},
-            workdir=workdir, write_base=None, env=env, transcript_ident=f"cycle-{cycle}",
-            max_steps=config.qa.max_steps, events=events, qa_session=session, kickoff=QA_KICKOFF,
-            extra_validate=lambda out: validate_qa_output(out, required, known, session.evidence),  # type: ignore[arg-type]
+            template_vars=template_vars, workdir=workdir, write_base=None, env=env,
+            transcript_ident=f"cycle-{cycle}", max_steps=qa_steps(config.qa.max_steps, len(criteria)),
+            events=events, qa_session=session, kickoff=QA_KICKOFF,
+            extra_validate=validate,  # type: ignore[arg-type]
         )
     finally:
         session.stop()
+    if outcome.output is None and any(e.criterion for e in session.evidence):
+        # Out of steps (or finish never valid) after real checks: never throw the evidence
+        # away; one finish-only turn gives verdicts from what was recorded (§23.39).
+        first = outcome
+        outcome = run_role(
+            client=client, store=store, config=config, role="qa", model=config.qa_model(), output_model=QAOutput,
+            template_vars=template_vars, workdir=workdir, write_base=None, env=env,
+            transcript_ident=f"cycle-{cycle}-verdicts", max_steps=4, events=events, finish_only=True,
+            kickoff=verdicts_kickoff(session.evidence),
+            extra_validate=validate,  # type: ignore[arg-type]
+        )
+        outcome.result = replace(outcome.result, steps=first.result.steps + outcome.result.steps,
+                                 tokens_in=first.result.tokens_in + outcome.result.tokens_in,
+                                 tokens_out=first.result.tokens_out + outcome.result.tokens_out,
+                                 cost_usd=first.result.cost_usd + outcome.result.cost_usd,
+                                 duration_s=first.result.duration_s + outcome.result.duration_s)
     output: QAOutput | None = outcome.output  # type: ignore[assignment]
     if output is None:
         report = QAReport(cycle=cycle, evidence=session.evidence, status="invalid",

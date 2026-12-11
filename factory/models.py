@@ -843,6 +843,11 @@ class RunState(Contract):
     ci_fix_cycles: Count = 0
     open_questions: list[str] = []
     stuck_on: str | None = None
+    budget_note: str | None = None  # "tokens at 95% of budget": information, never "stuck" (§23.38)
+    # A re-check (§23.38) gets a fresh budget: tokens spent before it and its start time.
+    rechecks: Count = 0
+    budget_tokens_base: Count = 0
+    budget_started_at: datetime | None = None
     pr_url: str | None = None  # where the delivered work can be reviewed (§23.34)
     started_at: datetime
     updated_at: datetime
