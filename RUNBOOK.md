@@ -66,7 +66,7 @@ Playwright system dependencies may require the machine administrator. Keep the o
 
 ## NVIDIA profile used in rehearsals
 
-The checked-in `factory.nvidia.example.yaml` contains only the NVIDIA free catalog endpoint, the native tool protocol, and the name of the key variable. It has no paid fallback. Set `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` on the machine that runs the factory; keep the file private and do not paste the key into a ticket, Claude Code, Git, or screenshots. The NVIDIA endpoint was exercised with synthetic benchmark material, not with organizer or client code.
+The checked-in `factory.nvidia.example.yaml` contains only the NVIDIA free catalog endpoint, the native tool protocol, and the name of the key variable. It has no paid fallback. It uses the same NVIDIA model for every role, with Mapper on its working legacy finish schema and the other roles on the stricter schema. The independent Tester requests one logic/API criterion per small response. The CLI-only benchmark did not certify browser checks. Set `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` on the machine that runs the factory; keep the file private and do not paste the key into a ticket, Claude Code, Git, or screenshots. The NVIDIA endpoint was exercised with synthetic benchmark material, not with organizer or client code.
 
 Run the preflight from Linux before relying on it:
 

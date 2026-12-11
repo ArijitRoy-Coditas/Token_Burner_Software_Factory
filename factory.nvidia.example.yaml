@@ -17,8 +17,25 @@ models:
     context: 32768
     max_tokens: 4096
     tool_mode: native
+    nvidia_enable_thinking: false
+    structured_finish_schema: true
     price_in: 0
     price_out: 0
+  nemotron_mapper:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-lightning-30b-a3b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    nvidia_enable_thinking: false
+    price_in: 0
+    price_out: 0
+roles:
+  mapper:
+    model: nemotron_mapper
+  tester:
+    compact: true
+    compact_batch_size: 1
 default:
   model: nemotron
   fallbacks: []
