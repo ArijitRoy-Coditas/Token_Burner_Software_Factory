@@ -8,6 +8,7 @@ the source-quote substring check (§6.3, with up to two repairs) and appending
 the Analyst's spec already reflects its recommended default, so the run proceeds.
 """
 
+import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -34,6 +35,22 @@ AC0 = AcceptanceCriterion(
     source_quote=None,
     how_to_verify="the ratchet enforces that every baseline-passing test still passes",
 )
+
+
+def ticket_source_index(ticket: str) -> dict[str, str]:
+    """Map short references to exact bounded ticket sentences or lines."""
+    if len(ticket) > 16000:
+        return {}
+    spans = [p.strip() for p in re.split(r"(?<=[.!?。！？])\s+|[\r\n]+", ticket) if p.strip()]
+    if len(spans) > 64 or any(len(span) > 1600 for span in spans):
+        return {}
+    return {f"@S{i}": span for i, span in enumerate(spans, 1)}
+
+
+def resolve_indexed_quotes(criteria: list[AcceptanceCriterion], index: Mapping[str, str]) -> list[AcceptanceCriterion]:
+    """Resolve only explicit valid IDs; never infer the closest passage."""
+    return [c.model_copy(update={"source_quote": index[c.source_quote]})
+            if c.source_quote in index else c for c in criteria]
 
 
 def restore_unambiguous_ticket_case(criteria: list[AcceptanceCriterion], ticket: str) -> list[AcceptanceCriterion]:
@@ -104,15 +121,21 @@ def run_analyst(
     """Run the Analyst, validate source quotes, write spec/acceptance/decisions."""
 
     problem = ticket_problem(ticket_text)
+    index = ticket_source_index(problem) if config.roles.analyst and config.roles.analyst.indexed_sources else {}
+    index_text = json.dumps(index, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e") if index else ""
 
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
+        output.acceptance = resolve_indexed_quotes(list(output.acceptance), index)
         output.acceptance = restore_unambiguous_ticket_case(list(output.acceptance), problem)
-        return quote_repair_feedback(list(output.acceptance), problem)
+        errors = quote_repair_feedback(list(output.acceptance), problem)
+        if errors and index:
+            errors.append("Choose the relevant valid source ID from the supplied index for each rejected quote.")
+        return errors
 
     outcome = run_role(
         client=client, store=store, config=config, role="analyst",
         model=config.model_for_role("analyst"), output_model=AnalystOutput,
-        template_vars={"ticket": problem, "repo_map": repo_map_text},
+        template_vars={"ticket": problem, "repo_map": repo_map_text, "source_index": index_text},
         workdir=repo, write_base=None, env=env, transcript_ident="analyst",
         max_steps=config.limits.agent_max_steps, events=events,
         extra_validate=validate,  # type: ignore[arg-type]

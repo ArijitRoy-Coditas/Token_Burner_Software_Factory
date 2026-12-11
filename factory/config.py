@@ -84,6 +84,10 @@ class RoleConfig(_Section):
     engine: EngineName | None = None
 
 
+class AnalystRoleConfig(RoleConfig):
+    indexed_sources: bool = False
+
+
 class TesterRoleConfig(RoleConfig):
     # Opt-in compact protocol (§23.26): no tools, one structured finish with the
     # test sources, validated and written by the factory. Default: the tool protocol.
@@ -94,7 +98,7 @@ class TesterRoleConfig(RoleConfig):
 
 class RolesConfig(_Section):
     mapper: RoleConfig | None = None
-    analyst: RoleConfig | None = None
+    analyst: AnalystRoleConfig | None = None
     tester: TesterRoleConfig | None = None
     planner: RoleConfig | None = None
     builder: RoleConfig | None = None

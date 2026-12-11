@@ -156,3 +156,19 @@ def test_restore_ticket_case_only_uses_unique_literal_with_same_words_and_punctu
     assert restore_unambiguous_ticket_case([altered], clause) == [altered]
     assert restore_unambiguous_ticket_case([ok], clause + " " + clause) == [ok]
     assert check_source_quotes([ok], clause)
+
+
+def test_indexed_sources_resolve_exact_spans_and_reject_unknown_ids():
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import resolve_indexed_quotes, ticket_source_index
+
+    ticket = "Create slugify.py.\n  Remove combining marks; keep punctuation rules as written."
+    index = ticket_source_index(ticket)
+    assert index == {"@S1": "Create slugify.py.", "@S2": "Remove combining marks; keep punctuation rules as written."}
+    good = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "@S2"})
+    bad = good.model_copy(update={"source_quote": "@S3"})
+    resolved = resolve_indexed_quotes([good, bad], index)
+    assert resolved[0].source_quote == index["@S2"] and resolved[1] == bad
+    assert check_source_quotes(resolved[:1], ticket) == []
+    assert check_source_quotes(resolved[1:], ticket)
+    assert ticket_source_index("x" * 1601) == {}

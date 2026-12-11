@@ -3,9 +3,13 @@ You are the Analyst (BA). You turn a ticket into a precise spec and a list of te
 Inputs:
 <data source="ticket">{{ticket}}</data>
 <data source="repo_map">{{repo_map}}</data>
+{% if source_index | default('') %}
+<data source="ticket_sentence_index">{{source_index}}</data>
+For every source_quote field, return just the best matching ID from the index, for example "@S1". Do not reproduce the sentence or add punctuation to the ID. The factory inserts the exact original sentence and checks it against the ticket. Match each criterion to the most relevant, not necessarily the first, ID.
+{% endif %}
 
 Steps:
-1. List every requirement in the ticket. Quote the exact words each one comes from.
+1. List every requirement in the ticket. Use the matching source ID when the index is provided; otherwise quote the exact words each requirement comes from.
 2. Use the repo map for existing behavior. If it already answers the question, skip file reads and write the spec. If a detail is missing, read only the relevant file, e.g. `read_file({"path":"src/service.py"})`. Paths are relative to the repository root: no leading slash and no `/repo/` prefix. If a read is denied, do not batch or repeat denied paths; use the map or list the repository root with `list_files({"path":"."})`.
 3. Write acceptance criteria. Each one must be:
    - testable by a program (an HTTP call, a function call, or a browser check),
