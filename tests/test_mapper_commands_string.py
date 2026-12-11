@@ -86,3 +86,16 @@ def test_mapper_preserves_distinct_build_command(tmp_path):
 
     (tmp_path / "requirements.txt").write_text("pytest\n")
     assert _merge_commands(tmp_path, _out({"build": "python3 -m build"})).build == "python3 -m build"
+
+
+def test_mapper_tracks_bootstrap_inventory_and_marks_large_samples():
+    from factory.stations.mapper import tracked_summary
+
+    full = json.loads(tracked_summary(["README.md", "requirements.txt"]))
+    assert full == {"total": 2, "files": ["README.md", "requirements.txt"], "sample_only": False}
+    names = ["<src>/" + "x" * 250] + [f"src/{i}.py" for i in range(80)]
+    raw = tracked_summary(names)
+    sample = json.loads(raw)
+    assert "<" not in raw
+    assert sample["total"] == 81 and sample["sample_only"] is True
+    assert len(sample["files"]) == 60 and len(sample["files"][0]) == 240

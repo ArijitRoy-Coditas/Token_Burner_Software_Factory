@@ -51,6 +51,14 @@ def tracked_files(repo: Path, env: Mapping[str, str]) -> list[str]:
     return [f for f in out.split("\0") if f]
 
 
+def tracked_summary(files: list[str]) -> str:
+    """Bounded and JSON-escaped inventory; disclose when it is only a sample."""
+    listed = files[:60]
+    return json.dumps({"total": len(files), "files": [p[:240] for p in listed],
+                       "sample_only": len(files) > len(listed) or any(len(p) > 240 for p in listed)}) \
+        .replace("<", r"\u003c").replace(">", r"\u003e")
+
+
 def is_empty_project(files: list[str]) -> bool:
     """True when the only tracked files are a README and/or a .gitignore at the root."""
     return all(_EMPTY_ALLOWED_RE.match(f) for f in files)
@@ -162,7 +170,8 @@ def run_mapper(
     outcome = run_role(
         client=client, store=store, config=config, role="mapper",
         model=config.model_for_role("mapper"), output_model=MapperOutput,
-        template_vars={"detections": _detections_blob(repo), "rules_files": _rules_blob(repo)},
+        template_vars={"detections": _detections_blob(repo), "rules_files": _rules_blob(repo),
+                       "tracked_summary": tracked_summary(files)},
         workdir=repo, write_base=None, env=env, transcript_ident="mapper",
         max_steps=config.limits.agent_max_steps, events=events,
     )
