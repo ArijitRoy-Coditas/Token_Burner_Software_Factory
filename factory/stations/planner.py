@@ -19,10 +19,12 @@ from factory.tools.context import EventSink
 
 def check_known_commands(plan: Plan, commands: Commands) -> list[str]:
     """Reject impossible task checks before a Builder spends any steps."""
+    errors = [f"{task.id}: a test task must add or change a concrete test file. "
+              "Omit check-only tasks; attach their criteria to the task performing the implementation."
+              for task in plan.tasks if task.kind == "test" and not any(path.strip() for path in task.files_hint)]
     if commands.new_project:
         # The initial manifest can create a test or build command.
-        return []
-    errors: list[str] = []
+        return errors
     for task in plan.tasks:
         command, _, target = task.check.partition(":")
         if not getattr(commands, command):

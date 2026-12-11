@@ -25,3 +25,13 @@ def test_single_check_rejects_application_module_before_builder_work():
     commands = Commands(runner="pytest", test="pytest -q", test_single="pytest -q {path}")
     assert "not a recognized pytest test file" in check_known_commands(_plan("test_single:app.py"), commands)[0]
     assert not check_known_commands(_plan("test_single:tests/test_app.py::test_run"), commands)
+
+
+def test_planner_rejects_standalone_run_tests_only_task():
+    p = _plan("test")
+    p.tasks[0].kind = "test"
+    p.tasks[0].files_hint = []
+    commands = Commands(runner="pytest", test="pytest -q")
+    assert "Omit check-only tasks" in check_known_commands(p, commands)[0]
+    p.tasks[0].files_hint = ["test_app.py"]
+    assert not check_known_commands(p, commands)
