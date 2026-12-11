@@ -74,10 +74,24 @@ def _ask(store, qid: str = "Q1") -> None:
 # --- read endpoints ----------------------------------------------------------
 
 
-def test_pages_and_state(setup) -> None:
+def test_pages_serve_the_react_build_or_say_how_to_build(setup, tmp_path: Path) -> None:
+    ctx, _, _, _ = setup
+    ctx.static_dir = tmp_path / "ui"
+    client = TestClient(create_app(ctx), base_url=BASE, client=("127.0.0.1", 50000))
+    for path in ("/", "/report"):  # not built yet: a 503 page with the build commands
+        resp = client.get(path)
+        assert resp.status_code == 503 and "npm --prefix frontend run build" in resp.text
+    (ctx.static_dir / "assets").mkdir(parents=True)
+    (ctx.static_dir / "index.html").write_text("<title>Factory control screen</title>", encoding="utf-8")
+    (ctx.static_dir / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+    for path in ("/", "/report"):  # one page for every view
+        resp = client.get(path)
+        assert resp.status_code == 200 and "Factory control screen" in resp.text
+    assert client.get("/static/assets/app.js").text == "console.log(1)"
+
+
+def test_state_and_runs(setup) -> None:
     _, client, store, _ = setup
-    assert "Factory" in client.get("/").text
-    assert "Where did it go" in client.get("/report").text
     state = client.get("/api/state").json()
     assert state["run_id"] == store.run_id and state["phase"] == "done"
     runs = client.get("/api/runs").json()

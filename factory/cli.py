@@ -164,14 +164,19 @@ def _status_reporter(orch, cfg):  # noqa: ANN001, ANN202 - Orchestrator, Factory
 
 
 def _start_dashboard(config: Path, cfg, run_id: str) -> None:  # noqa: ANN001 - FactoryConfig
-    from factory.dashboard.app import DEFAULT_PORT, HOST, context_for, serve_in_background
+    from factory.dashboard.app import HOST, context_for, dashboard_port, serve_in_background
 
-    ctx = context_for(config, cfg.home_path(), default_run=run_id)
+    try:
+        port = dashboard_port()
+    except ValueError as exc:  # the run goes on without its dashboard
+        console.print(f"[yellow]dashboard not started: {escape(str(exc))}[/yellow]")
+        return
+    ctx = context_for(config, cfg.home_path(), default_run=run_id, port=port)
     if serve_in_background(ctx) is None:
-        console.print(f"[yellow]dashboard: port {DEFAULT_PORT} is busy; open the running one or "
+        console.print(f"[yellow]dashboard: port {port} is busy; open the running one or "
                       f"`factory dashboard --run {run_id}` on another --port.[/yellow]")
     else:
-        console.print(f"dashboard: http://{HOST}:{DEFAULT_PORT}/?run={run_id}")
+        console.print(f"dashboard: http://{HOST}:{port}/?run={run_id}")
 
 
 def _report_run(orch: "object", outcome: str) -> None:
@@ -230,12 +235,18 @@ def stop(
 @app.command()
 def dashboard(
     run_id: Annotated[str | None, typer.Option("--run", help="Run id (default: the newest run).")] = None,
-    port: Annotated[int, typer.Option()] = 8765,
+    port: Annotated[int | None, typer.Option(help="Default: FACTORY_DASHBOARD_PORT, else 8765.")] = None,
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Control screen (binds to 127.0.0.1). Shows runs and starts new ones."""
-    from factory.dashboard.app import HOST, context_for, port_free, serve
+    from factory.dashboard.app import HOST, context_for, dashboard_port, port_free, serve
 
+    if port is None:
+        try:
+            port = dashboard_port()
+        except ValueError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(EXIT_FAILURES)
     cfg = _load_no_env(config)
     if run_id is not None:
         _open_run(cfg, run_id)

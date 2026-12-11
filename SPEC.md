@@ -96,7 +96,7 @@ software-factory/
       pr_body.py              # PR description template
     dashboard/
       app.py                  # FastAPI (§15)
-      static/index.html  static/report.html
+      static/                 # React build output (gitignored; built from frontend/)
     eval/
       harness.py              # factory eval (§18)
   prompts/                    # one file per role, see ROLE_PROMPTS.md
@@ -944,7 +944,7 @@ A background thread started by `run` (`reporting/status.StatusReporter`). It rep
 
 ## 15. Control screen (FR-16)
 
-`factory dashboard [--run <run_id>] [--port 8765]` (also auto-started by `run` on a background thread unless `--no-dashboard`; if the port is busy the run warns and continues). Without `--run` it shows the newest run, so the first run can be started from the page. FastAPI app in `dashboard/app.py`, pages `static/index.html` (live) and `static/report.html` (run report).
+`factory dashboard [--run <run_id>] [--port N]` (port: `--port`, else the `FACTORY_DASHBOARD_PORT` env var, else 8765; also auto-started by `run` on a background thread unless `--no-dashboard`; if the port is busy the run warns and continues). Without `--run` it shows the newest run, so the first run can be started from the page. FastAPI app in `dashboard/app.py`; the page is a React app (`frontend/`, Vite + TypeScript) built into `dashboard/static/` (§23.12).
 
 Every run-scoped endpoint takes an optional `?run=<run_id>` (body field `run` for POSTs); the default is the dashboard's `--run`, else the newest run. A run id that is invalid or has no `state.json` is a 404.
 
@@ -969,7 +969,7 @@ The live page shows: a station strip (highlight current), task table (id, title,
 
 **Run report (AC-16.5).** `/report?run=<id>` renders §6.14: "Where did it go" first, then totals, the station timeline (with bars), the role table, loops, and a checklist of runs to compare side by side.
 
-**Layout.** A hamburger button opens a left side panel (a drawer on every width, `static/shell.js` + `shell.css`, shared by both pages): Live view, New run, Run report, Models, and the run list (id, phase badge, start date; picking one shows its live view). The main area is the selected run's live view; New run and Models are views of `index.html` selected by URL hash (`#live`, `#new`, `#models`). Plain HTML/CSS/JS, usable on a phone-width window.
+**Layout.** A left side panel: Live view, New run, Run report, Models, and the run list (id, phase badge, start date; picking one shows its live view, or its report on the report page). It is always shown on windows ≥ 1024 px wide and is a drawer behind a hamburger button below that. The main area is the selected run's live view; New run and Models are selected by URL hash (`/#live`, `#new`, `#models`) and the run report by path (`/report?run=…&compare=…`). One React page serves every view (`/` and `/report` both return `static/index.html`); light and dark follow the OS setting; usable on a phone-width window.
 
 **Models (so factory.yaml is never edited by hand).** Endpoints (`dashboard/models_api.py`):
 
@@ -1355,3 +1355,11 @@ The first real run failed in the Mapper: the model called `list_files` with `dep
 - **Bug:** `factory dashboard` said "port 8765 is busy" right after a previous dashboard stopped. The port was in TIME_WAIT (the server closed its connections first) with nothing listening; `port_free` bound a plain socket, which Linux refuses while a TIME_WAIT entry holds the address, but uvicorn would have bound fine (asyncio's `create_server` sets SO_REUSEADDR on POSIX).
 - **Fix:** one `bind_socket(port)` in `dashboard/app.py` sets SO_REUSEADDR and binds `127.0.0.1:port`. `port_free` uses it, and the server is now run on that socket (`uvicorn.Server.run(sockets=[…])`) instead of letting uvicorn bind its own, so the check and the real bind are the same call; `serve_in_background` binds once and hands the socket over (no gap between check and bind). SO_REUSEADDR does not let two servers share a port on Linux (that is SO_REUSEPORT, not used): a live listener still makes the port busy. Still bound to 127.0.0.1 only.
 - **Tests:** `tests/test_dashboard_port.py` (TIME_WAIT port reproduced and free, live listener with and without SO_REUSEADDR busy, background dashboard served on the checked socket).
+
+### 23.12 Dashboard UI in React
+
+- **Source in `frontend/`** (React 19 + TypeScript + Vite, no router or UI library): `src/App.tsx` (shell, routing by path + hash), `Sidebar.tsx`, `views/{Live,NewRun,Models,Report}View.tsx`, `api.ts` (fetch helpers; every POST is JSON), `types.ts` (API shapes), `styles.css` (hand-written; light/dark from `prefers-color-scheme`). Same endpoints, same polling (live 3 s, report 5 s, run list 10 s), same URLs as the plain-HTML pages.
+- **Build output is not committed.** `npm --prefix frontend ci && npm --prefix frontend run build` type-checks and writes `factory/dashboard/static/` (gitignored). Running from source needs Node once to build; the wheel ships the build when it exists (`[tool.hatch.build.targets.wheel] artifacts`). Without a build, `/` and `/report` return 503 with the build commands; the API works either way.
+- **`npm --prefix frontend run dev`** serves the page with hot reload and proxies `/api` and `/screenshots` to a running `factory dashboard` on 127.0.0.1 at `FACTORY_DASHBOARD_PORT` from the repo-root `.env` (default 8765; `uv run --env-file .env factory dashboard` starts the backend on the same port), rewriting `Host` and `Origin` so the §15 loopback checks still pass.
+- **Replaced** `static/index.html`, `report.html`, `shell.js`, `shell.css`. `DashboardContext.static_dir` (default `dashboard/static`) lets tests serve a fake build.
+- **Tests.** `test_dashboard.py::test_pages_serve_the_react_build_or_say_how_to_build` (503 without a build, the same `index.html` for `/` and `/report`, assets under `/static/`). The React code itself has no unit tests; `tsc --noEmit` runs on every build and the views were checked in a browser (light, dark, 390 px phone width).

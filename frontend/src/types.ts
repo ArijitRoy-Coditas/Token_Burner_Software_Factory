@@ -1,0 +1,125 @@
+// Shapes of the dashboard API (factory/dashboard/app.py, models_api.py; SPEC §6.9, §6.10, §6.14, §15).
+
+export interface Task {
+  id: string;
+  title: string;
+  status: string;
+  builder_runs: number;
+  review_rounds: number;
+  branch: string | null;
+  commit: string | null;
+}
+
+export interface RunState {
+  run_id: string;
+  team: string;
+  phase: string;
+  station: string | null;
+  current_task: string | null;
+  tasks: Task[];
+  tester: { status: string; files: number; ui_checks: number };
+  tests: { baseline_passing: number; passing: number; total: number };
+  hidden: { passing: number; total: number };
+  commits: number;
+  tokens: { in: number; out: number };
+  cost_usd: number;
+  final_gate_cycles: number;
+  ci_fix_cycles: number;
+  open_questions: string[];
+  stuck_on: string | null;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface FactoryEvent {
+  ts: string;
+  type: string;
+  station?: string | null;
+  task?: string | null;
+  role?: string | null;
+  model?: string | null;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  detail?: Record<string, unknown>;
+}
+
+export interface EventsPage { events: FactoryEvent[]; next: number; total: number }
+
+export interface Question {
+  id: string;
+  asked_at: string;
+  station: string;
+  question: string;
+  options: string[];
+  default: string;
+  deadline: string;
+}
+
+export interface RunSummary { run_id: string; phase: string; started_at: string; updated_at: string }
+export interface RunsResponse { runs: RunSummary[]; default: string | null }
+
+export interface Launch {
+  launch_id: string;
+  status: "starting" | "started" | "exited";
+  run_id: string | null;
+  returncode: number | null;
+  log_tail: string;
+}
+
+export interface ModelRow { name: string; id: string | null; context: number | null }
+export interface Provider {
+  name: string;
+  type: string;
+  base_url: string | null;
+  api_key_env: string | null;
+  key: { set: boolean; hint: string };
+  models: ModelRow[];
+}
+export interface ModelsView {
+  config_path: string;
+  providers: Provider[];
+  default: string | null;
+  fallbacks: string[];
+  roles: Record<string, string | null>;
+  role_names: string[];
+  presets: Record<string, { label: string; base_url: string }>;
+  errors: string[];
+}
+
+export interface TaskLoops { id: string; title: string; status: string; builder_runs: number; review_rounds: number }
+export interface RunReport {
+  run_id: string;
+  team: string;
+  phase: string;
+  started_at: string;
+  ended_at: string | null;
+  where: {
+    slowest_stations: { station: string; duration_s: number }[];
+    heaviest_roles: { role: string; tokens: number }[];
+    long_tasks: TaskLoops[];
+  };
+  stations: {
+    station: string; start: string; end: string | null; duration_s: number;
+    model_calls: number; tokens_in: number; tokens_out: number; cost_usd: number;
+  }[];
+  roles: {
+    role: string; model_calls: number; tokens_in: number; tokens_out: number; cost_usd: number;
+    retries: number; fallbacks: number; tool_calls: number; tool_denials: number;
+  }[];
+  loops: {
+    tasks: TaskLoops[]; final_gate_cycles: number; ci_fix_cycles: number;
+    retries: number; fallbacks: number; tool_denials: number; questions: number;
+  };
+  totals: {
+    tokens_in: number; tokens_out: number; cost_usd: number; model_calls: number;
+    wall_s: number; active_s: number; commits: number; tests_baseline: number;
+    tests_passing: number; tests_total: number; hidden_passing: number; hidden_total: number;
+  };
+}
+export interface CompareRow {
+  run_id: string; phase: string; started_at: string; tasks_merged: number; tasks_total: number;
+  builder_runs: number; review_rounds: number; final_gate_cycles: number; retries: number;
+  fallbacks: number; tool_denials: number; model_calls: number; tokens_in: number; tokens_out: number;
+  cost_usd: number; wall_s: number; commits: number; tests_passing: number; tests_total: number;
+}
+export interface ReportResponse { report: RunReport; compare: CompareRow[] }

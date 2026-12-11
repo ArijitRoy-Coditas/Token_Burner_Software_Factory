@@ -112,6 +112,16 @@
   `bind_socket` (SO_REUSEADDR) is used by `port_free` and is the socket uvicorn serves on. Tests:
   tests/test_dashboard_port.py (4). 788 → 792 passed.
 
+- Dashboard UI rewritten in React (user request, not a BUILD_PLAN milestone) — NOT yet committed
+  - frontend/ (React 19 + TypeScript + Vite, hand-written CSS, light/dark from the OS): Live view, New run, Models,
+    Run report; same endpoints, URLs and polling as before. Sidebar always shown ≥ 1024 px, drawer below.
+  - Build output factory/dashboard/static/ is gitignored: `npm --prefix frontend ci && npm --prefix frontend run build`.
+    Without it `/` and `/report` return 503 with those commands. Wheel ships the build via hatch `artifacts`.
+  - app.py: `/` and `/report` serve the one index.html; `DashboardContext.static_dir`. Old index/report/shell files removed.
+  - SPEC §3, §15 (Layout), §23.9; CLAUDE.md commands. Test: test_dashboard.py page test rewritten. 723 tests; on this
+    Windows machine 695 pass and 28 fail, the same 28 that fail on a clean HEAD checkout (symlinks, POSIX file modes,
+    no ripgrep: the suite targets POSIX).
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in
@@ -217,6 +227,11 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - Behaviour change: an HTTP 401/403/404 on the main model no longer tries the fallback model; the job fails with the
   error (SPEC §23.9). Say if you want fallback for those back.
 - An empty project then goes to the baseline with no test command (generic runner); that path is still untested live.
+
+## For the human to check (React dashboard)
+- Build once (`npm --prefix frontend ci && npm --prefix frontend run build`), start `factory dashboard`, and click
+  through a real run: Stop, answer a question, New run (incl. "Create new project here"), Models Save/Test, Compare.
+  Checked so far only against synthetic runs in a browser, not end to end with a live run.
 
 ## For the human to check (M7.5)
 - Start `factory dashboard` in a terminal WITHOUT `source secrets.env`: the Models page should show groq / gptoss with

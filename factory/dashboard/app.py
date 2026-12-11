@@ -1,8 +1,9 @@
 """Control screen (SPEC §15, FR-16).
 
-A FastAPI app with two static pages (``index.html``: live run, New run and
-Models views; ``report.html``: run report and comparison) sharing a side panel
-(``shell.js``/``shell.css``). It only **reads** run files; the only writes are the
+A FastAPI app serving a JSON API and one React page (built from ``frontend/``
+into ``static/`` by ``npm run build``; ``/`` and ``/report`` both return its
+``index.html`` and the page picks the view: live run, New run, Models, run
+report). It only **reads** run files; the only writes are the
 ones §15 allows: ``answers.jsonl`` (answer), ``STOP`` (stop), for the New run
 form ``<home>/launches/<launch_id>/`` before it starts ``factory run`` as a
 background process with the same config, and for the Models page factory.yaml
@@ -31,7 +32,7 @@ from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -47,7 +48,15 @@ from factory.sandbox.env import scrubbed_env
 
 HOST = "127.0.0.1"  # never configurable (AC-16.3, AC-16.4)
 DEFAULT_PORT = 8765
-STATIC_DIR = Path(__file__).parent / "static"
+PORT_ENV = "FACTORY_DASHBOARD_PORT"  # optional; the repo-root .env sets it for `uv run --env-file .env` and Vite
+STATIC_DIR = Path(__file__).parent / "static"  # React build output (gitignored)
+NOT_BUILT_PAGE = """<!doctype html><meta charset="utf-8"><title>Factory control screen</title>
+<body style="font:15px/1.6 system-ui,sans-serif;max-width:640px;margin:10vh auto;padding:0 16px">
+<h1>Factory control screen: UI not built</h1>
+<p>The dashboard API is running, but the React page has not been built. From the repo root run:</p>
+<pre style="background:#f1f5f9;padding:12px;border-radius:8px">npm --prefix frontend ci
+npm --prefix frontend run build</pre>
+<p>then reload this page.</p></body>"""
 MAX_TICKET_BYTES = 100_000
 LOG_TAIL_CHARS = 4000
 EVENTS_PAGE = 500
@@ -103,6 +112,7 @@ class DashboardContext:
     client_factory: Callable[[FactoryConfig], Any] = _llm_client  # Models "Test" ping and "Fetch models"
     config_lock: Any = field(default_factory=threading.Lock)
     model_tests: dict[str, dict[str, Any]] = field(default_factory=dict)  # last Test per model (this process)
+    static_dir: Path = STATIC_DIR
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -152,17 +162,17 @@ def create_app(ctx: DashboardContext) -> FastAPI:
                   for e in exc.errors()]
         return JSONResponse({"detail": detail}, status_code=422)
 
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", StaticFiles(directory=ctx.static_dir, check_dir=False), name="static")
 
-    # --- pages ---------------------------------------------------------
+    # --- pages: one React page; it reads the path and hash to pick the view ---
 
     @app.get("/")
-    def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
-
     @app.get("/report")
-    def report_page() -> FileResponse:
-        return FileResponse(STATIC_DIR / "report.html", media_type="text/html")
+    def page() -> Response:
+        index = ctx.static_dir / "index.html"
+        if not index.is_file():
+            return HTMLResponse(NOT_BUILT_PAGE, status_code=503)
+        return FileResponse(index, media_type="text/html")
 
     # --- §15 endpoints -------------------------------------------------
 
@@ -558,6 +568,16 @@ def bind_socket(port: int) -> socket.socket:
         sock.close()
         raise
     return sock
+
+
+def dashboard_port() -> int:
+    """``FACTORY_DASHBOARD_PORT`` if set, else 8765. Raises ValueError for a non-port value."""
+    raw = os.environ.get(PORT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PORT
+    if not raw.isdigit() or not 1 <= int(raw) <= 65535:
+        raise ValueError(f"{PORT_ENV}={raw!r} is not a port number (1-65535)")
+    return int(raw)
 
 
 def port_free(port: int) -> bool:

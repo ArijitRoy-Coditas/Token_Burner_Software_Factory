@@ -33,6 +33,19 @@ def _leave_time_wait() -> int:
     return port
 
 
+def test_dashboard_port_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from factory.dashboard.app import DEFAULT_PORT, PORT_ENV, dashboard_port
+
+    monkeypatch.delenv(PORT_ENV, raising=False)
+    assert dashboard_port() == DEFAULT_PORT
+    monkeypatch.setenv(PORT_ENV, " 8766 ")
+    assert dashboard_port() == 8766
+    for bad in ("abc", "0", "70000", "-1", "8766; rm"):
+        monkeypatch.setenv(PORT_ENV, bad)
+        with pytest.raises(ValueError, match=PORT_ENV):
+            dashboard_port()
+
+
 def test_port_in_time_wait_is_free() -> None:
     port = _leave_time_wait()
     plain = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

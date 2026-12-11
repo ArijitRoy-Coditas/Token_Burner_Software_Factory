@@ -11,3 +11,6 @@ __pycache__/
 *.egg-info/
 dist/
 /build/
+# React dashboard: source in frontend/, build output served by factory/dashboard/app.py
+node_modules/
+/factory/dashboard/static/

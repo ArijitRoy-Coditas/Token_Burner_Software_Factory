@@ -28,6 +28,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["factory"]
+# The dashboard build is gitignored; ship it in the wheel when it was built first.
+artifacts = ["factory/dashboard/static/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -29,6 +29,9 @@ pytest -q
 factory doctor --repo <path>
 factory run --ticket <file> --repo <path>
 factory eval --label <name>
+uv run --env-file .env factory dashboard                       # port from FACTORY_DASHBOARD_PORT in .env (default 8765)
+npm --prefix frontend ci && npm --prefix frontend run build   # dashboard UI (React) → factory/dashboard/static/
+npm --prefix frontend run dev                                  # UI with hot reload, proxies to the dashboard port
 ```
 
 ## Start of every session
