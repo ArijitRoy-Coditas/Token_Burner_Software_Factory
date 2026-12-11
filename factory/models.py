@@ -6,6 +6,7 @@ Every model forbids unknown fields, so a misnamed field (``depends`` instead
 of ``depends_on``) is reported to the agent instead of silently defaulting.
 """
 
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -895,10 +896,71 @@ class MapperCommands(Contract):
     test_single: TestSingleCommand = None
 
 
+MAPPER_COMMANDS_JSON_MAX_CHARS = 8192
+ANALYST_ACCEPTANCE_JSON_MAX_CHARS = 65536
+ANALYST_QUESTION_JSON_MAX_CHARS = 8192
+JSON_FIELD_MAX_DEPTH = 16
+
+
+def decode_json_field(value: Any, *, expected: type, max_chars: int, field: str,
+                      max_depth: int = JSON_FIELD_MAX_DEPTH) -> Any:
+    """Opt-in repair for a structured finish field that a model sent as a
+    JSON-encoded string (observed live on NVIDIA Nemotron: Mapper ``commands``,
+    Analyst ``acceptance``). Non-strings pass through unchanged. A string is
+    decoded once, only if it is at most ``max_chars``, valid JSON (no duplicate
+    keys, no NaN/Infinity), nested at most ``max_depth`` deep and of the
+    ``expected`` JSON type (dict or list); anything else raises ValueError so
+    pydantic reports a validation failure. The result still goes through the
+    field's full model validation. Never Python literal syntax."""
+    if not isinstance(value, str):
+        return value
+    kind = "an object" if expected is dict else "an array"
+    if len(value) > max_chars:
+        raise ValueError(f"{field} as a string must be at most {max_chars} characters")
+
+    def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"{field} JSON has duplicate keys")
+        return dict(pairs)
+
+    def no_constant(name: str) -> Any:
+        raise ValueError(f"{field} JSON has the non-standard constant {name}")
+
+    try:
+        decoded = json.loads(value, object_pairs_hook=no_duplicates, parse_constant=no_constant)
+    except RecursionError:
+        raise ValueError(f"{field} JSON is nested too deeply") from None
+    except ValueError as exc:  # JSONDecodeError and the hook errors
+        raise ValueError(f"{field} must be {kind} (a JSON string did not decode: {exc})") from None
+    if not isinstance(decoded, expected):
+        raise ValueError(f"{field} must be {kind}, not a JSON string holding a {type(decoded).__name__}")
+    if _json_depth(decoded) > max_depth:
+        raise ValueError(f"{field} JSON is nested more than {max_depth} levels deep")
+    return decoded
+
+
+def _json_depth(value: Any) -> int:
+    """Nesting depth of decoded JSON, iteratively (no recursion limit)."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, (dict, list)):
+            deepest = max(deepest, depth)
+            stack.extend((child, depth + 1) for child in (node.values() if isinstance(node, dict) else node))
+    return deepest
+
+
 class MapperOutput(Contract):
     repo_map_md: NonEmpty
     commands: MapperCommands = Field(default_factory=MapperCommands)
     notes: str = ""
+
+    @field_validator("commands", mode="before")
+    @classmethod
+    def _commands_json_string(cls, value: Any) -> Any:
+        return decode_json_field(value, expected=dict, max_chars=MAPPER_COMMANDS_JSON_MAX_CHARS,
+                                 field="commands")
 
     @field_validator("repo_map_md")
     @classmethod
@@ -919,7 +981,14 @@ class AnalystOutput(Contract):
     @classmethod
     def _fill_missing_ids(cls, data: Any) -> Any:
         """Criteria without an ``id`` get the next free ``AC-<n>`` in list order:
-        weak models drop ids, and inventing them is not the model's job (§23.13)."""
+        weak models drop ids, and inventing them is not the model's job (§23.13).
+        An ``acceptance`` sent as a JSON-encoded array string is decoded first
+        (bounded, once; see ``decode_json_field``). A missing ``acceptance``
+        stays missing and fails validation."""
+        if isinstance(data, dict) and "acceptance" in data:
+            data = {**data, "acceptance": decode_json_field(
+                data["acceptance"], expected=list, max_chars=ANALYST_ACCEPTANCE_JSON_MAX_CHARS,
+                field="acceptance")}
         if not isinstance(data, dict) or not isinstance(data.get("acceptance"), list):
             return data
         items = data["acceptance"]
@@ -934,6 +1003,16 @@ class AnalystOutput(Contract):
                 used.add(item["id"])
             filled.append(item)
         return {**data, "acceptance": filled}
+
+    @field_validator("blocking_question", mode="before")
+    @classmethod
+    def _question_json_string(cls, value: Any) -> Any:
+        """Explicit ``"None"``/``"null"`` mean no question; any other string must
+        be a JSON-encoded object (bounded, once). No other literal syntax."""
+        if value in ("None", "null"):
+            return None
+        return decode_json_field(value, expected=dict, max_chars=ANALYST_QUESTION_JSON_MAX_CHARS,
+                                 field="blocking_question")
 
     @field_validator("spec_md")
     @classmethod
