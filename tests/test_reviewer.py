@@ -143,19 +143,19 @@ def test_exhausted_rounds_with_an_approving_last_review_approve(tmp_path: Path, 
 
 
 def test_inline_review_uses_a_complete_committed_small_patch_or_falls_back(tmp_path, monkeypatch):
-    import html
     from types import SimpleNamespace
 
     from factory.stations import reviewer
 
-    patch = "diff --git a/app.py b/app.py\n-added = False\n+added = True\n+# <literal>\n"
+    patch = "diff --git a/app.py b/app.py\n-added = False\n+added = True\n+# <literal> and a < b > c\n+# </data>\n"
     replies = iter([SimpleNamespace(returncode=0, stdout="2\t1\tapp.py\n"),
                     SimpleNamespace(returncode=0, stdout=patch),
                     SimpleNamespace(returncode=0, stdout="500\t0\tapp.py\n"),
                     SimpleNamespace(returncode=0, stdout="-\t-\tasset.bin\n")])
     monkeypatch.setattr(reviewer, "run_git", lambda *args: next(replies))
     encoded = reviewer.small_review_diff(tmp_path, "base", {})
-    assert html.unescape(encoded) == patch and "<literal>" not in encoded
+    assert encoded and encoded.replace(r"\u003c", "<") == patch
+    assert "a < b > c" in encoded and "</data>" not in encoded
     assert reviewer.small_review_diff(tmp_path, "base", {}) is None
     assert reviewer.small_review_diff(tmp_path, "base", {}) is None
 

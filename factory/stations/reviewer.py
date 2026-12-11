@@ -14,7 +14,7 @@ counts against ``task_max_builder_runs``). A required review that cannot run
 caller fails closed: the task is not approved.
 """
 
-import html
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,7 +83,7 @@ def small_review_diff(worktree: Path, base: str, env: Mapping[str, str]) -> str 
         return None
     if any("Subproject commit " in line for line in patch.stdout.splitlines()):
         return None
-    return html.escape(patch.stdout, quote=False)
+    return re.sub(r"(?i)<(?=/?data(?:\s|>))", lambda _m: r"\u003c", patch.stdout)
 
 
 def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str, repo_map: str,

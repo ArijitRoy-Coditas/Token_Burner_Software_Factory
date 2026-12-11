@@ -50,8 +50,9 @@ def test_normalize_broken_narrow_check_and_fold_terminal_verification_into_full_
              depends_on=["T1", "T2"], covers=["AC-3"]),
     ])
     commands = Commands(runner="pytest", test="pytest -q", test_single="pytest -q {path}")
-    assert len(normalize_plan_checks(p, commands)) == 2
-    assert [t.id for t in p.tasks] == ["T1", "T2"]
-    assert [t.check for t in p.tasks] == ["test", "test"]
-    assert p.tasks[1].covers == ["AC-2", "AC-3"] and p.tasks[1].depends_on == ["T1"]
+    assert len(normalize_plan_checks(p, commands)) == 3
+    assert [t.id for t in p.tasks] == ["T1"]
+    assert p.tasks[0].check == "test"
+    assert p.tasks[0].covers == ["AC-1", "AC-2", "AC-3"] and not p.tasks[0].depends_on
+    assert p.tasks[0].files_hint == ["app.py", "test_app.py"]
     assert not check_known_commands(p, commands)
