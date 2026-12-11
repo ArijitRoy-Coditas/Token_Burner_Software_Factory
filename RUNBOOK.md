@@ -77,3 +77,18 @@ uv run --frozen factory run --config factory.nvidia.example.yaml --repo "$TARGET
 ```
 
 For the dashboard use the same config in another terminal. Only run an organizer-provided repository through the hosted endpoint if the organizer permits sending the relevant code and ticket content there. The local mode uses worktrees and scrubbed environments, not an OS or container isolation boundary.
+
+### Reproduce the small local rehearsal
+
+The local evidence folder `.factory/buildathon-evidence/rehearsal/` contains untouched synthetic Git bundles, tickets, and a secret-free CLI rehearsal profile. Copy that local folder separately if moving machines; do not copy the credentials with it. From the factory checkout:
+
+```sh
+REHEARSAL="$PWD/.factory/buildathon-evidence/rehearsal"
+SCRATCH="$(mktemp -d)"
+git clone --branch master "$REHEARSAL/calculator-baseline.bundle" "$SCRATCH/calculator"
+uv run --frozen factory doctor --config "$REHEARSAL/factory.rehearsal.yaml" --repo "$SCRATCH/calculator"
+uv run --frozen factory run --config "$REHEARSAL/factory.rehearsal.yaml" \
+  --repo "$SCRATCH/calculator" --ticket "$REHEARSAL/clamp-ticket.md" --no-dashboard
+```
+
+Use `slugify-ticket.md` for the other calculator case and the separate `todo-baseline.bundle` with `todo-ticket.md` for the Todo case. Do not put organizer code in this rehearsal. The profile deliberately omits the generated-application browser gate for this CLI rehearsal, so use a separate verified browser run for UI evidence. Linux launch instructions above are not proof that Linux was exercised.
