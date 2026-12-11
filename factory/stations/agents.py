@@ -10,7 +10,7 @@ validates … and asks for a repair if not".
 """
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -105,6 +105,13 @@ def run_role(
 
         engine = NativeEngine(client, factory)
         result = engine.run(job)
+        if last is not None:
+            prev = last.result
+            result = replace(result, steps=prev.steps + result.steps,
+                             tokens_in=prev.tokens_in + result.tokens_in,
+                             tokens_out=prev.tokens_out + result.tokens_out,
+                             cost_usd=prev.cost_usd + result.cost_usd,
+                             duration_s=prev.duration_s + result.duration_s)
         outcome = AgentOutcome(result=result, output=result.output, repairs=repairs)
         last = outcome
         if result.output is None or extra_validate is None:
@@ -113,8 +120,11 @@ def run_role(
         if not errors:
             return outcome
         if repairs >= MAX_STATION_REPAIRS:
-            outcome.output = None  # ran out of repairs: treat as invalid output
-            return outcome
+            # Do not report a successful native finish or an empty failure reason
+            # when the station's semantic check ultimately rejected the payload.
+            reason = f"station validation rejected {len(errors)} item(s) after {repairs} repairs"
+            return AgentOutcome(result=replace(result, status="invalid_output", output=None, error=reason),
+                                output=None, repairs=repairs)
         repairs += 1
         kickoff = KICKOFF
         previous = ""

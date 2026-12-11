@@ -91,6 +91,7 @@ def test_helper_leaves_non_strings_alone_and_types_strictly() -> None:
 def test_quote_repair_gets_previous_result_and_only_finish(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from factory.engines.base import AgentResult
     from factory.stations import agents
     from tests.e2e_helpers import make_config
 
@@ -108,7 +109,7 @@ def test_quote_repair_gets_previous_result_and_only_finish(tmp_path, monkeypatch
 
         def run(self, job):
             jobs.append(job)
-            return SimpleNamespace(output=next(outputs))
+            return AgentResult("done", next(outputs), tmp_path / "trace", 2, 10, 8, 0.1, 0.5, None)
 
     monkeypatch.setattr(agents, "NativeEngine", ScriptedEngine)
     outcome = agents.run_role(
@@ -120,6 +121,8 @@ def test_quote_repair_gets_previous_result_and_only_finish(tmp_path, monkeypatch
         extra_validate=lambda result: check_source_quotes(result.acceptance, TICKET),
     )
     assert outcome.output is good and outcome.repairs == 1
+    assert (outcome.result.steps, outcome.result.tokens_in, outcome.result.tokens_out) == (4, 20, 16)
+    assert outcome.result.cost_usd == pytest.approx(0.2)
     assert "read_file" in jobs[0].tools and jobs[1].tools == ["finish"]
     assert "not copied exactly" in jobs[1].user_prompt
     payload = jobs[1].user_prompt.split('<data source="previous-result">', 1)[1].split("</data>", 1)[0]
