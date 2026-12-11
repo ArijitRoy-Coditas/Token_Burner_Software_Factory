@@ -1,0 +1,42 @@
+# Isolated NVIDIA profile. Put FACTORY_NVIDIA_KEY in the private secrets file.
+# Verify account entitlement and competition approval before use with real data.
+# No Claude, paid endpoint, fallback, or remote Git integration is configured.
+team: token-burner
+home: ./.factory/nvidia
+providers:
+  nvidia:
+    type: openai
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: FACTORY_NVIDIA_KEY
+    requests_per_minute: 30
+    max_concurrent: 1
+models:
+  nemotron:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-lightning-30b-a3b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    price_in: 0
+    price_out: 0
+default:
+  model: nemotron
+  fallbacks: []
+  engine: native
+limits:
+  max_parallel_agents: 1
+  run_max_minutes: 30
+  run_max_tokens: 450000
+  agent_max_steps: 16
+  builder_max_steps: 24
+  task_max_builder_runs: 2
+  review_max_rounds: 2
+  final_gate_max_cycles: 2
+  command_timeout_seconds: 90
+status:
+  every_seconds: 180
+  post_to_github_issue: false
+github:
+  enabled: false
+cache:
+  enabled: false

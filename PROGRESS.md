@@ -290,8 +290,9 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - Tests: tests/test_reviewer.py (FakeLLM `e2e_review` rejection → repair → approve; fail-closed, skip, bounded
   feedback, hidden-test boundary).
 - Review rounds exhausted without an approving last review fail closed (replaces §12 approved-with-notes).
-- MapperOutput.commands accepts a bounded JSON-encoded object string, decoded once (live NVIDIA Nemotron
-  blocker, run 20261211-192959); tests/test_mapper_commands_string.py.
+- Live NVIDIA Nemotron blockers: shared `decode_json_field` (bounded, decoded once, SPEC §23.24) opted in for
+  MapperOutput.commands (run 20261211-192959) and AnalystOutput.acceptance / blocking_question "None" (run
+  20261211-194808); tests/test_mapper_commands_string.py, tests/test_analyst_json_fields.py.
 - Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
 
 ## Pending small items (do before or during M2)

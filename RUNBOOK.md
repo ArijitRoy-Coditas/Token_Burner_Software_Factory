@@ -63,3 +63,17 @@ uv run factory doctor --config factory.yaml --repo "$TARGET_REPO"
 ```
 
 Playwright system dependencies may require the machine administrator. Keep the organizer's target path and provider settings specific to the Linux host. This preparation run exercised macOS; there was no local Docker, Podman or Colima executable for an independent Linux run. A terminal failure needs a fresh run after the cause is fixed; use resume for a stopped or interrupted run.
+
+## NVIDIA profile used in rehearsals
+
+The checked-in `factory.nvidia.example.yaml` contains only the NVIDIA free catalog endpoint, the native tool protocol, and the name of the key variable. It has no paid fallback. Set `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` on the machine that runs the factory; keep the file private and do not paste the key into a ticket, Claude Code, Git, or screenshots. The NVIDIA endpoint was exercised with synthetic benchmark material, not with organizer or client code.
+
+Run the preflight from Linux before relying on it:
+
+```sh
+uv sync --frozen --extra dev
+uv run --frozen factory doctor --config factory.nvidia.example.yaml --repo "$TARGET_REPO"
+uv run --frozen factory run --config factory.nvidia.example.yaml --repo "$TARGET_REPO" --ticket ticket.md --no-dashboard
+```
+
+For the dashboard use the same config in another terminal. Only run an organizer-provided repository through the hosted endpoint if the organizer permits sending the relevant code and ticket content there. The local mode uses worktrees and scrubbed environments, not an OS or container isolation boundary.
