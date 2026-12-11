@@ -42,7 +42,7 @@ from factory.questions import STOP_NOW, escalation_question
 from factory.questions import ask as ask_question
 from factory.reporting.report import write_report
 from factory.reporting.summary import append_decision, write_summary
-from factory.runstore import RunStore, lock_run, read_model_or_none
+from factory.runstore import RunStore, atomic_write_json, lock_run, read_model_or_none
 from factory.sandbox.env import scrubbed_env
 from factory.stations import analyst as analyst_station
 from factory.stations import baseline as baseline_station
@@ -389,7 +389,7 @@ class Orchestrator:
         return None
 
     def _finalize(self) -> None:
-        self._update_final_tests()
+        self._final_check()
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
         self.state.current_task = None
@@ -400,17 +400,42 @@ class Orchestrator:
                       code_location=self.vcs.location(self.vcs.run_branch))
         self._write_report()
 
-    def _update_final_tests(self) -> None:
-        from factory.gates.runner import RunEnv, run_tests
+    def _final_check(self) -> None:
+        """Check the merged run branch before ``done`` (§11.7 step 2, §23.20):
+        ratchet build/lint/tests against the baseline and re-run every merged
+        task's own check. Records the suite counts; a failure fails the run."""
+        from factory.gates.final_gate import run_final_check
 
+        repo = self.store.repo_dir
+        limits = self.config.limits
         commands = self._commands()
-        renv = RunEnv(self.store.repo_dir, scrubbed_env(self.sandbox_home, caches=self.caches, workdir=self.store.repo_dir),
-                      self.config.limits.command_timeout_seconds, self.config.limits.tool_output_max_lines)
-        tests = run_tests(commands, renv)
+        if commands.new_project:  # the last task's runner/deps may not be in repo/ yet (§23.17)
+            commands = new_project_station.install_in_run_clone(
+                repo, commands, install_env=scrubbed_env(self.sandbox_home, caches=self.caches),
+                timeout=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
+                events=self.events,
+            )
+        merged = [(ts.id, self._plan_tasks[ts.id].check) for ts in self.state.tasks
+                  if ts.status == "merged" and ts.id in self._plan_tasks]
+        result, tests = run_final_check(
+            repo, commands, self._baseline(),
+            scrubbed_env(self.sandbox_home, caches=self.caches, workdir=repo), merged,
+            timeout_s=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
+        )
         if tests.parsed:
             self.state.tests.passing = len(tests.passing)
             self.state.tests.total = len(tests.all_ids)
         self._save()
+        n = 1
+        while self.store.final_gate_json(n).exists():
+            n += 1
+        atomic_write_json(self.store.final_gate_json(n), result)
+        failed = [c.name for c in result.checks if not c.passed]
+        self.events.emit("gate_result", station=self.state.station,
+                         detail={"final": True, "passed": result.passed, "failed": failed})
+        if not result.passed:
+            raise RunFailed("final check on the merged run branch failed ("
+                            + ", ".join(failed) + "): " + result.feedback_for_builder[:1000])
 
     # --- blocking question (§16) -------------------------------------------
 

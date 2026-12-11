@@ -125,7 +125,7 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
 
     def finish() -> GateResult:
         passed = all(c.passed for c in checks)
-        feedback = "" if passed else _feedback(checks)
+        feedback = "" if passed else gate_feedback(checks)
         result = GateResult(
             passed=passed, checks=checks,
             dependencies_installed=list(ctx.dependencies_installed),
@@ -178,8 +178,8 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
 
     # 5. the suite's row (informational) + 6. ratchet (authoritative for test regressions).
     if tests.ran:
-        checks.append(_tests_check(ctx.baseline, tests))
-        checks.append(_ratchet_check(ctx, renv, tests))
+        checks.append(tests_check(ctx.baseline, tests))
+        checks.append(ratchet_check(ctx.baseline, ctx.commands, renv, tests))
 
     # 7. secrets (changed files only).
     checks.append(check_secrets(ctx.workdir, ctx.base, ctx.env))
@@ -195,14 +195,19 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
 
 def _task_check(ctx: GateContext, renv: RunEnv, build: CmdOutcome, lint: LintOutcome,
                 tests: TestOutcome) -> GateCheck | None:
-    """The task's own ``check`` (§11.1). ``test_single`` is run here. ``build``,
-    ``lint`` and ``test`` are judged by their own ratcheted steps, so they add a
-    row only when they checked nothing: a check whose command is not set, or a
-    ``test`` suite that executed no test. Without this a task passed the gate
-    (and was merged) with zero checks run (§23.19)."""
-    check = ctx.task_check
-    if not check:
+    if not ctx.task_check:
         return None
+    return check_task(ctx.task_check, ctx.commands, renv, build, lint, tests, new_project=ctx.new_project)
+
+
+def check_task(check: str, commands: Commands, renv: RunEnv, build: CmdOutcome, lint: LintOutcome,
+               tests: TestOutcome, *, new_project: bool = False) -> GateCheck | None:
+    """A task's own ``check`` (§11.1), also re-run by the final check on the
+    merged tree (§23.20). ``test_single`` is run here. ``build``, ``lint`` and
+    ``test`` are judged by their own ratcheted steps, so they add a row only when
+    they checked nothing: a check whose command is not set, or a ``test`` suite
+    that executed no test. Without this a task passed the gate (and was merged)
+    with zero checks run (§23.19)."""
     if check in ("build", "lint"):
         outcome = build if check == "build" else lint
         if outcome.ran:
@@ -210,13 +215,13 @@ def _task_check(ctx: GateContext, renv: RunEnv, build: CmdOutcome, lint: LintOut
         return _unchecked(f"The task's check is `{check}`, but commands.json has no {check} command, "
                           "so nothing checked this task.")
     if check == "test":
-        problem = _empty_suite_problem(ctx, tests)
+        problem = _empty_suite_problem(commands, tests, new_project)
         return None if problem is None else _unchecked(problem)
     if not check.startswith("test_single:"):
         return None
     arg = check.split(":", 1)[1]
     start = time.monotonic()
-    passed = run_test_single(ctx.commands, renv, arg)
+    passed = run_test_single(commands, renv, arg)
     return GateCheck(
         name="task_check", passed=passed, duration_s=round(time.monotonic() - start, 3),
         output_tail=None if passed else f"the task's check did not pass: {check}",
@@ -227,11 +232,11 @@ _NEW_PROJECT_TEST_HINT = (" Add a test for this task and declare the test runner
                           "for Python, or jest/vitest in package.json) so the factory can run it.")
 
 
-def _empty_suite_problem(ctx: GateContext, tests: TestOutcome) -> str | None:
+def _empty_suite_problem(commands: Commands, tests: TestOutcome, new_project: bool) -> str | None:
     """Why a ``test`` check checked nothing, or None when it ran tests (or timed
     out, which the ``tests`` row already fails). The ``generic`` runner has no
     per-test results, so only a missing command is detectable there (§11.2)."""
-    hint = _NEW_PROJECT_TEST_HINT if ctx.new_project else ""
+    hint = _NEW_PROJECT_TEST_HINT if new_project else ""
     if not tests.ran:
         return "The task's check is `test`, but no test command is set, so nothing checked this task." + hint
     if tests.timed_out:
@@ -241,8 +246,8 @@ def _empty_suite_problem(ctx: GateContext, tests: TestOutcome) -> str | None:
             return None
         return ("The task's check is `test`, but the test suite executed no tests "
                 f"(0 passed, 0 failed, {len(tests.skipped)} skipped), so nothing checked this task." + hint)
-    if ctx.commands.runner != "generic":
-        return (f"The task's check is `test`, but the {ctx.commands.runner} test command produced no test "
+    if commands.runner != "generic":
+        return (f"The task's check is `test`, but the {commands.runner} test command produced no test "
                 f"results (exit code {tests.exit_code}), so nothing checked this task.")
     return None
 
@@ -251,7 +256,7 @@ def _unchecked(message: str) -> GateCheck:
     return GateCheck(name="task_check", passed=False, output_tail=message)
 
 
-def _tests_check(baseline: Baseline, tests: TestOutcome) -> GateCheck:
+def tests_check(baseline: Baseline, tests: TestOutcome) -> GateCheck:
     """Raw suite result. Informational: the ratchet (not this) decides on test
     regressions, so a flaky test re-run there is not pre-empted here. ``passed``
     is False only when the suite could not produce results (timeout)."""
@@ -266,9 +271,9 @@ def _tests_check(baseline: Baseline, tests: TestOutcome) -> GateCheck:
     )
 
 
-def _ratchet_check(ctx: GateContext, renv: RunEnv, tests: TestOutcome) -> GateCheck:
+def ratchet_check(baseline: Baseline, commands: Commands, renv: RunEnv, tests: TestOutcome) -> GateCheck:
     tr: TestRatchet = test_ratchet(
-        ctx.baseline, tests, lambda arg: run_test_single(ctx.commands, renv, arg)
+        baseline, tests, lambda arg: run_test_single(commands, renv, arg)
     )
     return GateCheck(
         name="ratchet", passed=tr.passed, lost=tr.lost, newly_failing=tr.new_failing,
@@ -286,7 +291,7 @@ def _findings_text(findings: list[Finding]) -> str:
     )
 
 
-def _feedback(checks: list[GateCheck]) -> str:
+def gate_feedback(checks: list[GateCheck]) -> str:
     """Concise, exact errors for the builder's next run (§6.8)."""
     parts: list[str] = []
     for c in checks:

@@ -13,6 +13,8 @@ same runner table (§11.6) and installs the dependencies:
   ``baseline.json`` was recorded at an older run-branch commit, detect, install,
   rewrite ``commands.json`` and record the baseline again, so later tasks get the
   ``run`` tool and the ratchet protects the tests earlier tasks added.
+- **in the run clone, before the final check** (:func:`install_in_run_clone`):
+  detect and install only; the baseline stays as recorded (§23.20).
 
 Only runs with ``commands.new_project`` use this; other runs keep the Mapper's
 commands unchanged.
@@ -120,6 +122,21 @@ def _tests_added(worktree: Path, base: str, env: Mapping[str, str]) -> bool:
                for c in name_status(worktree, base, env))
 
 
+def install_in_run_clone(repo: Path, commands: Commands, *, install_env: Mapping[str, str], timeout: float,
+                         max_lines: int, events: EventWriter | None = None) -> Commands:
+    """Re-detect the commands in the run clone and install its dependencies
+    there (plain specs only). Used before each later task and by the final check,
+    which must not re-record the baseline (that would make its ratchet vacuous)."""
+    updated = detect_commands(repo, commands)
+    if validate_commands(updated):
+        updated = commands
+    if updated.install and not unsafe_specs(repo):
+        result = install_dependencies(repo, list(updated.install), install_env, timeout, max_lines)
+        if events is not None:
+            events.emit("dependency", station="build", detail={**result.event_detail(), "new_project": True})
+    return updated
+
+
 def refresh_run(repo: Path, commands: Commands, baseline: Baseline, *, commands_path: Path,
                 baseline_path: Path, install_env: Mapping[str, str], test_env_for, git_env: Mapping[str, str],
                 timeout: float, max_lines: int, events: EventWriter | None = None) -> tuple[Commands, Baseline]:
@@ -129,13 +146,8 @@ def refresh_run(repo: Path, commands: Commands, baseline: Baseline, *, commands_
     head = run_git(repo, ["rev-parse", "HEAD"], git_env).stdout.strip()
     if not head or baseline.head == head:
         return commands, baseline
-    updated = detect_commands(repo, commands)
-    if validate_commands(updated):
-        updated = commands
-    if updated.install and not unsafe_specs(repo):
-        result = install_dependencies(repo, list(updated.install), install_env, timeout, max_lines)
-        if events is not None:
-            events.emit("dependency", station="build", detail={**result.event_detail(), "new_project": True})
+    updated = install_in_run_clone(repo, commands, install_env=install_env, timeout=timeout,
+                                   max_lines=max_lines, events=events)
     fresh = record_baseline(updated, RunEnv(repo, test_env_for(repo), timeout, max_lines))
     fresh = fresh.model_copy(update={"head": head})
     atomic_write_json(commands_path, updated)

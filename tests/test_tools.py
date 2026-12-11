@@ -1,5 +1,6 @@
 """fs/search tools, the request_dependency stub, and the §8.4 permission matrix."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -70,16 +71,22 @@ def test_read_only_role_cannot_write(tmp_path: Path) -> None:
 # --- search ----------------------------------------------------------------
 
 
+def search_ctx(tmp_path: Path) -> ToolContext:
+    """A builder context with this machine's PATH: ``rg`` lives wherever it was
+    installed (e.g. /opt/homebrew/bin), not necessarily in /usr/bin or /bin."""
+    return ToolContext(job=make_job("builder", tmp_path), env={"PATH": os.environ.get("PATH", os.defpath)})
+
+
 def test_search_finds_matches(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("def hello():\n    return 1\n")
     (tmp_path / "b.py").write_text("x = 2\n")
-    out = search(ctx_for("builder", tmp_path), {"pattern": "hello"})
+    out = search(search_ctx(tmp_path), {"pattern": "hello"})
     assert "a.py" in out and "hello" in out and "b.py" not in out
 
 
 def test_search_no_matches(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("x = 1\n")
-    assert search(ctx_for("builder", tmp_path), {"pattern": "zzz_absent"}) == "no matches"
+    assert search(search_ctx(tmp_path), {"pattern": "zzz_absent"}) == "no matches"
 
 
 def test_search_never_returns_secret_file_contents(tmp_path: Path) -> None:
@@ -91,7 +98,7 @@ def test_search_never_returns_secret_file_contents(tmp_path: Path) -> None:
     (tmp_path / "server.pem").write_text(f"API_KEY = {secret}\n")
     (tmp_path / "id_rsa").write_text(f"password = {secret}\n")
     (tmp_path / ".npmrc").write_text(f"//registry/:_authToken={secret}\n")
-    out = search(ctx_for("builder", tmp_path), {"pattern": secret})
+    out = search(search_ctx(tmp_path), {"pattern": secret})
     assert "app.py" in out  # ordinary source still searched
     for leaked in (".env", "secrets.env", "server.pem", "id_rsa", ".npmrc"):
         assert leaked not in out, f"search leaked secret file {leaked}"
@@ -101,7 +108,7 @@ def test_search_secret_exclusion_survives_a_caller_glob(tmp_path: Path) -> None:
     # A caller glob that would re-admit a secret file must not override the exclusion.
     secret = "supersecret12345"
     (tmp_path / "server.pem").write_text(f"API_KEY = {secret}\n")
-    out = search(ctx_for("builder", tmp_path), {"pattern": secret, "glob": "*.pem"})
+    out = search(search_ctx(tmp_path), {"pattern": secret, "glob": "*.pem"})
     assert "server.pem" not in out
 
 

@@ -1,0 +1,34 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T1",
+            "title": "Fix subtract",
+            "kind": "feature",
+            "description": "subtract(a, b) in calc.py returns a + b. Make it return a - b so test_subtract passes.",
+            "files_hint": ["calc.py"],
+            "depends_on": [],
+            "covers": ["AC-1"],
+            "check": "test_single:test_calc.py::test_subtract",
+            "parallel_safe": false
+          },
+          {
+            "id": "T2",
+            "title": "Tidy calc",
+            "kind": "feature",
+            "description": "Add a module docstring to calc.py. Do not change behaviour.",
+            "files_hint": ["calc.py"],
+            "depends_on": ["T1"],
+            "covers": [],
+            "check": "test",
+            "parallel_safe": false
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 50}
+}

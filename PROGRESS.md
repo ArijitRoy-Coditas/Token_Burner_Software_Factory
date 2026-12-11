@@ -176,8 +176,14 @@
     secrets only, T1 merged, run done.
   - gates/task_gate.py: failing `task_check` row + builder feedback when nothing was checked; new-project hint.
   - Not fixed (noted in §23.19): `test_single` on go with no matching test exits 0; `pytest.importorskip` in a new test.
-  - Tests: tests/test_gate_task_check.py (8) + fixture scenario tests/fixtures/fake/e2e_empty. 889 passed, 3 failed
-    (`test_tools.py` search tests: rg not found on the sandbox PATH; they fail the same without this change).
+  - Tests: tests/test_gate_task_check.py (8) + fixture scenario tests/fixtures/fake/e2e_empty.
+- Merged run branch checked before `done` (SPEC §11.7, §23.20) — same branch, NOT yet committed
+  - Found: `_finalize` only recorded test counts; a later task could undo an earlier task's fix of a red-baseline
+    test and the run still ended `done` (FakeLLM `e2e_final`).
+  - gates/final_gate.py: ratchet build/lint/tests on repo/ + re-run every merged task's check → final_gate-<n>.json;
+    failure → run `failed`. New projects re-detect/install in repo/ without re-recording the baseline.
+  - test_tools.py search tests use the machine's PATH (rg in /opt/homebrew/bin was "not installed").
+  - Tests: tests/test_final_gate.py (7) + tests/fixtures/fake/e2e_final.
 
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.

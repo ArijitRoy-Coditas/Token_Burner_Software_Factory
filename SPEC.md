@@ -888,7 +888,7 @@ These commands are written into `commands.json.test` by the adapter (the Mapper 
 ### 11.7 Final gate (FR-10)
 
 1. Create `gate/` worktree at the run branch HEAD.
-2. Run build, full tests, ratchet against baseline.
+2. Run build, full tests, ratchet against baseline, and re-run every merged task's own `check` (§23.20).
 3. Copy hidden test files to their `target_path`s; run them (with `test_single` per file, or the full `test` command if the runner needs it); map results to AC ids via the manifest.
 4. Run UI checks.
 5. Run secrets scan and active standards checks on the whole run diff (`base..HEAD`).
@@ -1437,3 +1437,12 @@ The first real run failed in the Mapper: the model called `list_files` with `dep
 - **Fix (`gates/task_gate._task_check`):** a failing `task_check` row with feedback ("… so nothing checked this task") when the check's command is not set, when a `test` suite executed no test (skipped tests do not count), or when a non-generic runner produced no readable results. In a new project the feedback says to add a test and declare pytest/jest/vitest. The full suite now runs before the task's check is judged; the row order in `gate.json` is unchanged. The `generic` runner has no per-test counts, so only a missing command is caught there (§11.2 weak ratchet).
 - **Not changed:** `test_single` is still judged by exit code only (pytest exits 5 when nothing is collected, jest/vitest/maven/gradle fail on no match by default, but `go test -run <no match>` exits 0); a new test file that skips itself with `pytest.importorskip(...)` is not a skip marker for integrity, and the ratchet ignores added tests that were skipped.
 - **Tests:** `tests/test_gate_task_check.py` (8): real-gate cases for each unchecked check, the new-project hint, two passing controls, and the FakeLLM `e2e_empty` run (T1 `failed`, nothing merged).
+
+### 23.20 The merged run branch is checked before `done`
+
+- **Bug:** `Orchestrator._finalize` ran the suite on `repo/` only to record `state.tests` counts, then always advanced to `done`. Each task gate is ratcheted against the run baseline, so a later task could undo an earlier task's fix of a test that was red at baseline: the ratchet allows it (not baseline-passing, not added), and the earlier task's own check was never run again. Reproduced with FakeLLM (`e2e_final`): T1 fixed `test_subtract` (check `test_single:test_calc.py::test_subtract`), T2 put the bug back with check `test`; both merged and the run ended `done` with 1 of 2 tests passing.
+- **Fix:** `gates/final_gate.run_final_check` (§11.7 step 2, ahead of M5) on the merged `repo/`: build and lint ratchets, the suite's `tests` row and test ratchet against `baseline.json` (red-baseline tests may stay red; baseline-passing and run-added tests must pass), and every merged task's `check` via `task_gate.check_task` (unset command or 0 executed tests fails as in §23.19; `test_single` must pass). Rows are prefixed with the task id. The result is written to `final_gate-<n>.json` and a `gate_result` event with `final: true`; on failure the orchestrator raises `RunFailed`, so the run ends `failed` with the reason and a summary (no fixer until M5). Counts are still recorded.
+- **New projects:** `commands.json` can lag behind the last task, so the final check re-detects and installs in `repo/` (`new_project.install_in_run_clone`, also used by `refresh_run`) but does not re-record the baseline, which would make the ratchet vacuous.
+- **Deviation from §11.7 step 1:** runs in `repo/` (as the old count did), not a separate `gate/` worktree; hidden tests, UI checks, secrets/standards over the whole diff and the fixer remain M5.
+- **`task_gate`:** `check_task`, `tests_check`, `ratchet_check` and `gate_feedback` are now public so the final check uses the same rules.
+- **Tests:** `tests/test_final_gate.py` (7): red baseline may stay red, a lost baseline test fails, a run-added failing test fails, a merged task's check is re-run, unrunnable merged checks fail, the `e2e_final` run ends `failed` with `final_gate-1.json`, and the happy `e2e` run passes it. `tests/test_tools.py` search tests now use the machine's PATH (ripgrep may not be in `/usr/bin:/bin`; the glob-exclusion test was passing vacuously on the "rg is not installed" error).
