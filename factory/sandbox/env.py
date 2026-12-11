@@ -30,6 +30,10 @@ CACHE_DIRS = {
 }
 # Keep virtualenvs in the project (``.venv``) so they can be linked into worktrees.
 IN_PROJECT_VENVS = {"POETRY_VIRTUALENVS_IN_PROJECT": "true", "PIPENV_VENV_IN_PROJECT": "1"}
+# Always set. PYTHONDONTWRITEBYTECODE: a gate's .pyc left in a worktree is trusted
+# by Python on a whole-second mtime + size check, so a quick same-size edit would
+# be tested as stale code; it would also be committed by commit-before-gate.
+FIXED_VARS = {"TERM": "dumb", "CI": "true", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def cache_env(caches: Path) -> dict[str, str]:
@@ -75,7 +79,7 @@ def scrubbed_env(
     source = os.environ if source is None else source
     Path(sandbox_home).mkdir(parents=True, exist_ok=True)
     env = {name: source[name] for name in PASS_THROUGH + PASS_IF_SET if source.get(name)}
-    env.update({"HOME": str(sandbox_home), "TERM": "dumb", "CI": "true"})
+    env.update({"HOME": str(sandbox_home), **FIXED_VARS})
     if caches is not None:
         env.update(cache_env(caches))
     if workdir is not None:

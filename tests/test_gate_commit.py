@@ -8,15 +8,19 @@ at baseline) and run the actual gate, proving:
 - an untracked new file and a deleted test file are committed before checking,
   and the integrity gate catches the deletion;
 - an untracked *failing* test the builder wrote is seen by the test ratchet;
-- a repo that is already red at baseline can still pass the gate.
+- a repo that is already red at baseline can still pass the gate;
+- generated files (bytecode, pytest cache, linked dependency dirs) are never
+  committed, even when the repo's .gitignore doesn't list them.
 """
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from factory.gates.integrity import run_git
 from factory.gates.runner import RunEnv, record_baseline, write_test_commands
-from factory.gates.task_gate import GateContext, run_task_gate
+from factory.gates.task_gate import GateContext, commit_worktree, run_task_gate
 from factory.models import Commands
 from factory.sandbox.env import scrubbed_env
 from tests import gitfix
@@ -108,3 +112,29 @@ def test_red_at_baseline_repo_can_still_pass_the_gate(tmp_path: Path) -> None:
 
     assert result.passed, result.feedback_for_builder
     assert {c.name for c in result.checks} >= {"integrity", "ratchet", "secrets"}
+
+
+def test_commit_leaves_out_generated_files_without_a_gitignore(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = gitfix.init_repo(repo, {"calc.py": "def add(a, b):\n    return a + b\n"})  # no .gitignore
+    env = scrubbed_env(tmp_path / "home")
+
+    # The sandbox env stops Python writing bytecode at all.
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    subprocess.run([sys.executable, "-c", "import calc"], cwd=repo, env=env, check=True)
+    assert not (repo / "__pycache__").exists()
+
+    # Anything generated anyway (another tool, an older run) is still left out.
+    gitfix.write(repo, {
+        "__pycache__/calc.cpython-312.pyc": "x", "pkg/stray.pyc": "x",
+        ".pytest_cache/v/cache/lastfailed": "{}", ".factory/junit.xml": "<x/>",
+        ".venv/bin/python": "x", "node_modules/zod/index.js": "x",
+        "sub.py": "def sub(a, b):\n    return a - b\n",
+    })
+    shared = tmp_path / "shared_node_modules"
+    shared.mkdir()
+    (repo / "pkg" / "node_modules").symlink_to(shared)  # a linked dependency dir (§10.5)
+
+    commit_worktree(repo, "builder(T1): Add sub [run 1]", env)
+    committed = gitfix.git(repo, "diff", "--name-only", f"{base}..HEAD").stdout.split()
+    assert committed == ["sub.py"]

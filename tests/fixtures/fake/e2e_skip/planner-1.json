@@ -1,0 +1,62 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T1",
+            "title": "Prepare calculator module",
+            "kind": "feature",
+            "description": "Tidy calc.py before subtract is added.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          },
+          {
+            "id": "T2",
+            "title": "Document subtract",
+            "kind": "feature",
+            "description": "Add a docstring to subtract in calc.py.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [
+              "T1"
+            ],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          },
+          {
+            "id": "T3",
+            "title": "Add subtract function",
+            "kind": "feature",
+            "description": "Add subtract(a, b) returning a - b to calc.py.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 150,
+    "completion_tokens": 40
+  }
+}

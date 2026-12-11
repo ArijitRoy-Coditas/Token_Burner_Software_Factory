@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from factory.gates import integrity as integrity_mod
-from factory.gates.integrity import run_git
+from factory.gates.integrity import run_git, run_git_checked
 from factory.gates.ratchet import TestRatchet, build_passes, lint_passes, test_ratchet
 from factory.gates.runner import (
     RunEnv,
@@ -66,18 +66,31 @@ class GateContext:
 
 def commit_worktree(workdir: Path, message: str, env: Mapping[str, str]) -> str | None:
     """``git add -A`` then commit. Returns the new commit sha, or None when there
-    was nothing to commit. Factory-generated ``.factory/`` output is never committed."""
+    was nothing to commit. Factory-generated ``.factory/`` output is never committed.
+    Raises :class:`~factory.gates.integrity.GitError` if staging or committing fails."""
     _exclude_factory_dir(workdir, env)
-    run_git(workdir, ["add", "-A"], env)
+    run_git_checked(workdir, ["add", "-A"], env)
     staged = run_git(workdir, ["diff", "--cached", "--quiet"], env)
     if staged.returncode == 0:
         return None  # nothing staged
-    run_git(workdir, [*GIT_USER, "commit", "-m", message], env)
-    head = run_git(workdir, ["rev-parse", "HEAD"], env)
+    # A failed commit must never let the gate check a stale HEAD (it would see an
+    # empty or partial diff while the tests run on the uncommitted files).
+    run_git_checked(workdir, [*GIT_USER, "commit", "--no-verify", "-q", "-m", message], env)
+    head = run_git_checked(workdir, ["rev-parse", "HEAD"], env)
     return head.stdout.strip() or None
 
 
+# Never committed by commit-before-gate, even if the target repo's .gitignore
+# misses them: factory output, Python/pytest caches, and the dependency dirs.
+# ``node_modules``/``.venv`` have no trailing slash so the symlinks the factory
+# puts in every worktree (§10.5) match too. info/exclude affects only untracked
+# files, so a repo that tracks one of these keeps tracking it.
+GENERATED_EXCLUDES = (".factory/", "__pycache__/", ".pytest_cache/", "*.pyc", "node_modules", ".venv")
+
+
 def _exclude_factory_dir(workdir: Path, env: Mapping[str, str]) -> None:
+    """Add :data:`GENERATED_EXCLUDES` to the repo's ``info/exclude`` (shared by
+    every worktree of the clone; idempotent)."""
     proc = run_git(workdir, ["rev-parse", "--git-path", "info/exclude"], env)
     rel = proc.stdout.strip()
     if not rel:
@@ -85,10 +98,12 @@ def _exclude_factory_dir(workdir: Path, env: Mapping[str, str]) -> None:
     exclude = Path(workdir) / rel if not Path(rel).is_absolute() else Path(rel)
     try:
         existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-        if ".factory/" not in existing:
+        present = {line.strip() for line in existing.splitlines()}
+        missing = [p for p in GENERATED_EXCLUDES if p not in present]
+        if missing:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             with open(exclude, "a", encoding="utf-8") as f:
-                f.write(("" if existing.endswith("\n") or not existing else "\n") + ".factory/\n")
+                f.write(("" if existing.endswith("\n") or not existing else "\n") + "\n".join(missing) + "\n")
     except OSError:
         pass
 

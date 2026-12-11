@@ -37,6 +37,17 @@ def _not_implemented(command: str) -> NoReturn:
     raise typer.Exit(EXIT_FAILURES)
 
 
+def _load(config: Path):
+    """Load factory.yaml, printing every error and exiting 2 on failure."""
+    try:
+        return load_config(config)
+    except ConfigError as exc:
+        console.print(f"[red]{escape(str(config))}: {len(exc.errors)} problem(s)[/red]")
+        for error in exc.errors:
+            console.print(f"  - {escape(error)}")
+        raise typer.Exit(EXIT_CONFIG)
+
+
 @app.command()
 def doctor(
     repo: Annotated[Path | None, typer.Option(help="Target repo for the smoke check.")] = None,
@@ -91,7 +102,41 @@ def run(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Full run (--ticket FILE --repo PATH), or --resume RUN_ID."""
-    _not_implemented("run")
+    from factory.orchestrator import Orchestrator
+
+    cfg = _load(config)
+    with LLMClient(cfg) as client:
+        if resume:
+            orch = Orchestrator.resume(cfg, client, resume, skip_doctor=skip_doctor)
+        else:
+            if ticket is None or repo is None:
+                console.print("[red]run needs --ticket FILE and --repo PATH (or --resume RUN_ID).[/red]")
+                raise typer.Exit(EXIT_CONFIG)
+            orch = Orchestrator.start(cfg, client, ticket_path=ticket, repo_source=repo, skip_doctor=skip_doctor)
+        console.print(f"run id: [bold]{orch.store.run_id}[/bold]")
+        outcome = orch.run()
+    _report_run(orch, outcome)
+
+
+def _report_run(orch: "object", outcome: str) -> None:
+    from factory.orchestrator import Orchestrator
+
+    assert isinstance(orch, Orchestrator)
+    store = orch.store
+    console.print(f"summary: {escape(str(store.summary_md))}")
+    console.print(f"resume with: factory run --resume {store.run_id}")
+    if outcome == "stopped":
+        console.print("[yellow]stopped by operator (resumable).[/yellow]")
+        raise typer.Exit(EXIT_STOPPED)
+    if outcome == "failed":
+        console.print("[red]run failed.[/red]")
+        raise typer.Exit(EXIT_FAILURES)
+    failed = [t for t in orch.state.tasks if t.status in ("failed", "skipped")]
+    if failed:
+        console.print(f"[yellow]done with {len(failed)} failed/skipped task(s).[/yellow]")
+        raise typer.Exit(EXIT_FAILURES)
+    console.print("[green]done.[/green]")
+    raise typer.Exit(EXIT_OK)
 
 
 @app.command()
@@ -102,7 +147,13 @@ def answer(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Answer an open question."""
-    _not_implemented("answer")
+    from factory.questions import record_operator_answer
+    from factory.runstore import RunStore
+
+    cfg = _load(config)
+    store = RunStore.open(cfg.home_path(), run_id)
+    record_operator_answer(store, qid, text)
+    console.print(f"[green]recorded answer to {escape(qid)}[/green]")
 
 
 @app.command()
@@ -110,8 +161,13 @@ def stop(
     run_id: Annotated[str, typer.Argument()],
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
-    """Graceful stop."""
-    _not_implemented("stop")
+    """Graceful stop: the orchestrator finishes the current job and stops."""
+    from factory.runstore import RunStore
+
+    cfg = _load(config)
+    store = RunStore.open(cfg.home_path(), run_id)
+    Path(store.stop_file).write_text("stop\n", encoding="utf-8")
+    console.print(f"[yellow]STOP written for {escape(run_id)}; it will stop after the current job.[/yellow]")
 
 
 @app.command()

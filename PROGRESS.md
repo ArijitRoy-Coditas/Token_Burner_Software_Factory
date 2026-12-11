@@ -27,6 +27,68 @@
     test_gate_commit.py (real pytest mini-repos, green + red-at-baseline), test_runner_parse.py (jest/vitest/maven/go
     fixture parsing). All 549 pass (`uv run pytest`), no network / no model APIs.
 
+- M4 thin slice end to end (first working factory) — NOT yet committed/tagged (calling script tags)
+  - prompts/*.md for mapper, analyst, planner, builder (verbatim from ROLE_PROMPTS.md).
+  - vcs/base.py (VCS protocol + ChecksResult), vcs/local.py (LocalVCS: git clone --local + run branch, no-op push/PR/CI).
+  - budgets.py (§10.6: run tokens + minutes, 80% warn / 100% stop).
+  - questions.py (§16: ask → poll answers.jsonl → default-on-timeout; CLI `answer` writes answers.jsonl).
+  - reporting/summary.py (decisions.md append-only, summary.md §6.13, per-role cost from events).
+  - stations/agents.py (shared run_role: render prompt, run NativeEngine with a per-job ToolContext, station-level
+    repair loop for source_quote §6.3 / validate_plan §6.5).
+  - stations/intake.py, mapper.py, baseline.py, analyst.py, planner.py, builder.py (+dependencies.py), integrate.py.
+  - orchestrator.py: §5.3 state machine, single state writer, resume (skip stations whose outputs validate;
+    running→pending, approved→merge next), STOP handling, budget/stuck_on, phase_change events.
+  - cli.py: `run` (--ticket/--repo or --resume), `answer`, `stop` wired.
+  - Decisions beyond SPEC recorded in SPEC.md §23.6 (scope, task-branch naming fix, resume-keeps-phase,
+    inputs.json sidecar, station-level repairs, Mapper danger check, request_dependency handler, LocalVCS).
+  - Tests: test_e2e_fake.py (full run on a pytest fixture repo with FakeLLM, ~2 s, real gates/worktrees/merge),
+    test_resume.py (stop before building → resume to done without redoing stations), test_m4_units.py
+    (budgets, questions, LocalVCS, summary, helpers). All 565 pass (`uv run pytest`), no network / no model APIs.
+  - Fresh-eyes review fixed B1–B5 and added the B6 tests (see "M4 fresh-eyes review" below); 629 pass.
+
+## M4 fresh-eyes review (second session)
+Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
+Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in
+SPEC §23.6 "M4 review fixes") and added the missing tests:
+- **B1 station errors crashed the run.** `Orchestrator.run` caught only `RunFailed`; `MapperError` (the designed
+  "dangerous commands.json fails the run" path), `MergeError`, `LocalError`, git timeouts escaped as a traceback with
+  no `failed` phase or summary. Now any `Exception` ends the run `failed` with an `error` event, decisions line and
+  summary; a kill (`KeyboardInterrupt`) stays resumable.
+- **B2 merge was not idempotent.** A kill between the squash commit and the state save left the task `approved`;
+  resume squashed again, staged nothing and raised `MergeError` on every resume. `merge_task` now finds this run's
+  existing `<id>: <title>` factory commit (excluding source history) and returns it, and cleans `repo/` before
+  squashing (half-done squash, untracked build leftovers).
+- **B3 git hooks ran and commit failures were ignored.** husky (`npm ci` → `prepare`) sets `core.hooksPath` in the
+  clone, shared by worktrees; a failing pre-commit hook silently skipped the gate commit, so integrity checked a stale
+  HEAD while tests ran on uncommitted files. `run_git` now always passes `-c core.hooksPath=/dev/null`, commits use
+  `--no-verify`, and `commit_worktree` raises `GitError` on a failed add/commit.
+- **B4 safety hole in `request_dependency`.** `name`/`version` went straight to `npm install`/`pip install`, so
+  `--registry=…`, `git+https://…`, `file:…`, `npm:alias`, `-r file` could fetch and run arbitrary install scripts
+  outside the named-command policy. Code now accepts only plain registry names and versions, and Python installs
+  only into the project `.venv` (refused otherwise — never the system Python).
+- **B5 budgets reset on resume.** `Budget` started at 0 tokens and the in-progress task's `builder_runs` was reset,
+  so resuming bypassed `run_max_tokens`/`task_max_builder_runs` and overwrote `run-1/` files. Budget is now seeded
+  from `state.tokens`; `build_task(prior_runs=…)` continues counting and numbering.
+- **B6 tests added.** `test_resume.py` (kill after a builder step; resume never exceeds the run limit; kill after the
+  merge commit), `test_e2e_flows.py` (gate fail → retry with feedback; exhausted task → failed + dependent skipped +
+  independent merged; two tasks → one commit each; dangerous commands.json → failed + summary), `test_integrate.py`,
+  `test_dependencies.py`. Found while writing them: the retry scenario's squash merge failed because run 2 committed
+  `__pycache__/` (created by run 1's gate) which `repo/` also had untracked from the baseline — fixed by the B2
+  cleanup.
+- 565 → 628 passed (`uv run pytest -q`), no network / no model APIs.
+- **Not fixed (minor, from the review list):** budget exhaustion doesn't stop mapper/analyst/planner and marks
+  remaining tasks `failed`; station-repair attempts' tokens are not accounted; the analyst blocking-question answer is
+  never applied (and `max_questions`, question/answer events not done); STOP only checked between tasks; gate commit
+  message says `[run after build]` not `[run <n>]`; a failed task's branch is deleted; a no-change builder run can't
+  re-trigger the gate; a requested dependency is lost after merge (repo/ is not re-installed); `stuck_on` "last
+  builder run" never shows; `spec_excerpt` drops the Goal body; Mapper rules-file read follows symlinks; summary.md /
+  repo_map Baseline / inputs.json writes are not atomic; all prompt inputs go in the system prompt.
+- **Follow-up (same session):** `git add -A` in commit-before-gate committed test/build artifacts
+  (`__pycache__/`, `.pytest_cache/`) when the target repo's `.gitignore` missed them, and a gate's leftover `.pyc`
+  could be tested as stale bytecode after a same-size edit within a second. Fixed: the scrubbed env sets
+  `PYTHONDONTWRITEBYTECODE=1`, and the gate commit always excludes `__pycache__/`, `.pytest_cache/`, `*.pyc`,
+  `node_modules`, `.venv` (SPEC §10.3, §11.6, §23.6). Test: `test_gate_commit.py`. 628 → 629 passed.
+
 ## M2 fresh-eyes review (second session)
 Reviewed the uncommitted M2 work against BUILD_PLAN M2 and SPEC §8.1–8.4, §10.1–10.3a, §21.
 Verdict: faithful to SPEC. Permission matrix (§8.4), path policy (§10.1), command
@@ -75,13 +137,30 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - [x] Rate limiter: add tokens_per_minute per provider (Groq free = 8K TPM). Done: TokenWindow in llm/ratelimit.py (SPEC §7, §9.1, §23.3).
 
 ## Next
-- M4 thin slice end to end (first working factory). The M3 wiring points M4 must use:
-  - the baseline station calls `gates/runner.record_baseline(commands, RunEnv(...))` after the install step and writes `baseline.json`.
-  - the Mapper (code part) calls `gates/runner.write_test_commands(commands)` so `test`/`test_single` come from the adapter, not the Mapper.
-  - the build loop builds a `GateContext` per builder run (worktree, task base commit, commands, baseline, scrubbed env,
-    limits, `dependencies_requested`, an `EventSink`, and later a `standards_check`) and calls `run_task_gate(ctx, msg)`.
-  - preflight should call `sandbox/commands.validate_commands` on commands.json (still unwired, noted since M2).
+- M4 is done (see above). All its wiring points were used: baseline station calls `record_baseline`, the Mapper
+  station calls `write_test_commands`, the build loop builds a `GateContext` per builder run and calls
+  `run_task_gate`, and `validate_commands` is now called when the Mapper assembles commands.json.
 - Then order: M7, M5, M12, M6, M8 (see BUILD_PLAN.md "Order and schedule").
+- M4 leaves clean seams for later milestones: the Reviewer slots between gate-pass and `approved` (M6); the Tester
+  track + final gate + Fixer sit after `building` (M5); `shipping`/`ci_wait` + `GitHubVCS` are M10; `standards_check`
+  on `GateContext` is still `None` until M12.
+
+## For the human to check (M4)
+- BUILD_PLAN M4 "Check it yourself": open a `runs/<id>/` from a real run and read files in station order
+  (ticket.md → repo_map.md/commands.json/baseline.json → spec.md/acceptance.json → plan.json → tasks/<id>/run-*/… →
+  summary.md). The e2e test asserts the structure but a real-model run on a practice ticket is the real check (needs
+  a `factory.yaml` with a real provider and `factory run --ticket … --repo …`).
+- Decision worth a glance: **task branches are `factory/<run_id>-<task_id>`**, not SPEC §12's
+  `factory/<run_id>/<task_id>`, because the latter is an impossible git ref next to the run branch
+  `factory/<run_id>`. Confirm you are happy with the sibling naming (recorded in §23.6). This is a genuine SPEC bug;
+  §12 should be updated if you agree.
+- A graceful STOP keeps `state.phase` at the in-progress phase (so resume continues) and only reports the outcome as
+  stopped. If you expected `phase: stopped` persisted, see §23.6.
+- M4 does **not** run a final gate, Tester, Reviewer or ship — those are M5/M6/M10. A gate pass is accepted as
+  `approved` with no review round. summary.md marks each AC ✅/❌ by whether a merged task covers it (no hidden tests
+  yet), and hidden-test pass rate shows 0/0.
+- `request_dependency` installs for real over the network (JS/Python); only its input checks are tested offline
+  (`tests/test_dependencies.py`). Review `stations/dependencies.py` before trusting it on a live run.
 
 ## For the human to check (M3)
 - BUILD_PLAN M3 "Check it yourself": in a practice repo delete an assertion, add `.skip`, edit `jest.config` to ignore a

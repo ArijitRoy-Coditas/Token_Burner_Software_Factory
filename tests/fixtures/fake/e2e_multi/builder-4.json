@@ -1,0 +1,23 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "status": "done",
+        "summary": "Added a subtract test",
+        "files_changed": [
+          "test_subtract.py"
+        ],
+        "tests_added": [
+          "test_subtract.py"
+        ],
+        "checks_run": [],
+        "notes": ""
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 170,
+    "completion_tokens": 30
+  }
+}

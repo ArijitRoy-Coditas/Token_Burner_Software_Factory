@@ -35,12 +35,33 @@ GIT_TIMEOUT_S = 120.0
 # --- git plumbing (reused by secrets.py and task_gate.py) -----------------
 
 
+# The target repo's hooks never run for factory git commands: the install step can
+# set ``core.hooksPath`` (e.g. husky via ``npm ci`` → ``prepare``), and a failing or
+# file-rewriting pre-commit/post-checkout hook would silently break commit-before-gate.
+# A command-line ``-c`` wins over the repo config.
+NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
+
+
+class GitError(Exception):
+    """A git command the factory relies on failed."""
+
+
 def run_git(workdir: Path, args: Sequence[str], env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
-    """Run ``git -C <workdir> <args>`` with the scrubbed env. Factory code only."""
+    """Run ``git -C <workdir> <args>`` with the scrubbed env and hooks disabled.
+    Factory code only."""
     return subprocess.run(
-        ["git", "-C", str(workdir), *args], env=dict(env), capture_output=True,
+        ["git", "-C", str(workdir), *NO_HOOKS, *args], env=dict(env), capture_output=True,
         text=True, errors="replace", timeout=GIT_TIMEOUT_S,
     )
+
+
+def run_git_checked(workdir: Path, args: Sequence[str], env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+    """``run_git`` that raises :class:`GitError` on a non-zero exit."""
+    proc = run_git(workdir, args, env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-500:]
+        raise GitError(f"git {' '.join(args[:3])} failed in {workdir} (exit {proc.returncode}): {detail}")
+    return proc
 
 
 @dataclass(frozen=True)

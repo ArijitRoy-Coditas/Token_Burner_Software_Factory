@@ -1,0 +1,47 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T1",
+            "title": "Add subtract function",
+            "kind": "feature",
+            "description": "Add a subtract(a, b) function to calc.py that returns a - b. Follow the style of add.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          },
+          {
+            "id": "T2",
+            "title": "Add a subtract test",
+            "kind": "test",
+            "description": "Add test_subtract.py checking subtract(5, 3) == 2.",
+            "files_hint": [
+              "test_subtract.py"
+            ],
+            "depends_on": [
+              "T1"
+            ],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test_single:test_subtract.py",
+            "parallel_safe": false
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 150,
+    "completion_tokens": 40
+  }
+}
