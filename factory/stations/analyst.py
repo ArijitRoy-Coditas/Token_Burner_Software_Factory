@@ -119,6 +119,14 @@ def quote_repair_feedback(criteria: list[AcceptanceCriterion], ticket: str) -> l
     return errors
 
 
+_SPEC_VERIFY_LINE = re.compile(r"^\s*(?:[-+*]\s+)?\**how_to_verify(?:\**:|:\**)", re.IGNORECASE)
+
+
+def spec_without_generated_verification(spec: str) -> str:
+    """Keep required prose; omit explicit model-generated test-example lines."""
+    return "\n".join(line for line in spec.split("\n") if not _SPEC_VERIFY_LINE.match(line))
+
+
 def run_analyst(
     client: LLMClient,
     store: RunStore,
@@ -157,7 +165,8 @@ def run_analyst(
         return outcome
     out: AnalystOutput = outcome.output  # type: ignore[assignment]
 
-    atomic_write_text(Path(store.spec_md), out.spec_md.rstrip() + "\n")
+    spec = spec_without_generated_verification(out.spec_md) if index else out.spec_md
+    atomic_write_text(Path(store.spec_md), spec.rstrip() + "\n")
     acceptance = Acceptance(criteria=[*out.acceptance, AC0])
     atomic_write_json(Path(store.acceptance_json), acceptance)
     append_assumptions(store, "analyst", out.assumptions)

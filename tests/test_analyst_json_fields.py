@@ -187,3 +187,10 @@ def test_indexed_adjacent_ids_are_a_verbatim_contiguous_quote_not_a_stitched_quo
     assert fixed[0].source_quote == "Use standard Python.\n  Strip trailing hyphens."
     assert check_source_quotes(fixed[:1], ticket) == []
     assert fixed[1:] == [skipped, switched]
+
+
+def test_spec_example_filter_keeps_requirements_and_drops_labeled_generated_examples():
+    from factory.stations.analyst import spec_without_generated_verification
+
+    spec = "# Spec: slugify\n\n## Rules\n- Preserve base characters.\n   - how_to_verify: inaccurate example\n"
+    assert spec_without_generated_verification(spec) == "# Spec: slugify\n\n## Rules\n- Preserve base characters.\n"

@@ -258,7 +258,8 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
             outcome = run_role(
                 client=client, store=store, config=config, role="tester_compact",
                 model=config.model_for_role("tester"), output_model=TesterSingleOutput if single else TesterCompactOutput,
-                template_vars={"spec": spec_text, "acceptance": batch_text,
+                template_vars={"spec": "Use the criterion statement and exact ticket quote only for this isolated test." if single else spec_text,
+                               "acceptance": batch_text,
                                "runner": commands.runner, "test_context": context, "batch_instructions": hook,
                                "single_criterion": batch.criteria[0].id if single else None},
                 workdir=worktree, write_base=None, env=env,
