@@ -5,6 +5,7 @@ Validation collects ALL problems (AC-1.1) and checks env vars only through
 """
 
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Annotated, Any, Literal
 
 import yaml
@@ -50,6 +51,22 @@ class ModelConfig(_Section):
     tool_mode: Literal["native", "json"] = "native"
     price_in: Annotated[float, Field(ge=0)] = 0.0  # USD per million tokens
     price_out: Annotated[float, Field(ge=0)] = 0.0
+    # Opt-in, NVIDIA NIM only: sends chat_template_kwargs.enable_thinking=<value>.
+    # Unset (the default) sends nothing. Valid only for a model whose provider is
+    # the official endpoint (see is_official_nvidia_nim).
+    nvidia_enable_thinking: bool | None = None
+
+
+NVIDIA_NIM_HOST = "integrate.api.nvidia.com"
+
+
+def is_official_nvidia_nim(base_url: str | None) -> bool:
+    """True only for https://integrate.api.nvidia.com/... (no other host, port or scheme)."""
+    if not base_url:
+        return False
+    parts = urlsplit(base_url)
+    return (parts.scheme == "https" and parts.hostname == NVIDIA_NIM_HOST
+            and parts.port is None and not parts.username and not parts.password)
 
 
 EngineName = Literal["native", "opencode"]
@@ -194,6 +211,19 @@ class FactoryConfig(_Section):
         names = [p.api_key_env for p in self.providers.values() if p.api_key_env]
         names += [n for n in (self.github.setup_token_env, self.github.run_token_env) if n]
         return names
+
+    @model_validator(mode="after")
+    def _nvidia_thinking_only_on_nim(self) -> "FactoryConfig":
+        for name, model in self.models.items():
+            if model.nvidia_enable_thinking is None:
+                continue
+            provider = self.providers.get(model.provider)
+            if provider is None or provider.type != "openai" or not is_official_nvidia_nim(provider.base_url):
+                raise ValueError(
+                    f"models.{name}.nvidia_enable_thinking is only valid for a provider whose base_url is "
+                    f"the official NVIDIA NIM endpoint https://{NVIDIA_NIM_HOST}/v1"
+                )
+        return self
 
 
 class ConfigError(Exception):

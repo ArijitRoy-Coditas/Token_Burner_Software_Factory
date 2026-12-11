@@ -59,7 +59,7 @@ from typing import Any, Literal
 import httpx
 
 from factory import secrets
-from factory.config import FactoryConfig, ModelConfig, ProviderConfig
+from factory.config import FactoryConfig, ModelConfig, ProviderConfig, is_official_nvidia_nim
 from factory.events import EventWriter
 from factory.llm.cache import ResponseCache, cache_key
 from factory.llm.fake import FakeLLM
@@ -715,7 +715,20 @@ class LLMClient:
         }
         if tools:
             payload["tools"] = tools
+        payload.update(self._extra_body(cfg))
         return self._post(cfg.provider, provider, payload, timeout)
+
+    def _extra_body(self, cfg: ModelConfig) -> dict[str, Any]:
+        """Opt-in provider-specific request fields. Only NVIDIA NIM's documented
+        ``chat_template_kwargs.enable_thinking``, only when the model sets
+        ``nvidia_enable_thinking`` and its provider is the official endpoint
+        (config validation enforces this; checked again here)."""
+        if cfg.nvidia_enable_thinking is None:
+            return {}
+        provider = self.config.providers[cfg.provider]
+        if provider.type != "openai" or not is_official_nvidia_nim(provider.base_url):
+            return {}
+        return {"chat_template_kwargs": {"enable_thinking": cfg.nvidia_enable_thinking}}
 
     def _post(self, name: str, provider: ProviderConfig, payload: dict[str, Any], timeout: float | None) -> _Reply:
         if not provider.base_url or not provider.api_key_env:
@@ -793,7 +806,7 @@ class LLMClient:
                     call: _Call) -> ChatResponse | None:
         if self.cache is None:
             return None
-        message = self.cache.get(cache_key(cfg.id, messages, tools))
+        message = self.cache.get(cache_key(cfg.id, messages, tools, self._extra_body(cfg)))
         if message is None:
             return None
         self._emit("model_call", call, name, {"model_id": cfg.id, "provider": cfg.provider, "cached": True},
@@ -802,7 +815,7 @@ class LLMClient:
 
     def _to_cache(self, cfg: ModelConfig, messages: list[Message], tools: Tools, response: ChatResponse) -> None:
         if self.cache is not None:
-            self.cache.put(cache_key(cfg.id, messages, tools), response.message)
+            self.cache.put(cache_key(cfg.id, messages, tools, self._extra_body(cfg)), response.message)
 
     def _writer(self, run_id: str) -> EventWriter:
         with self._writers_lock:

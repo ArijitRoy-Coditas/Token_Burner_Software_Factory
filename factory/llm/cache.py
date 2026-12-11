@@ -12,9 +12,16 @@ from typing import Any
 from factory.runstore import atomic_write_text
 
 
-def cache_key(model_id: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> str:
+def cache_key(model_id: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+              extra_body: dict[str, Any] | None = None) -> str:
+    """``extra_body`` (request options beyond model/messages/tools, e.g. NVIDIA
+    ``chat_template_kwargs``) is part of the key only when set, so keys for
+    plain requests are unchanged."""
+    keyed: dict[str, Any] = {"model": model_id, "messages": messages, "tools": tools}
+    if extra_body:
+        keyed["extra_body"] = extra_body
     payload = json.dumps(
-        {"model": model_id, "messages": messages, "tools": tools},
+        keyed,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
