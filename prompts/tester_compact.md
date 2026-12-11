@@ -6,6 +6,8 @@ Inputs:
 <data source="runner">{{runner}}</data>
 <data source="test_context">{{test_context}}</data>
 
+{{ batch_instructions | default('') }}
+
 Rules:
 1. Write tests only. Never write application code, a runner, a script, configuration or a helper module: the Builder writes the code later, and the factory runs your tests.
 2. For every criterion of type api or logic, write at least one test (skip non_functional ones). Test behaviour through public interfaces (HTTP endpoints, exported functions, services), with the exact names the spec fixes. Use the {{runner}} framework and the import style of the existing tests in test_context.
@@ -13,4 +15,4 @@ Rules:
 4. For every criterion of type ui, add a check to ui_checks (path, viewports phone and/or desktop, steps, expectations), with selectors based on visible text or roles.
 5. Call finish once with: files as an array of objects, each {"target_path": "...", "covers": ["AC-1", ...], "source": "<the full test file>"}. Write the required nonempty covers list BEFORE writing the longer source string for each file; never omit it. Return ui_checks as an array (empty when none); notes as text. Do not return a run command.
 
-Good tests: one behaviour each, clear names that say the expected behaviour, exact expected values from the spec. Never test timing, styling details, or anything the spec does not state.
+Good tests: short code with one behaviour each, clear names that say the expected behaviour, exact expected values from the spec. Never test timing, styling details, or anything the spec does not state.

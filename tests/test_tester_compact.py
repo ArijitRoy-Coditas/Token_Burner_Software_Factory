@@ -79,3 +79,67 @@ def test_compact_schema_requests_required_coverage_before_source():
     schema = TesterCompactFile.model_json_schema()
     assert list(schema["properties"]) == ["target_path", "covers", "source"]
     assert set(schema["required"]) == {"target_path", "covers", "source"}
+
+
+def test_compact_batches_preserve_every_testable_id_and_keep_small_runs_unchanged():
+    from factory.models import Acceptance, AcceptanceCriterion
+    from factory.stations.tester import compact_batches
+
+    def ac(n, kind="logic"):
+        return AcceptanceCriterion(id=f"AC-{n}", statement="requirement", type=kind,
+                                   source_quote="requirement" if n else None, how_to_verify="test")
+
+    compact = Acceptance(criteria=[ac(1), ac(0, "non_functional")])
+    assert compact_batches(compact) == [compact]
+    large = Acceptance(criteria=[ac(n) for n in range(1, 11)] + [ac(11, "ui"), ac(0, "non_functional")])
+    assert [[c.id for c in batch.criteria] for batch in compact_batches(large)] == [
+        ["AC-1", "AC-2", "AC-3", "AC-4"], ["AC-5", "AC-6", "AC-7", "AC-8"],
+        ["AC-9", "AC-10"], ["AC-11"],
+    ]
+
+
+def test_compact_multibatch_materializes_only_after_all_batches_validate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from factory.engines.base import AgentResult
+    from factory.models import Acceptance, AcceptanceCriterion, Commands, TesterCompactOutput
+    from factory.stations import tester
+    from factory.stations.agents import AgentOutcome
+    from tests.e2e_helpers import make_config
+
+    store = SimpleNamespace(hidden_files_dir=tmp_path / "hidden", tester_worktree=tmp_path / "base")
+    store.tester_worktree.mkdir()
+    ac = Acceptance(criteria=[AcceptanceCriterion(
+        id=f"AC-{n}", statement="behavior", type="logic", source_quote="behavior", how_to_verify="test",
+    ) for n in range(1, 6)])
+    for name in ("add_detached_worktree", "remove_worktree"):
+        monkeypatch.setattr(tester, name, lambda *args: None)
+    monkeypatch.setattr(tester, "base_test_context", lambda *args: "no existing tests")
+    seen = []
+
+    def fake_role(**kw):
+        assert not store.hidden_files_dir.exists()
+        batch = Acceptance.model_validate_json(kw["template_vars"]["acceptance"])
+        ids = [c.id for c in batch.criteria]
+        seen.append(ids)
+        body = "\n".join(f"def test_ac_{n[3:]}_result():\n    assert 1 == 1\n" for n in ids)
+        out = TesterCompactOutput.model_validate({"files": [
+            {"target_path": f"test_batch{len(seen)}.py", "covers": ids, "source": body},
+        ]})
+        assert kw["extra_validate"](out) == []
+        return AgentOutcome(AgentResult("done", out, tmp_path / "trace", 1, 10, 5, 0, 0.1, None), out)
+
+    def fake_finish(_store, _cfg, _repo, _base, _cmd, output, *_rest):
+        assert [f.target_path for f in output.files] == ["test_batch1.py", "test_batch2.py"]
+        assert sorted(f.name for f in store.hidden_files_dir.iterdir()) == ["test_batch1.py", "test_batch2.py"]
+        assert _rest[-1].result.tokens_in == 20
+        return "verified"
+
+    monkeypatch.setattr(tester, "run_role", fake_role)
+    monkeypatch.setattr(tester, "_finish", fake_finish)
+    assert tester._run_compact(
+        None, store, make_config(tmp_path, roles=COMPACT), repo=tmp_path, base="base",
+        spec_text="behavior", acceptance=ac, acceptance_text=ac.model_dump_json(),
+        commands=Commands(runner="pytest"), env={}, test_env_for=lambda _p: {}, events=None,
+    ) == "verified"
+    assert seen == [["AC-1", "AC-2", "AC-3", "AC-4"], ["AC-5"]]

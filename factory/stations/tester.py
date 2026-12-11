@@ -17,15 +17,15 @@ Runs synchronously after the Analyst (SPEC §5.1 runs it concurrently; §23.21).
 
 Opt-in compact protocol (``roles.tester.compact``, §23.26): the Tester gets no
 tools, only the spec, criteria, runner and bounded base test context, and
-returns every test's source in one finish; code validates it in memory with the
+returns each batch's test source in one finish; code validates it in memory with the
 same rules, writes it under ``hidden_files_dir``, and continues as above.
 """
 
 import ast
 import re
 import shutil
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory.config import FactoryConfig
@@ -47,6 +47,7 @@ from factory.models import (
     HiddenTestFile,
     HiddenTestManifest,
     RedCheck,
+    TesterCompactFile,
     TesterCompactOutput,
     TesterOutput,
     UiChecks,
@@ -125,11 +126,15 @@ def materialize_compact(output: TesterCompactOutput, files_root: Path) -> None:
     """Write validated compact sources under ``files_root`` (the hidden-tests
     directory, emptied first: only the Tester writes there). Each target must
     stay inside it; a file is created, never replaced."""
+    _materialize_compact_files(output.files, files_root)
+
+
+def _materialize_compact_files(files: Iterable[TesterCompactFile], files_root: Path) -> None:
     if files_root.exists():
         shutil.rmtree(files_root)
     files_root.mkdir(parents=True)
     root = files_root.resolve()
-    for f in output.files:
+    for f in files:
         target = files_root / f.target_path
         if not target.resolve().is_relative_to(root) or target.resolve() == root:
             raise HiddenTargetError(f"{f.target_path}: resolves outside the hidden tests directory")
@@ -203,34 +208,76 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
     return _finish(store, config, repo, base, commands, output, env, test_env_for, outcome)
 
 
+COMPACT_CRITERIA_PER_BATCH = 4
+
+
+def compact_batches(acceptance: Acceptance) -> list[Acceptance]:
+    """Keep small jobs unchanged; split larger API/logic output to fit finishes."""
+    criteria = [c for c in acceptance.criteria if c.type in ("api", "logic")]
+    limit = COMPACT_CRITERIA_PER_BATCH
+    if len(criteria) <= limit:
+        return [acceptance]
+    batches = [Acceptance(criteria=criteria[i:i+limit]) for i in range(0, len(criteria), limit)]
+    ui = [c for c in acceptance.criteria if c.type == "ui"]
+    return batches + ([Acceptance(criteria=ui)] if ui else [])
+
+
 def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, repo: Path, base: str,
                  spec_text: str, acceptance: Acceptance, acceptance_text: str, commands: Commands,
                  env: Mapping[str, str], test_env_for: Callable[[Path], Mapping[str, str]],
                  events: EventWriter | None) -> TesterResult:
-    """The opt-in compact protocol (§23.26): no tools; one structured finish whose
-    sources the factory validates, then writes under ``hidden_files_dir``."""
+    """Generate each bounded batch at the base, then publish one manifest or none."""
     files_root = store.hidden_files_dir
     worktree = store.tester_worktree
+    batches = compact_batches(acceptance)
     add_detached_worktree(repo, worktree, base, env)
+    files: dict[str, TesterCompactFile] = {}
+    output = TesterOutput()
+    previous = None
     try:
         context = base_test_context(worktree, commands.runner, spec_text, env)
-        outcome = run_role(
-            client=client, store=store, config=config, role="tester_compact",
-            model=config.model_for_role("tester"), output_model=TesterCompactOutput,
-            template_vars={"spec": spec_text, "acceptance": acceptance_text, "runner": commands.runner,
-                           "test_context": context},
-            workdir=worktree, write_base=None, env=env, transcript_ident="tester",
-            max_steps=config.limits.agent_max_steps, events=events,
-            extra_validate=lambda out: validate_compact_output(  # type: ignore[arg-type]
-                out, acceptance, commands.runner, worktree),
-        )
-        compact: TesterCompactOutput | None = outcome.output  # type: ignore[assignment]
-        if compact is None:
-            return TesterResult(outcome, None)
-        materialize_compact(compact, files_root)
-        output = compact.as_tester_output()
+        for i, batch in enumerate(batches, 1):
+            hook = ""
+            if len(batches) > 1:
+                hook = (f"Batch {i} of {len(batches)}. Test ONLY the supplied acceptance IDs, "
+                        f"not criteria merely mentioned in the full spec. For unique collection, "
+                        f"include batch{i} in each test filename. Keep the code short, with no docstrings.")
+
+            def validate(out: TesterCompactOutput, current: Acceptance = batch) -> list[str]:
+                errors = validate_compact_output(out, current, commands.runner, worktree)
+                errors += [f"{f.target_path}: filename already used by another batch; choose a different test filename"
+                           for f in out.files if f.target_path in files]
+                return errors
+
+            outcome = run_role(
+                client=client, store=store, config=config, role="tester_compact",
+                model=config.model_for_role("tester"), output_model=TesterCompactOutput,
+                template_vars={"spec": spec_text, "acceptance": acceptance_text if len(batches) == 1 else batch.model_dump_json(),
+                               "runner": commands.runner, "test_context": context, "batch_instructions": hook},
+                workdir=worktree, write_base=None, env=env,
+                transcript_ident="tester" if len(batches) == 1 else f"tester-batch{i}",
+                max_steps=config.limits.agent_max_steps, events=events,
+                extra_validate=validate,  # type: ignore[arg-type]
+            )
+            if previous is not None:
+                result = outcome.result
+                outcome.result = replace(result, steps=previous.steps + result.steps,
+                                         tokens_in=previous.tokens_in + result.tokens_in,
+                                         tokens_out=previous.tokens_out + result.tokens_out,
+                                         cost_usd=previous.cost_usd + result.cost_usd,
+                                         duration_s=previous.duration_s + result.duration_s)
+            previous = outcome.result
+            compact: TesterCompactOutput | None = outcome.output  # type: ignore[assignment]
+            if compact is None:
+                return TesterResult(outcome, None)
+            converted = compact.as_tester_output()
+            output.files.extend(converted.files)
+            output.ui_checks.extend(converted.ui_checks)
+            output.notes = "\n".join(x for x in (output.notes, converted.notes) if x)
+            files.update({f.target_path: f for f in compact.files})
+        _materialize_compact_files(files.values(), files_root)
         if validate_tester_output(output, acceptance, files_root, commands.runner, worktree):
-            shutil.rmtree(files_root)  # cannot happen after the in-memory check; fail closed anyway
+            shutil.rmtree(files_root)  # fail closed if combined coverage does not validate
             outcome.output = None
             return TesterResult(outcome, None)
     finally:
