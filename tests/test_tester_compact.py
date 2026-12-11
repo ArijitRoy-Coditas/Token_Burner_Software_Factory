@@ -143,3 +143,17 @@ def test_compact_multibatch_materializes_only_after_all_batches_validate(tmp_pat
         commands=Commands(runner="pytest"), env={}, test_env_for=lambda _p: {}, events=None,
     ) == "verified"
     assert seen == [["AC-1", "AC-2", "AC-3", "AC-4"], ["AC-5"]]
+
+
+def test_compact_profile_can_use_single_criterion_batches(tmp_path):
+    from factory.models import Acceptance, AcceptanceCriterion
+    from factory.stations.tester import compact_batches
+    from tests.e2e_helpers import make_config
+
+    cfg = make_config(tmp_path, roles={"tester": {"compact": True, "compact_batch_size": 1}})
+    criteria = [AcceptanceCriterion(id=f"AC-{n}", statement="behavior", type="logic",
+                                   source_quote="behavior", how_to_verify="test") for n in (1, 2)]
+    batch_size = cfg.roles.tester.compact_batch_size
+    assert [b.criteria for b in compact_batches(Acceptance(criteria=criteria), batch_size)] == [
+        criteria[:1], criteria[1:],
+    ]

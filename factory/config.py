@@ -88,6 +88,8 @@ class TesterRoleConfig(RoleConfig):
     # Opt-in compact protocol (§23.26): no tools, one structured finish with the
     # test sources, validated and written by the factory. Default: the tool protocol.
     compact: bool = False
+    # Some providers reliably emit just one independent test per finish.
+    compact_batch_size: int = Field(default=4, ge=1, le=4)
 
 
 class RolesConfig(_Section):

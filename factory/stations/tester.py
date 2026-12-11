@@ -208,13 +208,9 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
     return _finish(store, config, repo, base, commands, output, env, test_env_for, outcome)
 
 
-COMPACT_CRITERIA_PER_BATCH = 4
-
-
-def compact_batches(acceptance: Acceptance) -> list[Acceptance]:
+def compact_batches(acceptance: Acceptance, limit: int = 4) -> list[Acceptance]:
     """Keep small jobs unchanged; split larger API/logic output to fit finishes."""
     criteria = [c for c in acceptance.criteria if c.type in ("api", "logic")]
-    limit = COMPACT_CRITERIA_PER_BATCH
     if len(criteria) <= limit:
         return [acceptance]
     batches = [Acceptance(criteria=criteria[i:i+limit]) for i in range(0, len(criteria), limit)]
@@ -229,7 +225,8 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
     """Generate each bounded batch at the base, then publish one manifest or none."""
     files_root = store.hidden_files_dir
     worktree = store.tester_worktree
-    batches = compact_batches(acceptance)
+    size = config.roles.tester.compact_batch_size if config.roles.tester else 4
+    batches = compact_batches(acceptance, size)
     add_detached_worktree(repo, worktree, base, env)
     files: dict[str, TesterCompactFile] = {}
     output = TesterOutput()
@@ -239,9 +236,10 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
         for i, batch in enumerate(batches, 1):
             hook = ""
             if len(batches) > 1:
-                hook = (f"Batch {i} of {len(batches)}. Test ONLY the supplied acceptance IDs, "
-                        f"not criteria merely mentioned in the full spec. For unique collection, "
-                        f"include batch{i} in each test filename. Keep the code short, with no docstrings.")
+                ids = ", ".join(c.id for c in batch.criteria)
+                hook = (f"Batch {i} of {len(batches)}. Your ONLY acceptance IDs for this call are {ids}. "
+                        f"Do not test other IDs in the full spec. Use a unique filename with batch{i} in it; "
+                        f"for pytest use test_hidden_batch{i}.py. Keep the test code short, with no docstrings.")
 
             def validate(out: TesterCompactOutput, current: Acceptance = batch) -> list[str]:
                 errors = validate_compact_output(out, current, commands.runner, worktree)
