@@ -197,8 +197,8 @@ def _report_run(orch: "object", outcome: str) -> None:
     assert isinstance(orch, Orchestrator)
     store = orch.store
     console.print(f"summary: {escape(str(store.summary_md))}")
-    console.print(f"resume with: factory run --resume {store.run_id}")
     if outcome == "stopped":
+        console.print(f"resume with: factory run --resume {store.run_id}")
         console.print("[yellow]stopped by operator (resumable).[/yellow]")
         raise typer.Exit(EXIT_STOPPED)
     if outcome == "failed":

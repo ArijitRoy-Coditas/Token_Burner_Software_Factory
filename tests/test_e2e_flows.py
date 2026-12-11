@@ -56,7 +56,10 @@ def test_gate_failure_retries_builder_with_feedback(tmp_path: Path) -> None:
 
 def test_exhausted_task_fails_and_dependents_are_skipped(tmp_path: Path) -> None:
     outcome, store, base = run_scenario(tmp_path, "e2e_skip", limits={"task_max_builder_runs": 2})
-    assert outcome == "done"
+    assert outcome == "failed"
+    assert "required tasks were not completed" in (store.load_state().stuck_on or "")
+    assert not any(e.station == "ship" and e.detail.get("action") == "open_pr"
+                   for e in read_events(store.events_jsonl))
 
     state = store.load_state()
     by_id = {t.id: t for t in state.tasks}

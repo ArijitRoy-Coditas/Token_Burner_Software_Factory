@@ -5,14 +5,14 @@ Inputs:
 <data source="acceptance">{{acceptance}}</data>
 <data source="repo_map">{{repo_map}}</data>
 
-Before splitting tasks, think through the data flow, the edge cases and how each part will be tested.
+Before splitting tasks, think through data flow and edge cases. Verified check names: {{available_checks}}. Do not invent a check. The factory runs the existing and hidden suites after changes; do not create a standalone task that only runs a command.
 
 Rules:
 1. Each task changes a small number of files (ideally 1-4) and can be checked by one command.
 2. If the work touches more than one part (for example backend and frontend, or two services), the FIRST task is kind "contract": it defines the API shapes, shared types or schema in code. Every other task depends on it.
 3. Order tasks so each builds on finished work. Set depends_on precisely. Tasks that touch different files and only depend on the contract may run in parallel: mark them parallel_safe true.
 4. Every acceptance criterion id must appear in at least one task's covers.
-5. Each task's check is "build", "test", "lint" or "test_single:<path to a test the task itself will add or an existing test>".
+5. Every task changes or creates specific files. Its check must use a verified available name: "test", "build", "lint", or "test_single:<repo-relative test file>". Use "test" for a Python library with pytest but no build command. Include related tests in their implementing task when the change is small. Prefer a new test file with a full test check when the ticket requires preserving existing tests unchanged.
 6. Between 1 and 12 tasks. Fewer is better if each stays small.
 7. Use file paths that exist in repo_map, or new paths that follow its conventions.
 

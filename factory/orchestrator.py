@@ -266,6 +266,7 @@ class Orchestrator:
                 acceptance=acceptance,
                 acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
                 repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
+                commands=self._commands(),
                 env=self._git_env(), events=self.events,
             )
             self._account(outcome.result)
@@ -440,6 +441,11 @@ class Orchestrator:
         if not result.passed:
             self._fix_or_fail(result)  # appends fix tasks (building continues) or raises RunFailed
             return
+        incomplete = [f"{task.id} ({task.status})" for task in self.state.tasks
+                      if task.status != "merged"]
+        if incomplete:
+            raise RunFailed("final checks passed on partial output, but required tasks were not completed: "
+                            + ", ".join(incomplete))
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
         self.state.current_task = None
