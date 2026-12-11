@@ -21,6 +21,7 @@ from factory.models import (
 )
 from factory.runstore import RunStore, atomic_write_json, atomic_write_text
 from factory.stations.agents import AgentOutcome, run_role
+from factory.stations.intake import ticket_problem
 from factory.reporting.summary import append_assumptions
 from factory.tools.context import EventSink
 
@@ -46,13 +47,15 @@ def run_analyst(
 ) -> AgentOutcome:
     """Run the Analyst, validate source quotes, write spec/acceptance/decisions."""
 
+    problem = ticket_problem(ticket_text)
+
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
-        return check_source_quotes(output.acceptance, ticket_text)
+        return check_source_quotes(output.acceptance, problem)
 
     outcome = run_role(
         client=client, store=store, config=config, role="analyst",
         model=config.model_for_role("analyst"), output_model=AnalystOutput,
-        template_vars={"ticket": ticket_text, "repo_map": repo_map_text},
+        template_vars={"ticket": problem, "repo_map": repo_map_text},
         workdir=repo, write_base=None, env=env, transcript_ident="analyst",
         max_steps=config.limits.agent_max_steps, events=events,
         extra_validate=validate,  # type: ignore[arg-type]

@@ -32,6 +32,22 @@ def _metadata_block(source: str, source_ref: str, now: datetime) -> str:
     )
 
 
+def ticket_problem(ticket_text: str) -> str:
+    """Remove only the final intake provenance block before model prompting."""
+    body, marker, suffix = ticket_text.rpartition("\n\n---\nsource: ")
+    if not marker:
+        return ticket_text
+    lines = suffix.splitlines()
+    if (len(lines) != 4 or not lines[0] or not lines[1].startswith("source_ref: ")
+            or not lines[2].startswith("received_at: ") or lines[3] != "---"):
+        return ticket_text
+    try:
+        datetime.fromisoformat(lines[2].removeprefix("received_at: "))
+    except ValueError:
+        return ticket_text
+    return body
+
+
 def run_intake(
     store: RunStore,
     *,
