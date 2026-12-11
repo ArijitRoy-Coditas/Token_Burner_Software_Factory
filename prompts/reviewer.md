@@ -7,7 +7,7 @@ Inputs:
 <data source="gate">{{gate_summary}}</data>
 {% if inline_diff | default(None) %}
 <data source="complete_committed_diff">{{inline_diff}}</data>
-The complete committed patch is provided above as a JSON string. Review it directly and call finish. If you cannot establish correctness or enough context from the supplied material, return a blocking issue; never approve by default.
+The complete committed patch is provided above with HTML-safe angle brackets (`&lt;` means `<`; `&gt;` means `>`). Review the added lines in order and call finish. Before reporting a blocking issue, verify the exact code and its surrounding lines; quote the relevant line in the message. A duplicate test is minor if the required behavior is already meaningfully tested. If you cannot establish correctness from the supplied material, state the specific missing context as a blocking issue; never approve by default.
 {% else %}
 Use the diff tool to see the change, and read_file for context. Use repository-relative paths such as src/app.py, not /repo/ paths. Once you have the diff and relevant context, stop searching and call finish.
 {% endif %}

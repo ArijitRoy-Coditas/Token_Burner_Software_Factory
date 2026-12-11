@@ -143,7 +143,7 @@ def test_exhausted_rounds_with_an_approving_last_review_approve(tmp_path: Path, 
 
 
 def test_inline_review_uses_a_complete_committed_small_patch_or_falls_back(tmp_path, monkeypatch):
-    import json
+    import html
     from types import SimpleNamespace
 
     from factory.stations import reviewer
@@ -155,7 +155,7 @@ def test_inline_review_uses_a_complete_committed_small_patch_or_falls_back(tmp_p
                     SimpleNamespace(returncode=0, stdout="-\t-\tasset.bin\n")])
     monkeypatch.setattr(reviewer, "run_git", lambda *args: next(replies))
     encoded = reviewer.small_review_diff(tmp_path, "base", {})
-    assert json.loads(encoded) == patch and "<literal>" not in encoded
+    assert html.unescape(encoded) == patch and "<literal>" not in encoded
     assert reviewer.small_review_diff(tmp_path, "base", {}) is None
     assert reviewer.small_review_diff(tmp_path, "base", {}) is None
 
