@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from factory.config import FactoryConfig
+from factory.gates.integrity import is_test_file
 from factory.llm.client import LLMClient
 from factory.models import Acceptance, Commands, Plan, validate_plan
 from factory.runstore import RunStore, atomic_write_json
@@ -23,9 +24,14 @@ def check_known_commands(plan: Plan, commands: Commands) -> list[str]:
         return []
     errors: list[str] = []
     for task in plan.tasks:
-        command = "test_single" if task.check.startswith("test_single:") else task.check
+        command, _, target = task.check.partition(":")
         if not getattr(commands, command):
             errors.append(f"{task.id}: '{task.check}' is unavailable in this repository; choose a real runnable check or merge verification into its implementing task")
+        elif command == "test_single" and commands.runner in ("pytest", "jest", "vitest"):
+            test_path = target.split("::", 1)[0]
+            if not is_test_file(test_path, commands.runner):
+                errors.append(f"{task.id}: '{test_path}' is not a recognized {commands.runner} test file. "
+                              "Choose the full 'test' check or name the actual test file, not the implementation.")
     return errors
 
 
