@@ -1618,3 +1618,9 @@ A finished run gave no way to see its solution: in local mode the code is only a
 - `POST /api/result/run` / `POST /api/result/stop` (same loopback and Origin rules as every POST): start the delivered app from a fresh detached `workspace/<run>/preview` worktree (dependencies linked as in §10.5). The command is the latest QA pass's successful `start_app` request (a model-proposed command, so it gets the QA launcher rules, §11.8), else `commands.json.start`. It runs via `QASession`: danger check, allowed launchers, no absolute or `..` paths, `shlex.split`, scrubbed env, a free loopback port, its own process group. One preview per run; all are stopped on stop, on a new start and when the dashboard exits (FastAPI lifespan). A run with no known start command (a library) gets a 400 saying so.
 - Page: delivered code (branch, repo, PR or "local mode", copy buttons, Download .zip), Try it (Run app / Stop, the link), proof (QA verdicts, open bugs, tests, files changed, a link to the evidence on the Live view), and a file list with a Code / Changes viewer.
 - Tests: `tests/test_result_page.py` (on a real FakeLLM run: location, files, viewer limits, zip contents, library → 400, starting and stopping a delivered stdlib app, a recorded `bash -c` start refused, cross-origin POST refused).
+
+### 23.35 A teammate can reproduce the verified setup
+
+- `factory.nvidia-qa.example.yaml` (checked in, no key): the exact profile of the verified Todo run 20261212-003323, with `home: ./.factory/nvidia-qa`. Test: `tests/test_config.py::test_nvidia_qa_example_matches_the_verified_setup`.
+- `factory doctor` now loads the secrets file like `run` and `dashboard` (it used `load_config` directly and reported a key that was only in `~/.config/factory/secrets.env` as not set). Test: `tests/test_doctor.py::test_cli_doctor_reads_the_key_from_the_secrets_file`.
+- RUNBOOK.md has a "Teammate setup" section: branch, install, page build, key file, config, doctor, dashboard.

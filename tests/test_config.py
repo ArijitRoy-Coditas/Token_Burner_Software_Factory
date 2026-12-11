@@ -181,3 +181,14 @@ def test_missing_file(tmp_path: Path) -> None:
 def test_home_resolves_against_working_directory(tmp_path: Path, keys: None) -> None:
     config = load_config(write(tmp_path, ONE_MODEL))
     assert config.home_path(tmp_path) == (tmp_path / ".factory").resolve()
+
+
+def test_nvidia_qa_example_matches_the_verified_setup() -> None:
+    """The shareable profile behind the verified Todo run (§23.35) loads and keeps its key out."""
+    path = ROOT / "factory.nvidia-qa.example.yaml"
+    config = load_config(path, check_env=False)
+    assert config.models[config.default.model].id == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert config.models["super120"].nvidia_enable_thinking is False
+    assert config.qa.enabled and config.qa.hidden_tests == "off" and config.default.fallbacks == []
+    assert config.providers["nvidia"].api_key_env == "FACTORY_NVIDIA_KEY"
+    assert "nvapi-" not in path.read_text()

@@ -82,13 +82,7 @@ def doctor(
 ) -> None:
     """Preflight checks (FR-1): config, models, binaries, repo smoke check.
     Exits 0 only when every check passes, else 2."""
-    try:
-        cfg = load_config(config)
-    except ConfigError as exc:
-        console.print(f"[red]{escape(str(config))}: {len(exc.errors)} problem(s)[/red]")
-        for error in exc.errors:
-            console.print(f"  - {escape(error)}")
-        raise typer.Exit(EXIT_CONFIG)
+    cfg = _load(config)  # reads the secrets file too, like run and dashboard (§23.35)
     console.print(f"[green]config OK[/green] ({escape(str(config))})")
     with LLMClient(cfg) as client:
         checks = run_doctor(cfg, client, repo)

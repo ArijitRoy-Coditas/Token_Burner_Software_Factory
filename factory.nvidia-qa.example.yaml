@@ -1,0 +1,78 @@
+# The setup behind the verified Todo run of 12 Dec 2026 (run 20261212-003323: done in one
+# pass, QA 10/10, independent acceptance passed): NVIDIA's free endpoint, Nemotron 3.5
+# Super 120B (the team's 120B model cap), the post-build QA agent and the bug lifecycle.
+#
+# Copy to factory.yaml (gitignored) or pass it with --config. The key is NOT here: put
+#   FACTORY_NVIDIA_KEY=<your key>
+# in ~/.config/factory/secrets.env (chmod 600), or save it on the dashboard's Models page.
+# No paid model, no fallback, no GitHub push: runs stay on local branches.
+team: token-burner
+home: ./.factory/nvidia-qa          # run data; relative to the folder you start the factory in
+providers:
+  nvidia:
+    type: openai
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: FACTORY_NVIDIA_KEY
+    requests_per_minute: 30
+    max_concurrent: 1
+models:
+  super120:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    nvidia_enable_thinking: false   # Super thinks by default; on, it burns the reply budget
+    structured_finish_schema: true
+    price_in: 0
+    price_out: 0
+  super120_mapper:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    nvidia_enable_thinking: false
+    price_in: 0
+    price_out: 0
+default:
+  model: super120
+  fallbacks: []
+  engine: native
+roles:
+  mapper:
+    model: super120_mapper
+  analyst:
+    indexed_sources: true
+  planner:
+    normalize_test_checks: true
+  reviewer:
+    inline_small_diff: true
+  tester:
+    compact: true
+    compact_batch_size: 1
+limits:
+  max_parallel_agents: 1
+  run_max_minutes: 35
+  run_max_tokens: 1200000
+  agent_max_steps: 16
+  builder_max_steps: 32
+  task_max_builder_runs: 2
+  max_questions: 0
+  command_timeout_seconds: 120
+qa:
+  enabled: true
+  max_steps: 40
+  start_timeout_seconds: 30
+  request_timeout_seconds: 10
+  hidden_tests: "off"               # QA judges the running app; quoted, since bare off is YAML false
+  max_reopens: 2
+status:
+  every_seconds: 180
+  post_to_github_issue: false
+github:
+  enabled: false
+cache:
+  enabled: false
+ui_checks:
+  enabled: false

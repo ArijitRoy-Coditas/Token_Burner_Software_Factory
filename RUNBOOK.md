@@ -64,6 +64,64 @@ uv run factory doctor --config factory.yaml --repo "$TARGET_REPO"
 
 Playwright system dependencies may require the machine administrator. Keep the organizer's target path and provider settings specific to the Linux host. This preparation run exercised macOS; there was no local Docker, Podman or Colima executable for an independent Linux run. A terminal failure needs a fresh run after the cause is fixed; use resume for a stopped or interrupted run.
 
+## Teammate setup: same model, same dashboard
+
+Use this to run the factory on another laptop with the setup behind the verified Todo run (Nemotron 3.5 Super 120B on NVIDIA's free endpoint, QA agent, bug lifecycle). Needs Python 3.11+, [uv](https://docs.astral.sh/uv/), git, ripgrep (`rg`), and Node 22.12+ with npm (the dashboard page is built locally; Node 20.10 is too old for its bundler).
+
+1. Get the branch:
+
+   ```sh
+   git fetch origin
+   git checkout buildathon/readiness-dec11
+   git pull
+   ```
+
+2. Install, build the dashboard page, and check the install:
+
+   ```sh
+   uv sync --frozen --extra dev
+   npm --prefix frontend ci
+   npm --prefix frontend run build
+   uv run --frozen pytest -q
+   ```
+
+3. Save your NVIDIA key where the factory reads it (never in the repo, a ticket or a screenshot):
+
+   ```sh
+   mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
+   printf 'FACTORY_NVIDIA_KEY=%s\n' 'paste-your-key-here' > ~/.config/factory/secrets.env
+   chmod 600 ~/.config/factory/secrets.env
+   ```
+
+   Or skip this and enter the key later on the dashboard's Models page (it writes the same file).
+
+4. Use the shared config (no key inside):
+
+   ```sh
+   cp factory.nvidia-qa.example.yaml factory.yaml
+   ```
+
+5. Check the key, the model and a target repo. The target must be a git repo with at least one commit:
+
+   ```sh
+   uv run --frozen factory doctor --config factory.yaml --repo /path/to/target-repo
+   ```
+
+   `OK model super120` means your key can call the model. If it fails, check the key and that the model is listed for your account on build.nvidia.com.
+
+6. Start the dashboard and open http://127.0.0.1:8765:
+
+   ```sh
+   uv run --frozen factory dashboard --config factory.yaml
+   ```
+
+   Use **New run**: paste the ticket, give the target repo's absolute path, then Start. **Live view** follows the run (problem statement, tasks, QA verdicts, bugs). **Result** shows the delivered branch, the changed files, a zip download and a **Run app** button. Or run from a terminal: `uv run --frozen factory run --config factory.yaml --repo /path/to/target-repo --ticket ticket.md --no-dashboard`.
+
+Notes:
+- Run data goes to `./.factory/nvidia-qa` in the factory folder (gitignored). Delivered code goes to a branch `factory/<run id>` in the target repo; nothing is pushed anywhere.
+- Each key has its own free-tier rate limit, so two people with their own keys do not slow each other down. A run takes about 4-10 minutes and 0.25-1.2 M tokens on the Todo ticket.
+- The dashboard binds to 127.0.0.1 only. To use another port: `--port 8766`, or `FACTORY_DASHBOARD_PORT` in `.env`.
+
 ## NVIDIA profile used in rehearsals
 
 The checked-in `factory.nvidia.example.yaml` contains only the NVIDIA free catalog endpoint, the native tool protocol, and the name of the key variable. It has no paid fallback. It uses the same NVIDIA model for every role, with Mapper on its working legacy finish schema and the other roles on the stricter schema. The independent Tester requests one logic/API criterion per small response. The CLI-only benchmark did not certify browser checks. Set `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` on the machine that runs the factory; keep the file private and do not paste the key into a ticket, Claude Code, Git, or screenshots. The NVIDIA endpoint was exercised with synthetic benchmark material, not with organizer or client code.

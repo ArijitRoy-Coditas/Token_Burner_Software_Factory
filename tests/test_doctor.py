@@ -250,3 +250,28 @@ def test_cli_doctor_with_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     result = runner.invoke(app, ["doctor", "--config", str(config), "--repo", str(repo)])
     assert result.exit_code == 0, result.output
     assert "repo runner" in result.output
+
+
+def test_cli_doctor_reads_the_key_from_the_secrets_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Like run and dashboard, doctor finds a key that is only in the secrets file (§23.35);
+    it used to fail with 'environment variable ... is not set'."""
+    import factory.cli as cli
+    from factory import secrets
+
+    secrets_file = tmp_path / "secrets.env"
+    secrets_file.write_text("FACTORY_TEST_DOCTOR_KEY=abc123\n", encoding="utf-8")
+    monkeypatch.setattr(secrets, "DEFAULT_SECRETS_FILE", secrets_file)
+    monkeypatch.delenv("FACTORY_TEST_DOCTOR_KEY", raising=False)
+    monkeypatch.setattr(cli, "run_doctor", lambda cfg, client, repo: [])  # no network in tests
+    config = tmp_path / "factory.yaml"
+    config.write_text(yaml.safe_dump({
+        "team": "t", "home": str(tmp_path / "home"),
+        "providers": {"p": {"type": "openai", "base_url": "https://example.invalid/v1",
+                            "api_key_env": "FACTORY_TEST_DOCTOR_KEY"}},
+        "models": {"m": {"provider": "p", "id": "x/y", "context": 8000}},
+        "default": {"model": "m"},
+    }))
+    result = runner.invoke(app, ["doctor", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert "is not set" not in result.output and "config OK" in result.output
+    secrets.clear_file_values()
