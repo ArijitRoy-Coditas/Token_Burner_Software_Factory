@@ -134,7 +134,9 @@ class NativeEngine:
         start = self._clock()
         ctx = self.context_factory(job)
         transcript = _Transcript(job.transcript_path)
-        schemas = tool_schemas(job.tools, job.output_model)
+        model_cfg = self.client.config.models.get(job.model)
+        schemas = tool_schemas(job.tools, job.output_model,
+                               structured_finish=bool(model_cfg and model_cfg.structured_finish_schema))
         system = append_common_blocks(
             job.system_prompt, job.tools, read_file_max_lines=ctx.read_file_max_lines
         )

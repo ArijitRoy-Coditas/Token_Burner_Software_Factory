@@ -55,6 +55,7 @@ class ModelConfig(_Section):
     # Unset (the default) sends nothing. Valid only for a model whose provider is
     # the official endpoint (see is_official_nvidia_nim).
     nvidia_enable_thinking: bool | None = None
+    structured_finish_schema: bool = False  # inline local refs and retain fields required at finish
 
 
 NVIDIA_NIM_HOST = "integrate.api.nvidia.com"

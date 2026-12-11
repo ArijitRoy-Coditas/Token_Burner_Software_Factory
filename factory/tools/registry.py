@@ -253,12 +253,44 @@ def _tool_schema(name: str) -> dict[str, Any]:
     }
 
 
-def finish_schema(output_model: type[BaseModel] | None) -> dict[str, Any]:
+def _inline_finish_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline only this Pydantic schema's local definitions, with expansion bounds."""
+    definitions = schema.get("$defs", {})
+    remaining = 8192
+
+    def expand(node: Any, stack: tuple[str, ...] = (), depth: int = 0) -> Any:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 48:
+            raise ValueError("finish schema expansion limit exceeded")
+        if isinstance(node, list):
+            return [expand(item, stack, depth + 1) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = node["$ref"]
+            prefix = "#/$defs/"
+            if not isinstance(ref, str) or not ref.startswith(prefix):
+                raise ValueError("finish schema references must stay in local definitions")
+            key = ref[len(prefix):].replace("~1", "/").replace("~0", "~")
+            if key in stack or not isinstance(definitions.get(key), dict):
+                raise ValueError(f"recursive or unresolved local finish schema definition: {key}")
+            resolved = expand(definitions[key], (*stack, key), depth + 1)
+            siblings = {k: v for k, v in node.items() if k != "$ref"}
+            return {**resolved, **expand(siblings, stack, depth + 1)}
+        return {k: expand(v, stack, depth + 1) for k, v in node.items() if k != "$defs"}
+
+    return expand(schema)
+
+
+def finish_schema(output_model: type[BaseModel] | None, *,
+                  structured: bool = False) -> dict[str, Any]:
     """The ``finish`` tool: its arguments are the role's output model (§8.2)."""
     if output_model is None:
         parameters: dict[str, Any] = {"type": "object", "properties": {}}
     else:
-        parameters = without_required(relax_schema(output_model.model_json_schema()))
+        relaxed = relax_schema(output_model.model_json_schema())
+        parameters = _inline_finish_defs(relaxed) if structured else without_required(relaxed)
     return {
         "type": "function",
         "function": {
@@ -270,10 +302,11 @@ def finish_schema(output_model: type[BaseModel] | None) -> dict[str, Any]:
     }
 
 
-def tool_schemas(tool_names: list[str], output_model: type[BaseModel] | None) -> list[dict[str, Any]]:
+def tool_schemas(tool_names: list[str], output_model: type[BaseModel] | None, *,
+                 structured_finish: bool = False) -> list[dict[str, Any]]:
     """OpenAI tool definitions for a job's tools, with ``finish`` last."""
     schemas = [_tool_schema(name) for name in tool_names if name in _SCHEMAS]
-    schemas.append(finish_schema(output_model))
+    schemas.append(finish_schema(output_model, structured=structured_finish))
     return schemas
 
 
