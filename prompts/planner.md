@@ -13,7 +13,7 @@ Rules:
 3. Order tasks so each builds on finished work. Set depends_on precisely. Tasks that touch different files and only depend on the contract may run in parallel: mark them parallel_safe true.
 4. Every acceptance criterion id must appear in at least one task's covers.
 5. Every task changes or creates specific files. Its check must use a verified available name: "test", "build", "lint", or "test_single:<repo-relative test file>". Use "test" for a Python library with pytest but no build command. Include related tests in their implementing task when the change is small. Prefer a new test file with a full test check when the ticket requires preserving existing tests unchanged.
-6. Between 1 and 12 tasks. Fewer is better if each stays small.
+6. Between 1 and 12 tasks. A small feature in one existing module, with its tests, should be exactly ONE task. Cover preservation criteria in that task; never schedule a second implementation of behavior already covered. If existing tests must be preserved, name a NEW test file in files_hint, not the existing test file.
 7. Use file paths that exist in repo_map, or new paths that follow its conventions.
 
 Call finish with: tasks (id T1, T2, … ; title; kind; description of 3-8 sentences saying exactly what to change and where; files_hint; depends_on; covers; check; parallel_safe).
