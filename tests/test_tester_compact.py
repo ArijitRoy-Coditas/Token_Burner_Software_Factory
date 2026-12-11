@@ -157,3 +157,13 @@ def test_compact_profile_can_use_single_criterion_batches(tmp_path):
     assert [b.criteria for b in compact_batches(Acceptance(criteria=criteria), batch_size)] == [
         criteria[:1], criteria[1:],
     ]
+
+
+def test_single_criterion_finish_is_flat_and_converts_to_strict_coverage():
+    from factory.models import TesterSingleOutput
+
+    schema = TesterSingleOutput.model_json_schema()
+    assert set(schema["required"]) == {"target_path", "criterion_id", "source"}
+    assert all(p["type"] == "string" for p in schema["properties"].values())
+    out = TesterSingleOutput(target_path="test_one.py", criterion_id="AC-3", source="def test_one(): pass")
+    assert out.as_compact().files[0].covers == ["AC-3"]

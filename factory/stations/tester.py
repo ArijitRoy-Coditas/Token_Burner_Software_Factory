@@ -50,6 +50,7 @@ from factory.models import (
     TesterCompactFile,
     TesterCompactOutput,
     TesterOutput,
+    TesterSingleOutput,
     UiChecks,
 )
 from factory.runstore import RunStore, atomic_write_json
@@ -241,7 +242,10 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
                         f"Do not test other IDs in the full spec. Use a unique filename with batch{i} in it; "
                         f"for pytest use test_hidden_batch{i}.py. Keep the test code short, with no docstrings.")
 
-            def validate(out: TesterCompactOutput, current: Acceptance = batch) -> list[str]:
+            single = size == 1 and len(batch.criteria) == 1 and batch.criteria[0].type in ("api", "logic")
+
+            def validate(result: TesterCompactOutput | TesterSingleOutput, current: Acceptance = batch) -> list[str]:
+                out = result.as_compact() if isinstance(result, TesterSingleOutput) else result
                 errors = validate_compact_output(out, current, commands.runner, worktree)
                 errors += [f"{f.target_path}: filename already used by another batch; choose a different test filename"
                            for f in out.files if f.target_path in files]
@@ -253,9 +257,10 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
                           if size == 1 else acceptance_text if len(batches) == 1 else batch.model_dump_json())
             outcome = run_role(
                 client=client, store=store, config=config, role="tester_compact",
-                model=config.model_for_role("tester"), output_model=TesterCompactOutput,
+                model=config.model_for_role("tester"), output_model=TesterSingleOutput if single else TesterCompactOutput,
                 template_vars={"spec": spec_text, "acceptance": batch_text,
-                               "runner": commands.runner, "test_context": context, "batch_instructions": hook},
+                               "runner": commands.runner, "test_context": context, "batch_instructions": hook,
+                               "single_criterion": batch.criteria[0].id if single else None},
                 workdir=worktree, write_base=None, env=env,
                 transcript_ident="tester" if len(batches) == 1 else f"tester-batch{i}",
                 max_steps=config.limits.agent_max_steps, events=events,
@@ -269,9 +274,10 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
                                          cost_usd=previous.cost_usd + result.cost_usd,
                                          duration_s=previous.duration_s + result.duration_s)
             previous = outcome.result
-            compact: TesterCompactOutput | None = outcome.output  # type: ignore[assignment]
-            if compact is None:
+            if outcome.output is None:
                 return TesterResult(outcome, None)
+            compact = outcome.output.as_compact() if isinstance(outcome.output, TesterSingleOutput) else outcome.output
+            assert isinstance(compact, TesterCompactOutput)
             converted = compact.as_tester_output()
             output.files.extend(converted.files)
             output.ui_checks.extend(converted.ui_checks)

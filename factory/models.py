@@ -1094,6 +1094,24 @@ class TesterCompactOutput(Contract):
                             ui_checks=self.ui_checks, notes=self.notes)
 
 
+class TesterSingleOutput(Contract):
+    """Flat native finish for one acceptance criterion on compatible profiles."""
+    target_path: RelPath
+    criterion_id: AcId
+    source: Annotated[str, Field(min_length=1, max_length=TESTER_COMPACT_SOURCE_MAX_CHARS)]
+
+    @field_validator("source")
+    @classmethod
+    def _not_blank(cls, source: str) -> str:
+        if not source.strip():
+            raise ValueError("source must be the test file's code, not blank")
+        return source
+
+    def as_compact(self) -> TesterCompactOutput:
+        return TesterCompactOutput(files=[TesterCompactFile(
+            target_path=self.target_path, covers=[self.criterion_id], source=self.source,
+        )])
+
 PlannerOutput = Plan
 
 
