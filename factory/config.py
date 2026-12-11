@@ -83,10 +83,16 @@ class RoleConfig(_Section):
     engine: EngineName | None = None
 
 
+class TesterRoleConfig(RoleConfig):
+    # Opt-in compact protocol (§23.26): no tools, one structured finish with the
+    # test sources, validated and written by the factory. Default: the tool protocol.
+    compact: bool = False
+
+
 class RolesConfig(_Section):
     mapper: RoleConfig | None = None
     analyst: RoleConfig | None = None
-    tester: RoleConfig | None = None
+    tester: TesterRoleConfig | None = None
     planner: RoleConfig | None = None
     builder: RoleConfig | None = None
     reviewer: RoleConfig | None = None
@@ -176,6 +182,10 @@ class FactoryConfig(_Section):
     def model_for_role(self, role: Role) -> str:
         override = self._role(role)
         return override.model if override and override.model else self.default.model
+
+    def tester_compact(self) -> bool:
+        """The opt-in compact Tester protocol (§23.26); off unless ``roles.tester.compact``."""
+        return bool(self.roles.tester and self.roles.tester.compact)
 
     def engine_for_role(self, role: Role) -> EngineName:
         override = self._role(role)

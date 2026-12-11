@@ -1,0 +1,16 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "files": "[{\"target_path\": \"test_subtract_hidden.py\", \"source\": \"from calc import subtract\\n\\n\\ndef test_ac1_subtract_returns_a_minus_b():\\n    assert subtract(5, 3) == 2\\n\", \"covers\": [\"AC-1\"]}]",
+        "ui_checks": [],
+        "notes": "files sent as a JSON-encoded string, as NVIDIA Nemotron does"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 60
+  }
+}

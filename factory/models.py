@@ -1042,6 +1042,49 @@ class TesterOutput(Contract):
     notes: str = ""
 
 
+TESTER_COMPACT_MAX_FILES = 6
+TESTER_COMPACT_SOURCE_MAX_CHARS = 32768
+TESTER_COMPACT_FILES_JSON_MAX_CHARS = TESTER_COMPACT_MAX_FILES * TESTER_COMPACT_SOURCE_MAX_CHARS + 8192
+
+
+class TesterCompactFile(Contract):
+    """One hidden test returned inline by the compact Tester (§23.26)."""
+    target_path: RelPath
+    source: Annotated[str, Field(min_length=1, max_length=TESTER_COMPACT_SOURCE_MAX_CHARS)]
+    covers: Annotated[list[AcId], Field(min_length=1)]
+
+    @field_validator("source")
+    @classmethod
+    def _not_blank(cls, source: str) -> str:
+        if not source.strip():
+            raise ValueError("source must be the test file's code, not blank")
+        return source
+
+
+class TesterCompactOutput(Contract):
+    """The compact Tester's single structured finish (§23.26): no tools, the
+    factory validates and materializes ``files`` itself."""
+    files: Annotated[list[TesterCompactFile], Field(max_length=TESTER_COMPACT_MAX_FILES)] = []
+    ui_checks: list[UiCheck] = []
+    notes: str = ""
+
+    @field_validator("files", mode="before")
+    @classmethod
+    def _decode_files(cls, value: Any) -> Any:
+        return decode_json_field(value, expected=list, max_chars=TESTER_COMPACT_FILES_JSON_MAX_CHARS,
+                                 field="files")
+
+    @field_validator("files")
+    @classmethod
+    def _unique_targets(cls, files: list[TesterCompactFile]) -> list[TesterCompactFile]:
+        _require_unique((f.target_path for f in files), "target_path")
+        return files
+
+    def as_tester_output(self) -> TesterOutput:
+        return TesterOutput(files=[TesterFile(target_path=f.target_path, covers=f.covers) for f in self.files],
+                            ui_checks=self.ui_checks, notes=self.notes)
+
+
 PlannerOutput = Plan
 
 
@@ -1061,6 +1104,7 @@ ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
     "analyst": AnalystOutput,
     "tester": TesterOutput,
     "tester_recheck": TesterRecheckOutput,
+    "tester_compact": TesterCompactOutput,
     "planner": PlannerOutput,
     "builder": BuilderOutput,
     "reviewer": ReviewOutput,

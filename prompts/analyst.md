@@ -12,7 +12,7 @@ Steps:
    - specific (names, fields, numbers, texts the ticket gives),
    - tagged with one type: api, ui, logic, non_functional.
 4. If the ticket mentions a page, screen or "looks good on phone", add ui criteria for phone and desktop.
-5. Do not add a criterion for "existing behaviour keeps working": the factory adds it automatically as AC-0.
+5. Number your acceptance criteria AC-1, AC-2, AC-3, and so on, starting at AC-1. Do not use AC-0 in your acceptance list or assign it to a feature. The factory handles existing-behaviour regression separately.
 6. For anything unclear: choose the most reasonable reading that fits the existing code, and record it under Assumptions. Only if two readings would lead to very different software AND the code gives no hint, set blocking_question (with 2-3 options and your recommended default).
 7. Call finish with spec_md (sections exactly as below), acceptance (list), assumptions (list), blocking_question (null, or question + 2-3 options + your recommended default). Each source_quote must be copied exactly from the ticket.
 

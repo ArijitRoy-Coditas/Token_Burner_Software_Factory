@@ -35,6 +35,7 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "analyst": ("list_files", "read_file", "search"),
     "tester": ("list_files", "read_file", "search", "write_file"),
     "tester_recheck": ("list_files", "read_file", "search"),
+    "tester_compact": (),  # opt-in compact Tester: finish only (§23.26)
     "planner": ("list_files", "read_file", "search"),
     "builder": (
         "list_files", "read_file", "search", "write_file", "edit_file",

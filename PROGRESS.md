@@ -293,6 +293,10 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - Live NVIDIA Nemotron blockers: shared `decode_json_field` (bounded, decoded once, SPEC §23.24) opted in for
   MapperOutput.commands (run 20261211-192959) and AnalystOutput.acceptance / blocking_question "None" (run
   20261211-194808); tests/test_mapper_commands_string.py, tests/test_analyst_json_fields.py.
+- Opt-in `nvidia_enable_thinking` per model (SPEC §23.25), official NIM endpoint only; tests/test_nvidia_thinking.py.
+- Opt-in compact Tester (`roles.tester.compact`, SPEC §23.26): no tools, one structured finish with test sources,
+  validated in memory then written under hidden_tests/files; default protocol unchanged; tests/test_tester_compact.py.
+  Not yet tried on a live NVIDIA run.
 - Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
 
 ## Pending small items (do before or during M2)

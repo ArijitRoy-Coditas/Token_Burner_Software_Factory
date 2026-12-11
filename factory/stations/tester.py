@@ -14,16 +14,30 @@ repo at the **base commit**:
   worktree and lists tests that already pass (``unexpected_passes``).
 
 Runs synchronously after the Analyst (SPEC §5.1 runs it concurrently; §23.21).
+
+Opt-in compact protocol (``roles.tester.compact``, §23.26): the Tester gets no
+tools, only the spec, criteria, runner and bounded base test context, and
+returns every test's source in one finish; code validates it in memory with the
+same rules, writes it under ``hidden_files_dir``, and continues as above.
 """
 
 import ast
+import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from factory.config import FactoryConfig
 from factory.events import EventWriter
-from factory.gates.hidden import AC_IN_NAME, copy_hidden, run_file, target_problem, uncovered
+from factory.gates.hidden import (
+    AC_IN_NAME,
+    HiddenTargetError,
+    copy_hidden,
+    run_file,
+    target_problem,
+    uncovered,
+)
 from factory.gates.integrity import is_test_file, run_git
 from factory.gates.runner import RunEnv
 from factory.llm.client import LLMClient
@@ -33,6 +47,7 @@ from factory.models import (
     HiddenTestFile,
     HiddenTestManifest,
     RedCheck,
+    TesterCompactOutput,
     TesterOutput,
     UiChecks,
 )
@@ -52,11 +67,22 @@ def validate_tester_output(output: TesterOutput, acceptance: Acceptance, files_r
     """Code checks on the Tester's output (repair messages; empty = ok). With
     ``base_worktree``, a destination that exists at base or runs through a
     symlink is refused (the gate would refuse it too, §23.22)."""
+    texts: dict[str, str | None] = {}
+    for f in output.files:
+        stored = files_root / f.target_path
+        texts[f.target_path] = stored.read_text(encoding="utf-8", errors="replace") if stored.is_file() else None
+    return _check_files(output, texts, acceptance, runner, base_worktree)
+
+
+def _check_files(output: TesterOutput, texts: Mapping[str, str | None], acceptance: Acceptance, runner: str,
+                 base_worktree: Path | None) -> list[str]:
+    """The per-file and coverage rules shared by both Tester protocols; ``texts``
+    maps each target to its source (None = never written)."""
     errors: list[str] = []
     known = {c.id for c in acceptance.criteria}
     for f in output.files:
-        stored = files_root / f.target_path
-        if not stored.is_file():
+        text = texts.get(f.target_path)
+        if text is None:
             errors.append(f"{f.target_path}: listed in files but never written with write_file")
             continue
         if not is_test_file(f.target_path, runner):  # type: ignore[arg-type]
@@ -66,7 +92,6 @@ def validate_tester_output(output: TesterOutput, acceptance: Acceptance, files_r
             errors.append(f"{f.target_path}: covers unknown criteria {', '.join(unknown)}")
         if base_worktree is not None and (problem := target_problem(base_worktree, f.target_path)):
             errors.append(problem)
-        text = stored.read_text(encoding="utf-8", errors="replace")
         if f.target_path.endswith(".py"):
             try:
                 ast.parse(text, filename=f.target_path)
@@ -85,6 +110,63 @@ def validate_tester_output(output: TesterOutput, acceptance: Acceptance, files_r
     return errors
 
 
+def validate_compact_output(output: TesterCompactOutput, acceptance: Acceptance, runner: str,
+                            base_worktree: Path) -> list[str]:
+    """The compact Tester's finish, checked in memory before anything is written
+    (§23.26): the same file, syntax and coverage rules, and never an empty result."""
+    if not output.files and not output.ui_checks:
+        return ["the result is empty: return files with each test's target_path, source and covers"]
+    texts = {f.target_path: f.source for f in output.files}
+    return [e.replace("never written with write_file", "has no source")
+            for e in _check_files(output.as_tester_output(), texts, acceptance, runner, base_worktree)]
+
+
+def materialize_compact(output: TesterCompactOutput, files_root: Path) -> None:
+    """Write validated compact sources under ``files_root`` (the hidden-tests
+    directory, emptied first: only the Tester writes there). Each target must
+    stay inside it; a file is created, never replaced."""
+    if files_root.exists():
+        shutil.rmtree(files_root)
+    files_root.mkdir(parents=True)
+    root = files_root.resolve()
+    for f in output.files:
+        target = files_root / f.target_path
+        if not target.resolve().is_relative_to(root) or target.resolve() == root:
+            raise HiddenTargetError(f"{f.target_path}: resolves outside the hidden tests directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "x", encoding="utf-8") as handle:
+            handle.write(f.source)
+
+
+TEST_CONTEXT_MAX_LISTED = 40
+TEST_CONTEXT_MAX_FILES = 2
+TEST_CONTEXT_MAX_LINES = 60
+TEST_CONTEXT_MAX_CHARS = 4000
+_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
+
+
+def base_test_context(worktree: Path, runner: str, spec_text: str, env: Mapping[str, str]) -> str:
+    """Bounded base-commit test context for the compact Tester: the tracked test
+    file names and the head of at most two of them, most relevant to the spec
+    first (by shared words in the path). Regular files inside the worktree only."""
+    tracked = run_git(worktree, ["ls-files", "-z"], env).stdout.split("\0")
+    tests = sorted(p for p in tracked if p and is_test_file(p, runner))  # type: ignore[arg-type]
+    if not tests:
+        return "(no existing test files at the base commit)"
+    words = set(_WORD.findall(spec_text.lower()))
+    ranked = sorted(tests, key=lambda p: (-len(words & set(_WORD.findall(p.lower()))), len(p), p))
+    root = worktree.resolve()
+    parts = ["Existing test files: " + ", ".join(tests[:TEST_CONTEXT_MAX_LISTED])
+             + (f" (+{len(tests) - TEST_CONTEXT_MAX_LISTED} more)" if len(tests) > TEST_CONTEXT_MAX_LISTED else "")]
+    for rel in ranked[:TEST_CONTEXT_MAX_FILES]:
+        path = worktree / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:TEST_CONTEXT_MAX_LINES]
+        parts.append(f"--- {rel} (first {len(lines)} lines) ---\n" + "\n".join(lines)[:TEST_CONTEXT_MAX_CHARS])
+    return "\n\n".join(parts)
+
+
 def _manifest_files(output: TesterOutput) -> list[HiddenTestFile]:
     return [HiddenTestFile(target_path=f.target_path, stored_as=f"files/{f.target_path}", covers=f.covers)
             for f in output.files]
@@ -95,6 +177,10 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
                commands: Commands, env: Mapping[str, str], test_env_for: Callable[[Path], Mapping[str, str]],
                events: EventWriter | None = None) -> TesterResult:
     """Run the Tester at ``base``, validate, red-check and write the manifest."""
+    if config.tester_compact():
+        return _run_compact(client, store, config, repo=repo, base=base, spec_text=spec_text,
+                            acceptance=acceptance, acceptance_text=acceptance_text, commands=commands,
+                            env=env, test_env_for=test_env_for, events=events)
     files_root = store.hidden_files_dir
     files_root.mkdir(parents=True, exist_ok=True)
     worktree = store.tester_worktree
@@ -114,6 +200,48 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
     output: TesterOutput | None = outcome.output  # type: ignore[assignment]
     if output is None:
         return TesterResult(outcome, None)
+    return _finish(store, config, repo, base, commands, output, env, test_env_for, outcome)
+
+
+def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, repo: Path, base: str,
+                 spec_text: str, acceptance: Acceptance, acceptance_text: str, commands: Commands,
+                 env: Mapping[str, str], test_env_for: Callable[[Path], Mapping[str, str]],
+                 events: EventWriter | None) -> TesterResult:
+    """The opt-in compact protocol (§23.26): no tools; one structured finish whose
+    sources the factory validates, then writes under ``hidden_files_dir``."""
+    files_root = store.hidden_files_dir
+    worktree = store.tester_worktree
+    add_detached_worktree(repo, worktree, base, env)
+    try:
+        context = base_test_context(worktree, commands.runner, spec_text, env)
+        outcome = run_role(
+            client=client, store=store, config=config, role="tester_compact",
+            model=config.model_for_role("tester"), output_model=TesterCompactOutput,
+            template_vars={"spec": spec_text, "acceptance": acceptance_text, "runner": commands.runner,
+                           "test_context": context},
+            workdir=worktree, write_base=None, env=env, transcript_ident="tester",
+            max_steps=config.limits.agent_max_steps, events=events,
+            extra_validate=lambda out: validate_compact_output(  # type: ignore[arg-type]
+                out, acceptance, commands.runner, worktree),
+        )
+        compact: TesterCompactOutput | None = outcome.output  # type: ignore[assignment]
+        if compact is None:
+            return TesterResult(outcome, None)
+        materialize_compact(compact, files_root)
+        output = compact.as_tester_output()
+        if validate_tester_output(output, acceptance, files_root, commands.runner, worktree):
+            shutil.rmtree(files_root)  # cannot happen after the in-memory check; fail closed anyway
+            outcome.output = None
+            return TesterResult(outcome, None)
+    finally:
+        remove_worktree(repo, worktree, env)
+    return _finish(store, config, repo, base, commands, output, env, test_env_for, outcome)
+
+
+def _finish(store: RunStore, config: FactoryConfig, repo: Path, base: str, commands: Commands,
+            output: TesterOutput, env: Mapping[str, str], test_env_for: Callable[[Path], Mapping[str, str]],
+            outcome: AgentOutcome) -> TesterResult:
+    """Red check, manifest and UI checks for a validated Tester output."""
     manifest = HiddenTestManifest(files=_manifest_files(output))
     manifest.red_check = red_check(store, repo, base, commands, manifest, env, test_env_for,
                                    timeout=config.limits.command_timeout_seconds,

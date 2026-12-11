@@ -34,7 +34,8 @@ def make_ticket(path: Path) -> Path:
     return path
 
 
-def make_config(tmp_path: Path, scenario: str = "e2e", limits: dict[str, int] | None = None) -> FactoryConfig:
+def make_config(tmp_path: Path, scenario: str = "e2e", limits: dict[str, int] | None = None,
+                roles: dict[str, object] | None = None) -> FactoryConfig:
     data: dict[str, object] = {
         "team": "agent-grid",
         "home": str(tmp_path / "home"),
@@ -44,10 +45,13 @@ def make_config(tmp_path: Path, scenario: str = "e2e", limits: dict[str, int] | 
     }
     if limits:
         data["limits"] = limits
+    if roles:
+        data["roles"] = roles
     return FactoryConfig.model_validate(data)
 
 
-def run_scenario(tmp_path: Path, scenario: str, limits: dict[str, int] | None = None):
+def run_scenario(tmp_path: Path, scenario: str, limits: dict[str, int] | None = None,
+                 roles: dict[str, object] | None = None):
     """Start and run a fresh FakeLLM run; returns (outcome, store, source repo base sha)."""
     from factory.llm.client import LLMClient
     from factory.orchestrator import Orchestrator
@@ -56,7 +60,7 @@ def run_scenario(tmp_path: Path, scenario: str, limits: dict[str, int] | None = 
     source = tmp_path / "source"
     base = make_repo(source)
     ticket = make_ticket(tmp_path / "ticket.md")
-    config = make_config(tmp_path, scenario, limits)
+    config = make_config(tmp_path, scenario, limits, roles)
     with LLMClient(config) as client:
         orch = Orchestrator.start(config, client, ticket_path=ticket, repo_source=source, skip_doctor=True)
         outcome = orch.run()

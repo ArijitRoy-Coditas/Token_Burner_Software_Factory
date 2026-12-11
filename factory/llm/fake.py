@@ -62,6 +62,7 @@ MINIMAL_OUTPUTS: dict[str, dict[str, Any]] = {
     },
     "tester": {},
     "tester_recheck": {"decision": "keep", "reason": "fake"},
+    "tester_compact": {},
     "planner": {"tasks": []},
     "builder": {"status": "done", "summary": "fake"},
     "reviewer": {"verdict": "approve"},

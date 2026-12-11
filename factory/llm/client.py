@@ -85,7 +85,7 @@ MAX_LISTED_MODELS = 5000  # list_models keeps at most this many ids
 _PING_OK_RE = re.compile(r"\bOK\b", re.I)
 TRIM_KEEP_LAST = 6
 EMPTY_REMINDER = "Your reply was empty. Use a tool or call finish."
-WARM_ROLES = frozenset({"analyst", "tester", "tester_recheck"})  # temperature 0.4
+WARM_ROLES = frozenset({"analyst", "tester", "tester_recheck", "tester_compact"})  # temperature 0.4
 _CONTEXT_RE = re.compile(
     r"context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long", re.I
 )

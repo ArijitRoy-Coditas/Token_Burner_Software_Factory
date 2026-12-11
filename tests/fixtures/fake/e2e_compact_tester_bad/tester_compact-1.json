@@ -1,0 +1,38 @@
+{
+  "tool_calls": [
+    {
+      "name": "write_file",
+      "arguments": {
+        "path": "calc.py",
+        "content": "def subtract(a, b):\n    return a - b\n"
+      }
+    },
+    {
+      "name": "finish",
+      "arguments": {
+        "files": [
+          {
+            "target_path": "calc.py",
+            "source": "def subtract(a, b):\n    return a - b\n",
+            "covers": [
+              "AC-1"
+            ]
+          },
+          {
+            "target_path": "test_subtract_hidden.py",
+            "source": "def test_ac1(:\n",
+            "covers": [
+              "AC-1"
+            ]
+          }
+        ],
+        "ui_checks": [],
+        "notes": "app code and a broken test"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 60
+  }
+}
