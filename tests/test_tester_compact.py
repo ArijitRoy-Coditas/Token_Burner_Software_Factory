@@ -167,3 +167,20 @@ def test_single_criterion_finish_is_flat_and_converts_to_strict_coverage():
     assert all(p["type"] == "string" for p in schema["properties"].values())
     out = TesterSingleOutput(target_path="test_one.py", criterion_id="AC-3", source="def test_one(): pass")
     assert out.as_compact().files[0].covers == ["AC-3"]
+
+
+def test_ui_batch_is_left_out_when_ui_checks_are_disabled():
+    """Live run 20261211-231323: with ui_checks disabled the UI-only batch still ran,
+    the model mangled its files/ui_checks JSON three times and the whole run failed (§23.29)."""
+    from factory.models import Acceptance, AcceptanceCriterion
+    from factory.stations.tester import compact_batches
+
+    def crit(n: int, kind: str) -> AcceptanceCriterion:
+        return AcceptanceCriterion(id=f"AC-{n}", statement="behavior", type=kind,
+                                   source_quote="behavior", how_to_verify="test")
+
+    acceptance = Acceptance(criteria=[crit(1, "api"), crit(2, "logic"), crit(3, "ui")])
+    with_ui = compact_batches(acceptance, 1)
+    without_ui = compact_batches(acceptance, 1, include_ui=False)
+    assert [[c.id for c in b.criteria] for b in with_ui] == [["AC-1"], ["AC-2"], ["AC-3"]]
+    assert [[c.id for c in b.criteria] for b in without_ui] == [["AC-1"], ["AC-2"]]

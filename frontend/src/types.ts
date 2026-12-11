@@ -8,6 +8,23 @@ export interface Task {
   review_rounds: number;
   branch: string | null;
   commit: string | null;
+  reason?: string | null;
+}
+
+/** `/api/task`: one task's story (SPEC §23.31). */
+export interface TaskDetail {
+  task: Task;
+  plan: { id: string; title: string; kind: string; description: string; files_hint: string[]; depends_on: string[];
+          covers: string[]; check: string } | null;
+  runs: {
+    n: number; status: string | null; summary: string; files_changed: string[]; notes: string;
+    checks_run: { command: string; exit_code: number | null }[];
+    gate: { passed: boolean; checks: { name: string; passed: boolean; detail: string }[]; feedback: string } | null;
+  }[];
+  reviews: { n: number; verdict: string; issues: { severity: string; file: string | null; message: string }[] }[];
+  problems: { ts: string; type: string; role: string | null; detail: string }[];
+  transcripts: string[];
+  changes: string;
 }
 
 export interface RunState {
@@ -149,3 +166,18 @@ export interface CompareRow {
   cost_usd: number; wall_s: number; commits: number; tests_passing: number; tests_total: number;
 }
 export interface ReportResponse { report: RunReport; compare: CompareRow[] }
+
+/** `/api/ticket`: the run's ticket and, once written, its acceptance criteria. */
+export interface RunTicket {
+  ticket: string;
+  criteria: { id: string; type: string; statement: string }[];
+}
+
+/** `/api/qa`: the latest QA pass, or null before QA has run (SPEC §23.30). */
+export interface QAReport {
+  cycle: number;
+  status: "done" | "invalid" | "skipped";
+  note: string;
+  results: { id: string; verdict: "pass" | "fail" | "not_testable"; evidence: string[]; expected: string; observed: string; reason: string }[];
+  evidence: { id: string; action: string; criterion: string | null; expect: string; request: string; output: string }[];
+}

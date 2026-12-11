@@ -62,6 +62,9 @@ def task_branch(run_id: str, task_id: str) -> str:
     return f"factory/{run_id}-{task_id}"
 
 
+FAIL_REASON_MAX_CHARS = 600
+
+
 @dataclass
 class TaskResult:
     status: str  # "approved" | "failed"
@@ -279,6 +282,7 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
 
     while runs < max_runs:
         if ctx.budget.exhausted():
+            fail_reason = fail_reason or "the run's token or time budget ran out"
             break
         runs += 1
         # Rebuilt each run: an install puts the worktree's new .venv on PATH.
@@ -348,6 +352,8 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
                           gate=gate, dependencies_installed=installed,
                           review=review_kind, review_rounds=rounds)
 
+    if fail_reason is None and feedback:  # §23.31: say what actually stopped it
+        fail_reason = f"last problem after {runs} builder run(s): {feedback.strip()}"[:FAIL_REASON_MAX_CHARS]
     # Everything is committed (checkpoint after each run); keep the branch.
     save("task stopped")
     head = run_git(worktree, ["rev-parse", "HEAD"], git_env).stdout.strip()

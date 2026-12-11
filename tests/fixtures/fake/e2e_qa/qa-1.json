@@ -1,0 +1,21 @@
+{
+  "tool_calls": [
+    {
+      "name": "call_function",
+      "arguments": {
+        "criterion": "AC-1",
+        "expect": "subtract(5, 3) returns 2",
+        "module": "calc",
+        "function": "subtract",
+        "args": [
+          5,
+          3
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 300,
+    "completion_tokens": 40
+  }
+}

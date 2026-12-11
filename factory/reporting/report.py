@@ -36,7 +36,7 @@ from factory.models import (
 )
 from factory.runstore import RunStore, atomic_write_json, is_valid_run_id, read_model_or_none
 
-TERMINAL_PHASES = ("done", "failed", "stopped")
+TERMINAL_PHASES = ("done", "partial", "failed", "stopped")
 STOP_REASON = "STOP requested"
 RESUME_REASON = "resumed"
 LONG_TASK_RUNS = 2  # "any task with more than 2 builder runs"

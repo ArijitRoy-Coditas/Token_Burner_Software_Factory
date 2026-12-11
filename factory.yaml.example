@@ -59,6 +59,17 @@ ui_checks:
   enabled: true
   start_timeout_seconds: 120
 
+# Post-build QA agent (SPEC §11.8): uses the finished app per acceptance criterion
+# and records evidence. hidden_tests: gate | advisory | off (what the up-front
+# Tester's tests do while QA is on).
+qa:
+  enabled: false
+  # model: gptoss
+  max_steps: 40
+  start_timeout_seconds: 30
+  request_timeout_seconds: 10
+  hidden_tests: advisory
+
 github:
   enabled: false
   upstream: https://github.com/org/repo

@@ -56,15 +56,22 @@ def test_gate_failure_retries_builder_with_feedback(tmp_path: Path) -> None:
 
 def test_exhausted_task_fails_and_dependents_are_skipped(tmp_path: Path) -> None:
     outcome, store, base = run_scenario(tmp_path, "e2e_skip", limits={"task_max_builder_runs": 2})
-    assert outcome == "failed"
-    assert "required tasks were not completed" in (store.load_state().stuck_on or "")
-    assert not any(e.station == "ship" and e.detail.get("action") == "open_pr"
-                   for e in read_events(store.events_jsonl))
+    # T3 merged and every final check passed, but T1/T2 did not: the merged work is
+    # handed over as a partial run with an honest PR, never as done (§23.28).
+    assert outcome == "partial"
+    stuck = store.load_state().stuck_on or ""
+    assert stuck.startswith("partial:") and "required tasks were not completed" in stuck
+    prs = [e.detail for e in read_events(store.events_jsonl) if e.detail.get("action") == "open_pr"]
+    assert len(prs) == 1 and prs[0]["title"].startswith("factory (partial):")
 
     state = store.load_state()
     by_id = {t.id: t for t in state.tasks}
     assert (by_id["T1"].status, by_id["T1"].builder_runs) == ("failed", 2)
     assert (by_id["T2"].status, by_id["T2"].builder_runs) == ("skipped", 0)
+    # §23.31: the state says what actually stopped each task, for the dashboard's "why" column.
+    assert by_id["T1"].reason.startswith("last problem after 2 builder run(s): ")
+    assert by_id["T2"].reason == "skipped: depends on T1 (failed)"
+    assert by_id["T3"].reason is None
     assert by_id["T3"].status == "merged"  # the run continues with independent tasks
 
     # T2 never got a builder; only T1's two runs and T3's run happened.

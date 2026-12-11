@@ -1,0 +1,25 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "results": [
+          {
+            "id": "AC-1",
+            "verdict": "pass",
+            "evidence": [
+              "E1"
+            ],
+            "expected": "subtract(5, 3) returns 2",
+            "observed": "returned 2 (int)"
+          }
+        ],
+        "notes": "checked through the public function"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 320,
+    "completion_tokens": 50
+  }
+}

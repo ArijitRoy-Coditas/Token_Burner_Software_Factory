@@ -607,6 +607,17 @@ ui_checks:
   enabled: true
   start_timeout_seconds: 120
 
+# Post-build QA agent (SPEC §11.8): uses the finished app per acceptance criterion
+# and records evidence. hidden_tests: gate | advisory | off (what the up-front
+# Tester's tests do while QA is on).
+qa:
+  enabled: false
+  # model: gptoss
+  max_steps: 40
+  start_timeout_seconds: 30
+  request_timeout_seconds: 10
+  hidden_tests: advisory
+
 github:
   enabled: false
   upstream: https://github.com/org/repo
@@ -895,6 +906,26 @@ These commands are written into `commands.json.test` by the adapter (the Mapper 
 6. Write `final_gate-<n>.json`; remove the `gate/` worktree.
 7. If failed: the **fixer** agent (not the planner) reads the failure list (test names, JUnit messages, AC ids, UI expectation failures, screenshot paths, plus failed/skipped tasks with their last feedback) and outputs fix tasks in `plan.json` format. Code validates them: ids continue from the last task; `kind: fix`; `depends_on` only among the new fix tasks; at most 6 fix tasks per cycle and 20 tasks in total; AC coverage is not required. Valid tasks are appended and the build loop resumes.
 8. **Suspect hidden tests:** the fixer may flag a hidden test as possibly wrong. The orchestrator then gives the Tester only the spec, that test's source and its failure message (never the implementation); the Tester (prompt `prompts/tester_recheck.md`, output `TesterRecheckOutput`) either keeps it or rewrites it once; for this job only, `write_file` may overwrite that one file. A rewritten test is marked in `summary.md`. Hidden tests are never silently dropped.
+
+
+### 11.8 QA agent (opt-in, `qa.enabled`)
+
+After build, tests, ratchet and task checks, in the same `gate/` worktree (the merged run branch), the **QA agent** checks the finished software against every acceptance criterion by using it, never by reading it (`stations/qa.py`, `tools/qa.py`, `prompts/qa.md`). Skipped (row failed) when the build failed.
+
+1. **Inputs.** The ticket text (without intake's provenance footer), the api/logic/ui criteria (id, type, statement, ticket quote), the tracked file names (≤ 60) and `commands.json.start` or "none".
+2. **Tools (role `qa`; no file tools).**
+   - `start_app(command?)`: `commands.json.start`, or a command the agent takes from the ticket. A proposed command must pass the §10.2 danger check, begin with `python`, `python3`, `node` or `npm`, and use no absolute, `~` or `..` path. `{port}` (a free loopback port, also in `PORT`) and `{data_dir}` (`.factory/qa-data`, kept across restarts) are filled in by code. It runs via `shlex.split`, with the scrubbed env, in its own process group. Ready when GET / answers within `start_timeout_seconds`; an exit or timeout returns the log tail.
+   - `restart_app()`: the same command and data directory (persistence checks).
+   - `http_request(criterion, expect, method, path, json | raw_body, content_type?)`: an app path only (never a URL), 127.0.0.1, `trust_env=False`, no redirects, `request_timeout_seconds`. Body shown up to 1,500 chars.
+   - `call_function(criterion, expect, module, function, args, kwargs)`: a public function of a **tracked** project module, JSON arguments over stdin, `python -c` with a 15 s timeout. Shows the return value's repr and type, or the exception class and message.
+   - Every `http_request` / `call_function` must name its criterion and its `expect`ation **before** it runs. Code records each action as evidence `E<n>` (`QAEvidence`: action, criterion, expect, request, output); the model never writes evidence.
+3. **Finish** (`QAOutput`): `results` of `{id, verdict: pass|fail|not_testable, evidence: [E…], expected, observed, reason}`. Station repairs (§23.6) until:
+   - every api/logic criterion has exactly one verdict and no id is unknown;
+   - pass/fail cites existing evidence, at least one item made for that criterion;
+   - `observed` (split on `;` or `|`) appears in the cited requests and outputs, compared without whitespace or quotes and case-insensitive;
+   - not_testable has a reason.
+4. **Report.** `qa/qa-<cycle>.json` (`QAReport`: verdicts, all evidence, status `done` | `invalid`). The final-gate row `qa` passes when every api/logic criterion passed and no criterion failed (a not_testable ui criterion does not fail it). Its `output_tail` lists each failing criterion with expected, observed and the cited evidence; it is the Fixer's input and the Builder's feedback (no hidden source is involved). `FinalGateResult.qa` keeps the verdicts; summary.md gets a "QA verification" section; the dashboard shows a QA card (`GET /api/qa`).
+5. **Hidden tests while QA is on** (`qa.hidden_tests`): `gate` keeps §11.7 unchanged; `advisory` (default) runs them and reports them in `FinalGateResult.advisory`, but they do not decide `passed`, never reach the Fixer, and a Tester failure does not stop the run; `off` skips the Tester and the hidden row.
 
 ---
 
@@ -1495,3 +1526,47 @@ Some models send a structured finish field as a JSON-encoded string. `models.dec
 ### Opt-in indexed ticket evidence
 
 `roles.analyst.indexed_sources: true` may present bounded, numbered exact excerpts from the ticket. The Analyst can select an ID in `source_quote`; the station resolves known IDs (or up to four consecutive indexed sentences) to exact ticket text before applying the existing AC-3.3 check and writing acceptance.json. Unknown IDs fail the existing check. No fuzzy matching of reworded quotes is introduced. The default Analyst protocol remains unchanged.
+
+### 23.27 Finish-only jobs never point at tools they lack (live NVIDIA run 20261211-211020)
+
+The inline Reviewer (`roles.reviewer.inline_small_diff`) runs with only `finish`, but was told "Use your tools to do the work" and shown `read_file`/`search` limits. Nemotron called `read_file("/repo/slugify.py")`, was denied, and blocked a correct, gate-passing `slugify.py` as "not found"; the task was never merged and every hidden test then failed with `ModuleNotFoundError`. For every job whose tools are only `finish` (inline Reviewer, compact Tester, finish-only repairs):
+- `engines/prompts.tool_reminder` replaces the limits line with `FINISH_ONLY_NOTICE` ("no repository tools in this job: everything you need is already in this prompt").
+- `stations/agents.run_role` uses `FINISH_ONLY_KICKOFF` for the first turn and for station repairs instead of `KICKOFF`.
+- A denied tool call appends `FINISH_ONLY_DENIAL` (the denial is about the tool; it does not mean a file is missing).
+- `prompts/reviewer.md` (inline branch) says the patch is the whole committed change, every file in it exists, and a file in the patch must never be reported missing.
+- Station check `reviewer.check_grounded_in_patch` (inline review only): a **blocking** issue whose message says a file is absent ("not found", "does not exist", "not present", "no such file", "is/are missing" at the end of a clause, "missing from the repo/branch/…") while that file (its `file` field, or its path or base name in the message) is added or edited by the inline patch is sent back for a station repair. "Missing error handling", minor issues and files outside the patch are untouched; the verdict is never changed by code, only repaired by the model. Tests: `tests/test_finish_only_review.py`.
+
+### 23.28 Wrong hidden tests and partial delivery (live NVIDIA run 20261211-224221)
+
+On Nemotron Super 120B a correct `clamp` merged (6/6 repo tests, 7/7 independent holdout checks), but 2 of 9 hidden tests were wrong: `clamp(1, 0, 10) == 0`, and a test importing `in_range`, a name the ticket never gives. The Fixer could not flag them without also writing a task, the §11.7 step 8 re-check was not built, and the run was reported `failed`.
+
+- **Invented imports (Tester time).** `_check_files` gets `names_text` (spec + acceptance.json). In a Python hidden test, every name imported with `from <module> import <name>` from a module that is not the standard library or a test tool (pytest, hypothesis, unittest, mock) must appear as a whole word in that text or be a top-level `def`/`class`/assignment at the base commit (bounded scan: 300 files, 200 KB each); otherwise a repair message. Both Tester protocols; relative and `*` imports are not checked.
+- **Fixer.** `validate_fixer_output` accepts no tasks when `suspect_hidden_tests` is non-empty; each suspect must name (or be part of) a failing hidden test's name. The prompt tells it to flag a test whose behaviour the code already implements per the spec, or which tests a name the spec never gives.
+- **Re-check (§11.7 step 8).** `stations/recheck.py`. `HiddenTestResult.file` records each result's hidden file, so suspects map to files (file-stem fallback for older results). Each disputed file is re-checked **once per run** (`hidden_tests/rechecks.json`). Role `tester_recheck`, Tester's model, **finish only**, prompt `prompts/tester_recheck.md`. Inputs: the spec, the criteria the file covers, the file's own source, and the failing test names with **only their exception kind** (`failure_kind`). This differs from §11.7 step 8, which said "failure message": the JUnit message carries the implementation's actual values, and showing them would let the Tester rewrite a correct test to match wrong code. Output `TesterRecheckOutput`: `keep`, or `rewritten` with the complete new `source` (required). A rewrite is validated in memory (unchanged source, Python syntax, invented imports, AC ids in names as before) and then replaces the stored file atomically. Every decision goes to decisions.md, so summary.md shows it. Tests are never dropped.
+- **After the re-check.** Fix tasks, if any, are appended as before. With no tasks and at least one rewrite, the cycle ends and the final gate runs again (it counts as a cycle). With no tasks and no rewrite, the run goes to the partial-or-fail decision.
+- **`partial` phase.** New terminal phase. Where the run used to fail at the end of the final gate (cycles or budget exhausted, no valid Fixer output, disputed tests kept, or a green gate with incomplete tasks), it ends `partial` if and only if at least one task merged, the only failing final-gate row is `hidden_tests` (build, existing tests, ratchet, task checks, secrets and standards all passed, so nothing that worked before broke, C-5), and, when that row failed, at least one hidden test passed. Otherwise it stays `failed`. A partial run pushes the run branch and opens a PR titled `factory (partial): <run_id>` whose body lists hidden tests passing/total, merged and incomplete tasks, failing hidden test names and re-check decisions. summary.md says "Partial", `stuck_on` starts with `partial:`, the CLI exits non-zero (`EXIT_FAILURES`), and the dashboard shows it as ended (warning tone, not resumable). `tests/test_e2e_flows.py::test_exhausted_task_fails_and_dependents_are_skipped` now expects `partial`.
+- Tests: `tests/test_disputed_hidden_tests.py` (unit tests, plus FakeLLM scenarios `e2e_disputed`, where a rewrite leads to `done`, and `e2e_disputed_keep`, where a kept test leads to `partial`).
+
+### 23.29 No UI batch when UI checks are off; the ticket on the Live view
+
+- **Compact Tester, UI batch.** Live run 20261211-231323 (Todo ticket, Super 120B): the nine api/logic batches validated, then the separate UI-only batch for AC-11 sent its `files`/`ui_checks` finish as malformed JSON three times, and the run failed in the Tester. `ui_checks.enabled` was `false`, so nothing would ever have run those checks. `compact_batches(..., include_ui=config.ui_checks.enabled)` now leaves the UI-only batch out when UI checks are disabled, and decisions.md records which UI criteria the factory does not verify. When everything fits one batch, the batch is unchanged.
+- **Problem statement on the Live view.** `GET /api/ticket?run=` returns `{ticket, criteria}`: ticket.md without intake's provenance footer (`intake.ticket_problem`, capped at `MAX_TICKET_BYTES`), plus `{id, type, statement}` for each acceptance criterion except AC-0 once acceptance.json is valid (an invalid file gives `[]`). The Live view shows these in a "Problem statement" card, polled every 10 s until the criteria exist. Same loopback-only rules as every other dashboard read. Tests: `tests/test_dashboard.py::test_ticket_endpoint_shows_what_the_run_solves`, `tests/test_tester_compact.py::test_ui_batch_is_left_out_when_ui_checks_are_disabled`.
+
+
+### 23.30 QA agent as the main check (§11.8)
+
+Today every live final-gate failure was the up-front Tester's, never the code's: wrong expected values (clamp, slugify), a function the ticket never named, a test of a valid case expecting an error, and on the Todo app 17 tests using an undefined `client` fixture plus `assert True` placeholders. Independent black-box checks passed on all of those branches. Writing a correct harness for code that does not exist yet is the hardest job in the pipeline for a ≤120B model. So, opt-in by `qa.enabled`, a post-build QA agent judges the running app (§11.8). Its independence comes from black-box tools, expectations stated before each action, and verdicts that code checks against recorded evidence, instead of from not seeing the code's output. The Builder may learn from QA findings: a later QA pass picks its own inputs again.
+- Config `qa` (`QAConfig`): enabled (false), model (default `default.model`, also listed by `used_models` and the model-reference check), max_steps 40, start/request timeouts, hidden_tests `advisory`. `FactoryConfig.hidden_tests_mode()` is `gate` unless QA is on.
+- `FinalGateResult.qa` / `.advisory`; `orchestrator.add_row`, `with_advisory` and `_recompute` set `passed` and `feedback_for_builder` from the deciding rows only. `gate_feedback` renders a `qa` row. `fixer.failures_text` leaves advisory rows out.
+- Partial (§23.28): `PARTIAL_ALLOWED_FAILURES = {hidden_tests, qa}`. Each failing deciding row needs at least one verified success of its own (a passing hidden test or a QA pass). Advisory rows are ignored.
+- Local mode limits stay as in §10.3a: the app QA starts is the project's own code, run like its tests, not isolated from the machine.
+- Tests: `tests/test_qa_agent.py` (tools against a real stdlib server and a real function call, restricted start commands, verdict grounding, the gate row, partial and advisory, FakeLLM scenarios `e2e_qa` (hidden tests off) and `e2e_qa_advisory` (a wrong hidden test no longer fails correct code)), plus `tests/test_dashboard.py::test_qa_endpoint_serves_the_latest_pass`.
+
+### 23.31 Why a task failed, and one task's story on the dashboard
+
+Live run 20261211-234650 (Todo, QA on): the contract task T1 wrote the whole app (435-line `app.py` plus tests). T2's Builder then found nothing left to do and changed no files in either run, and the task gate never ran. T2 failed with the recorded reason "the gate never passed within the builder-run budget", which was wrong. T3 and T4 were skipped with no reason shown.
+- `TaskState.reason` (optional). `build_task` sets it to the last problem the Builder was given ("last problem after N builder run(s): …", ≤ 600 chars), or to "the run's token or time budget ran out", unless a review outcome already set it. The orchestrator stores it on failure and writes it to decisions.md. `_propagate_skips` sets "skipped: depends on T2 (failed)". Resume clears it.
+- `GET /api/task?id=T<n>&run=`: the plan entry, each builder run (status, summary, files changed, checks run, notes, and its gate rows with failing details and feedback), reviews, the task's own `git diff --stat` (against the merge-base with the run branch; "no changes of its own" when the branch never moved), its denied tools, retries and errors, and its transcript names. Bounded, read-only, same loopback rules.
+- `GET /api/state` fills missing reasons for runs recorded before this field: a failed task's reason is derived from its run files (no change in any run, last gate failure, or a last review asking for changes); a skipped task's from its plan dependencies.
+- Live view: the Tasks table has a "why" column, and clicking a row opens a task card with Why, what it was asked to do, the builder runs (gate rows expanded on failure), reviews, what it changed, and problems.
+- Tests: `tests/test_dashboard.py::test_task_detail_explains_a_task_that_changed_nothing`, `tests/test_e2e_flows.py::test_exhausted_task_fails_and_dependents_are_skipped` (reasons).

@@ -35,6 +35,7 @@ from factory.models import (
     Commands,
     FinalGateResult,
     FixerOutput,
+    GateCheck,
     GateResult,
     HiddenTestManifest,
     Plan,
@@ -58,8 +59,11 @@ from factory.stations import mapper as mapper_station
 from factory.stations import new_project as new_project_station
 from factory.stations import planner as planner_station
 from factory.stations import preflight as preflight_station
+from factory.stations import qa as qa_station
+from factory.stations import recheck as recheck_station
 from factory.stations import tester as tester_station
 from factory.stations.builder import BuildContext
+from factory.stations.intake import ticket_problem
 from factory.vcs.local import LocalVCS
 
 INPUTS_FILE = "inputs.json"
@@ -70,6 +74,60 @@ _PHASE_STATION = {
     "preflight": "preflight", "intake": "intake", "mapping": "mapper",
     "analysing": "analyst", "planning": "planner", "building": "build",
 }
+
+
+# Final-gate rows that may fail in a partial run: only the hidden acceptance tests.
+# Build, existing tests, ratchet, task checks, secrets and standards must pass.
+PARTIAL_ALLOWED_FAILURES = frozenset({"hidden_tests", "qa"})
+
+
+def add_row(result: "FinalGateResult", row: "GateCheck", qa: list) -> "FinalGateResult":
+    """``result`` with one more row (and the QA verdicts), ``passed`` recomputed."""
+    checks = [*result.checks, row]
+    return _recompute(result.model_copy(update={"checks": checks, "qa": qa or result.qa}))
+
+
+def with_advisory(result: "FinalGateResult", names: list[str]) -> "FinalGateResult":
+    """Mark rows as advisory: reported, but not deciding ``passed`` (§23.30)."""
+    return _recompute(result.model_copy(update={"advisory": sorted(set(result.advisory) | set(names))}))
+
+
+def _recompute(result: "FinalGateResult") -> "FinalGateResult":
+    from factory.gates.task_gate import gate_feedback
+
+    deciding = [c for c in result.checks if c.name not in result.advisory]
+    passed = all(c.passed for c in deciding)
+    return result.model_copy(update={"passed": passed,
+                                     "feedback_for_builder": "" if passed else gate_feedback(deciding)})
+
+
+def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list, reason: str) -> str:
+    """An honest PR body for a partial run: what passed, what did not, what was disputed."""
+    merged = [t for t in state.tasks if t.status == "merged"]
+    incomplete = [t for t in state.tasks if t.status != "merged"]
+    passing = sum(r.passed for r in result.hidden_tests)
+    lines = ["**Partial delivery: not every check passed.**", "",
+             f"- Hidden acceptance tests: {passing} of {len(result.hidden_tests)} passing",
+             "- Build, existing tests, ratchet, task checks and secret scan: "
+             + ("passed" if all(c.passed for c in result.checks if c.name != "hidden_tests") else "see report"),
+             "- Merged tasks: " + (", ".join(f"{t.id} {t.title}" for t in merged) or "none")]
+    if incomplete:
+        lines.append("- Not completed: " + ", ".join(f"{t.id} {t.title} ({t.status})" for t in incomplete))
+    failing = [r for r in result.hidden_tests if not r.passed]
+    if failing:
+        lines += ["", "Failing hidden tests:"]
+        lines += [f"- {r.name} ({', '.join(r.covers) or 'no AC'})" for r in failing[:20]]
+    if result.qa:
+        lines += ["", "QA agent (black-box, per acceptance criterion):"]
+        lines += [f"- {r.id} {r.verdict}: expected {r.expected[:120]}"
+                  + (f"; observed {r.observed[:120]}" if r.observed else "") for r in result.qa]
+    if result.advisory:
+        lines += ["", "Advisory checks (reported, not deciding): " + ", ".join(result.advisory)]
+    if rechecks:
+        lines += ["", "Disputed hidden tests re-checked by the Tester against the spec:"]
+        lines += [f"- {r.target_path}: {r.decision} ({r.reason[:200]})" for r in rechecks]
+    lines += ["", f"Reason: {reason[:500]}"]
+    return "\n".join(lines)
 
 
 class RunFailed(Exception):
@@ -178,7 +236,7 @@ class Orchestrator:
         }
         while True:
             phase = self.state.phase
-            if phase in ("done", "failed", "stopped"):
+            if phase in ("done", "partial", "failed", "stopped"):
                 return phase
             if self._stop_requested():
                 return self._graceful_stop()
@@ -281,7 +339,17 @@ class Orchestrator:
         means no run."""
         if read_model_or_none(self.store.manifest_json, HiddenTestManifest) is not None:
             return
+        mode = self.config.hidden_tests_mode()
+        if mode == "off":  # §23.30: the QA agent checks the finished app instead
+            if self.state.tester.status == "pending":
+                self.state.tester.status = "done"
+                self._save()
+                append_decision(self.store, "tester", "no up-front hidden tests",
+                                "qa.hidden_tests is off; the QA agent checks the finished app")
+            return
         if self.state.commits:  # never derive acceptance tests from builder work
+            if mode == "advisory":
+                return
             raise RunFailed("hidden tests are missing after tasks were merged")
         repo = self.store.repo_dir
         base = run_git(repo, ["rev-parse", "HEAD"], self._git_env()).stdout.strip()
@@ -301,7 +369,11 @@ class Orchestrator:
         if result.manifest is None:
             self.state.tester.status = "failed"
             self._save()
-            raise RunFailed(f"tester failed: {result.outcome.result.error or 'no valid hidden tests'}")
+            reason = result.outcome.result.error or "no valid hidden tests"
+            if mode == "advisory":  # §23.30: advisory tests never stop the run
+                append_decision(self.store, "tester", "no hidden tests; continuing (advisory)", reason)
+                return
+            raise RunFailed(f"tester failed: {reason}")
         self.state.tester.status = "done"
         self.state.tester.files = len(result.manifest.files)
         self._save()
@@ -371,9 +443,9 @@ class Orchestrator:
             ts.commit = result.commit
             self.state.current_task = None
             kept = f"; its work is kept on branch {result.branch} in {self.store.repo_dir}" if result.branch else ""
+            ts.reason = result.reason or "the gate never passed within the builder-run budget"
             append_decision(self.store, f"build/{task.id}",
-                            f"task failed after {result.builder_runs} builder run(s){kept}",
-                            result.reason or "the gate never passed within the builder-run budget")
+                            f"task failed after {result.builder_runs} builder run(s){kept}", ts.reason)
             self._save()
 
     def _refresh_new_project(self) -> None:
@@ -421,6 +493,8 @@ class Orchestrator:
                 dep_states = {d: self._task_state(d).status for d in deps.depends_on}
                 if any(s in ("failed", "skipped") for s in dep_states.values()):
                     ts.status = "skipped"
+                    ts.reason = "skipped: depends on " + ", ".join(
+                        f"{d} ({s})" for d, s in dep_states.items() if s in ("failed", "skipped"))
                     changed = True
         if changed:
             self._save()
@@ -444,8 +518,9 @@ class Orchestrator:
         incomplete = [f"{task.id} ({task.status})" for task in self.state.tasks
                       if task.status != "merged"]
         if incomplete:
-            raise RunFailed("final checks passed on partial output, but required tasks were not completed: "
-                            + ", ".join(incomplete))
+            self._partial_or_fail(result, "final checks passed on partial output, but required tasks were not "
+                                  "completed: " + ", ".join(incomplete))
+            return
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
         self.state.current_task = None
@@ -474,19 +549,25 @@ class Orchestrator:
             )
         merged = [(ts.id, self._plan_tasks[ts.id].check) for ts in self.state.tasks
                   if ts.status == "merged" and ts.id in self._plan_tasks]
-        hidden = Hidden(read_model_or_none(self.store.manifest_json, HiddenTestManifest),
-                        self.store.hidden_files_dir, self._acceptance())
+        mode = self.config.hidden_tests_mode()
+        hidden = None if mode == "off" else Hidden(
+            read_model_or_none(self.store.manifest_json, HiddenTestManifest),
+            self.store.hidden_files_dir, self._acceptance())
         gate = self.store.gate_worktree
         head = run_git(repo, ["rev-parse", "HEAD"], self._git_env()).stdout.strip()
         tester_station.add_detached_worktree(repo, gate, head, self._git_env())
+        gate_env = scrubbed_env(self.sandbox_home, caches=self.caches, workdir=gate)
         try:
             result, tests = run_final_check(
-                gate, commands, self._baseline(),
-                scrubbed_env(self.sandbox_home, caches=self.caches, workdir=gate), merged, hidden=hidden,
+                gate, commands, self._baseline(), gate_env, merged, hidden=hidden,
                 timeout_s=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
             )
+            if self.config.qa.enabled:
+                result = self._with_qa(result, gate, gate_env, commands)
         finally:
             tester_station.remove_worktree(repo, gate, self._git_env())
+        if mode == "advisory" and hidden is not None:
+            result = with_advisory(result, ["hidden_tests"])
         if tests.parsed:
             self.state.tests.passing = len(tests.passing)
             self.state.tests.total = len(tests.all_ids)
@@ -502,15 +583,37 @@ class Orchestrator:
                          detail={"final": True, "passed": result.passed, "failed": failed})
         return result
 
+    def _with_qa(self, result: FinalGateResult, gate: Path, env: Mapping[str, str],
+                 commands: "Commands") -> FinalGateResult:
+        """Add the QA agent's ``qa`` row (§11.8, §23.30); skipped when the build failed."""
+        if any(c.name == "build" and not c.passed for c in result.checks):
+            row = GateCheck(name="qa", passed=False, output_tail="QA skipped: the build failed")
+            return add_row(result, row, [])
+        cycle = 1
+        while qa_station.qa_report_path(self.store, cycle).exists():
+            cycle += 1
+        run = qa_station.run_qa(
+            self.client, self.store, self.config, workdir=gate, env=env, commands=commands,
+            acceptance=self._acceptance(), cycle=cycle, git_env=self._git_env(), events=self.events,
+            ticket_text=ticket_problem(Path(self.store.ticket_md).read_text(encoding="utf-8")),
+        )
+        if run.outcome is not None:
+            self._account(run.outcome.result)
+        verdicts = ", ".join(f"{r.id} {r.verdict}" for r in run.report.results) or run.report.note
+        append_decision(self.store, "qa", f"QA pass {cycle}: {run.row.passing} of {run.row.total} criteria passed",
+                        verdicts[:300])
+        return add_row(result, run.row, run.report.results)
+
     def _fix_or_fail(self, result: FinalGateResult) -> None:
         """A failed final gate: run the Fixer and append its tasks, at most
         ``final_gate_max_cycles`` times (§11.7 step 7). Fails closed: no cycles
         or budget left, or no valid fix tasks, ends the run ``failed``."""
-        failed = [c.name for c in result.checks if not c.passed]
+        failed = [c.name for c in result.checks if not c.passed and c.name not in result.advisory]
         reason = "final gate failed (" + ", ".join(failed) + "): " + result.feedback_for_builder[:1000]
         cycles = self.state.final_gate_cycles
         if cycles >= self.config.limits.final_gate_max_cycles or self.budget.exhausted():
-            raise RunFailed(f"{reason} [after {cycles} fix cycle(s)]")
+            self._partial_or_fail(result, f"{reason} [after {cycles} fix cycle(s)]")
+            return
         self.state.final_gate_cycles = cycles + 1
         self.state.stuck_on = f"final gate failed; fix cycle {cycles + 1}"
         self._save()
@@ -523,14 +626,25 @@ class Orchestrator:
             failed_tasks=self._failed_tasks_text(),
             repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
             env=self._git_env(), events=self.events,
+            failing_hidden=[] if "hidden_tests" in result.advisory else
+            [r.name for r in result.hidden_tests if not r.passed],
         )
         self._account(outcome.result)
         output: FixerOutput | None = outcome.output  # type: ignore[assignment]
         if output is None:
-            raise RunFailed(f"{reason} [the fixer produced no valid fix tasks]")
-        if output.suspect_hidden_tests:  # re-check (§11.7 step 8) not built: the tests are kept
-            append_decision(self.store, "fixer", "suspect hidden tests kept (no re-check yet)",
-                            ", ".join(output.suspect_hidden_tests))
+            self._partial_or_fail(result, f"{reason} [the fixer produced no valid fix tasks]")
+            return
+        rewritten = self._recheck_suspects(result, output.suspect_hidden_tests)
+        if not output.tasks:
+            if not rewritten:
+                self._partial_or_fail(result, f"{reason} [the Tester kept every disputed hidden test and the "
+                                      "fixer wrote no fix task]")
+                return
+            self.state.stuck_on = None
+            append_decision(self.store, "fixer", f"fix cycle {cycles + 1}: no code change; final gate runs again",
+                            "rewritten hidden test(s): " + ", ".join(rewritten))
+            self._save()
+            return
         atomic_write_json(self.store.plan_json, Plan(tasks=[*existing, *output.tasks]))
         self._plan_tasks.update({t.id: t for t in output.tasks})
         self.state.tasks += [TaskState(id=t.id, title=t.title) for t in output.tasks]
@@ -538,6 +652,76 @@ class Orchestrator:
         append_decision(self.store, "fixer", f"fix cycle {cycles + 1}: added "
                         + ", ".join(t.id for t in output.tasks), reason[:300])
         self._save()
+
+    def _recheck_suspects(self, result: FinalGateResult, suspects: list[str]) -> list[str]:
+        """Re-check each disputed hidden file once (§11.7 step 8, §23.28); returns the rewritten targets."""
+        manifest = read_model_or_none(self.store.manifest_json, HiddenTestManifest)
+        if not suspects or manifest is None:
+            return []
+        done = [r.target_path for r in recheck_station.load_rechecks(self.store).files]
+        grouped = recheck_station.disputed_files(suspects, result.hidden_tests, manifest, done)
+        if not grouped:
+            append_decision(self.store, "fixer", "suspect hidden tests not re-checked",
+                            "already re-checked once or not failing: " + ", ".join(suspects)[:300])
+            return []
+        by_target = {f.target_path: f for f in manifest.files}
+        defined = tester_station.base_definitions_at(self.store.repo_dir, self._base_commit(), self._git_env())
+        spec_text = Path(self.store.spec_md).read_text(encoding="utf-8")
+        rewritten: list[str] = []
+        for target, failing in grouped.items():
+            res = recheck_station.run_recheck(
+                self.client, self.store, self.config, f=by_target[target], failing=failing,
+                spec_text=spec_text, acceptance=self._acceptance(), runner=self._commands().runner,
+                defined=defined, events=self.events,
+            )
+            self._account(res.outcome.result)
+            if res.decision == "rewritten":
+                rewritten.append(target)
+                append_decision(self.store, "tester", f"rewrote disputed hidden test {target}",
+                                (res.outcome.output.reason if res.outcome.output else "")[:300])  # type: ignore[union-attr]
+            elif res.decision == "keep":
+                append_decision(self.store, "tester", f"kept disputed hidden test {target}",
+                                (res.outcome.output.reason if res.outcome.output else "")[:300])  # type: ignore[union-attr]
+            else:
+                append_decision(self.store, "tester", f"could not re-check hidden test {target}; kept",
+                                res.outcome.result.error or "no valid answer")
+        return rewritten
+
+    def _base_commit(self) -> str | None:
+        baseline = read_model_or_none(self.store.baseline_json, Baseline)
+        return baseline.head if baseline is not None else None
+
+    # --- partial delivery (§23.28) ------------------------------------------
+
+    def _partial_or_fail(self, result: FinalGateResult, reason: str) -> None:
+        """End ``partial`` when merged work is worth handing over honestly, else fail.
+
+        Partial needs at least one merged task, a final gate whose only failing
+        check is ``hidden_tests`` (build, existing tests, ratchet, task checks,
+        secrets and standards all passed: nothing that worked before is broken),
+        and at least one hidden test passing when that row failed."""
+        failed = {c.name for c in result.checks if not c.passed and c.name not in result.advisory}
+        merged = [t for t in self.state.tasks if t.status == "merged"]
+        verified = {"hidden_tests": sum(r.passed for r in result.hidden_tests),
+                    "qa": sum(r.verdict == "pass" for r in result.qa)}
+        if (not merged or not failed <= PARTIAL_ALLOWED_FAILURES
+                or any(verified[name] == 0 for name in failed)):
+            raise RunFailed(reason)
+        self._finish_partial(result, reason)
+
+    def _finish_partial(self, result: FinalGateResult, reason: str) -> None:
+        rechecks = recheck_station.load_rechecks(self.store).files
+        body = partial_pr_body(self.state, result, rechecks, reason)
+        self.vcs.push(self.vcs.run_branch)
+        pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory (partial): {self.store.run_id}", body)
+        self.state.current_task = None
+        self.state.stuck_on = "partial: " + reason[:300]
+        append_decision(self.store, "orchestrator", "run ended partial; merged work handed over with a PR",
+                        reason[:300])
+        self._advance("partial")
+        write_summary(self.store, self.state, self._acceptance(), minutes=self.budget.minutes, pr_url=pr_url,
+                      open_issues=[reason], code_location=self.vcs.location(self.vcs.run_branch))
+        self._write_report()
 
     def _failed_tasks_text(self) -> str:
         lines = []
@@ -625,6 +809,7 @@ class Orchestrator:
                 ts.status = "pending"
                 ts.branch = None
                 ts.commit = None
+                ts.reason = None
         self.state.current_task = None
         self._save()
 

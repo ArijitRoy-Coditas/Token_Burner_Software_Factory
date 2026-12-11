@@ -38,6 +38,7 @@ class ToolContext:
     dependency_handler: DependencyHandler | None = None
     events: "EventSink | None" = None  # logs tool_call / tool_denied
     after_write: AfterWrite | None = None  # checkpoint hook (builder only)
+    qa: "object | None" = None  # tools.qa.QASession for the QA agent (§23.30)
 
     @property
     def workdir(self) -> Path:

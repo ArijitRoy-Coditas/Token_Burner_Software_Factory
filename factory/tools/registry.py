@@ -23,6 +23,7 @@ from factory.sandbox.paths import Denied
 from factory.tools import diff as diff_tool
 from factory.tools import edit as edit_tool
 from factory.tools import fs
+from factory.tools import qa as qa_tool
 from factory.tools import run as run_tool
 from factory.tools import search as search_tool
 from factory.tools.context import ToolContext
@@ -43,6 +44,8 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     ),
     "reviewer": ("list_files", "read_file", "search", "diff"),
     "fixer": ("list_files", "read_file", "search"),
+    # §23.30: black-box only. No file tools: the QA agent never reads the source.
+    "qa": ("start_app", "restart_app", "http_request", "call_function"),
 }
 
 Handler = Callable[[ToolContext, dict[str, Any]], str]
@@ -70,6 +73,7 @@ HANDLERS: dict[str, Handler] = {
     "run": run_tool.run_command,
     "diff": diff_tool.diff,
     "request_dependency": _request_dependency,
+    **qa_tool.HANDLERS,
 }
 
 
@@ -156,6 +160,7 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
             "required": ["name", "reason"],
         },
     },
+    **qa_tool.SCHEMAS,
 }
 
 
@@ -341,6 +346,15 @@ def resolve_alias(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]
 # --- dispatch -------------------------------------------------------------
 
 
+# Appended to a denial in a finish-only job: the denial is about the tool, not the
+# file, and a model must not conclude a file is missing from it (§23.27).
+FINISH_ONLY_DENIAL = (
+    " in this job. This job has no repository tools: everything you need, including any "
+    "change under review, is already in your prompt. A denied call does not mean a file is "
+    "missing. Call finish."
+)
+
+
 class Registry:
     """Dispatches tool calls for one engine, enforcing the §8.4 matrix."""
 
@@ -354,7 +368,10 @@ class Registry:
         if call.name == FINISH:
             return self._finish(call, ctx)
         if call.name not in allowed:
-            return self._deny(ctx, call, f"tool {call.name!r} is not available to role {role!r}")
+            reason = f"tool {call.name!r} is not available to role {role!r}"
+            if set(ctx.job.tools) <= {FINISH}:
+                reason += FINISH_ONLY_DENIAL
+            return self._deny(ctx, call, reason)
         if call.name not in HANDLERS:
             return self._deny(ctx, call, f"unknown tool {call.name!r}")
         args, error = _parse_args(call.arguments)

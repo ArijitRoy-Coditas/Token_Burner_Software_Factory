@@ -67,6 +67,7 @@ MINIMAL_OUTPUTS: dict[str, dict[str, Any]] = {
     "builder": {"status": "done", "summary": "fake"},
     "reviewer": {"verdict": "approve"},
     "fixer": {},
+    "qa": {"results": []},
 }
 
 class FakeLLM:

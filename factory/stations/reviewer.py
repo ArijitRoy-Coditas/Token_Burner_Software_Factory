@@ -86,6 +86,44 @@ def small_review_diff(worktree: Path, base: str, env: Mapping[str, str]) -> str 
     return re.sub(r"(?i)<(?=/?data(?:\s|>))", lambda _m: r"\u003c", patch.stdout)
 
 
+# A blocking issue that calls a file absent, although the inline patch adds or edits
+# it, is not grounded in the material the Reviewer was given (§23.27).
+_ABSENT = re.compile(
+    r"\b(?:not found|does not exist|doesn't exist|do not exist|don't exist|not present|no such file"
+    r"|(?:is|are|was|were) missing(?=\s*(?:[.,;:)!]|$|from\b|in the\b))"
+    r"|missing (?:from|in) the (?:repo|repository|working directory|worktree|branch|diff))",
+    re.IGNORECASE,
+)
+
+
+def patch_files(patch: str) -> set[str]:
+    """Repository-relative paths a unified git patch adds or edits."""
+    files: set[str] = set()
+    for line in patch.splitlines():
+        if line.startswith("+++ b/"):
+            files.add(line[len("+++ b/"):].strip())
+    return files
+
+
+def check_grounded_in_patch(review: Review, patch: str) -> list[str]:
+    """Repair messages for blocking issues that call a file in the patch missing."""
+    files = patch_files(patch)
+    errors: list[str] = []
+    for issue in review.issues:
+        if issue.severity != "blocking" or not _ABSENT.search(issue.message):
+            continue
+        named = {issue.file} if issue.file else set()
+        named |= {f for f in files if f in issue.message or Path(f).name in issue.message}
+        hit = sorted(f for f in named if f in files)
+        if hit:
+            errors.append(
+                f"Blocking issue on {', '.join(hit)} says the file is missing, but the complete patch in "
+                "your prompt adds or edits it, so it exists in the task branch. Review the code shown in "
+                "the patch instead; drop the issue if the code is correct."
+            )
+    return errors
+
+
 def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str, repo_map: str,
                gate: GateResult, worktree: Path, base: str, env: Mapping[str, str],
                events, round_no: int) -> ReviewRun:
@@ -95,7 +133,10 @@ def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str
     inline_diff = small_review_diff(worktree, base, env) if opt_in else None
 
     def validate(output) -> list[str]:
-        return check_dependency_decisions(output, installed)  # type: ignore[arg-type]
+        errors = check_dependency_decisions(output, installed)  # type: ignore[arg-type]
+        if inline_diff is not None:
+            errors += check_grounded_in_patch(output, inline_diff)  # type: ignore[arg-type]
+        return errors
 
     outcome = run_role(
         client=client, store=store, config=config, role="reviewer",

@@ -22,6 +22,13 @@ NO_WAITING = (
 )
 
 
+FINISH_ONLY_NOTICE = (
+    "Tools available to you: finish. You have no repository tools in this job: everything you "
+    "need is already in this prompt. Call finish exactly once, with arguments matching your "
+    "output schema, when done."
+)
+
+
 class PromptError(Exception):
     """A role template failed to render (e.g. an undefined variable)."""
 
@@ -35,7 +42,13 @@ def render(template_text: str, context: dict[str, object]) -> str:
 
 
 def tool_reminder(tools: list[str], *, read_file_max_lines: int = 400) -> str:
-    """The role's tool list and the limits the model needs to know (§8.3)."""
+    """The role's tool list and the limits the model needs to know (§8.3).
+
+    A finish-only job (inline review, compact Tester, finish-only repairs) gets no
+    read_file/search limits: naming them invites calls that are then denied, and a
+    weak model reads the denial as "the file is missing" (§23.27)."""
+    if set(tools) <= {"finish"}:
+        return FINISH_ONLY_NOTICE
     listed = ", ".join(tools)
     return (
         f"Tools available to you: {listed}. "

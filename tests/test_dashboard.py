@@ -414,3 +414,74 @@ def test_ui_type_checks() -> None:
     result = subprocess.run([str(FRONTEND / "node_modules" / ".bin" / "tsc"), "--noEmit", "-p", str(FRONTEND)],
                             capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ticket_endpoint_shows_what_the_run_solves(setup) -> None:
+    """The Live view's Problem statement card (§23.29): ticket without intake's footer, then criteria."""
+    _, client, store, _ = setup
+    assert client.get("/api/ticket").json() == {"ticket": "", "criteria": []}
+    Path(store.ticket_md).write_text(
+        "Build a local Todo app.\nJSON API: GET /api/tasks.\n\n\n---\nsource: file\nsource_ref: /tmp/t.md\n"
+        "received_at: 2026-12-11T15:40:23+00:00\n---\n", encoding="utf-8")
+    assert client.get("/api/ticket").json() == {"ticket": "Build a local Todo app.\nJSON API: GET /api/tasks.",
+                                                "criteria": []}
+    Path(store.acceptance_json).write_text(json.dumps({"criteria": [
+        {"id": "AC-1", "statement": "GET /api/tasks returns a list", "type": "api",
+         "source_quote": "GET /api/tasks", "how_to_verify": "call it"},
+        {"id": "AC-0", "statement": "Existing behaviour keeps working", "type": "non_functional",
+         "source_quote": None, "how_to_verify": "baseline"}]}), encoding="utf-8")
+    assert client.get("/api/ticket").json()["criteria"] == [
+        {"id": "AC-1", "type": "api", "statement": "GET /api/tasks returns a list"}]
+    Path(store.acceptance_json).write_text("{not json", encoding="utf-8")
+    assert client.get("/api/ticket").json()["criteria"] == []
+
+
+def test_qa_endpoint_serves_the_latest_pass(setup) -> None:
+    """The Live view's QA verification card (§23.30)."""
+    from factory.models import QAEvidence, QAReport, QAVerdict
+
+    _, client, store, _ = setup
+    assert client.get("/api/qa").json() is None
+    qa_dir = Path(store.run_dir) / "qa"
+    qa_dir.mkdir()
+    ev = QAEvidence(id="E1", action="call_function", criterion="AC-1", expect="2", request="calc.subtract(5, 3)",
+                    output="returned 2 (int)")
+    for n, verdict in ((1, "fail"), (2, "pass"), (10, "pass")):
+        report = QAReport(cycle=n, evidence=[ev], results=[QAVerdict(id="AC-1", verdict=verdict, evidence=["E1"],
+                                                                     expected="2", observed="returned 2 (int)")])
+        (qa_dir / f"qa-{n}.json").write_text(report.model_dump_json(), encoding="utf-8")
+    body = client.get("/api/qa").json()
+    assert body["cycle"] == 10 and body["results"][0]["verdict"] == "pass"
+    assert body["evidence"][0]["expect"] == "2"
+
+
+def test_task_detail_explains_a_task_that_changed_nothing(setup) -> None:
+    """Live run 20261211-234650: T1 built the whole app, T2's Builder changed nothing twice and
+    T2 failed with the misleading 'gate never passed'; the page now says why (§23.31)."""
+    _, client, store, _ = setup
+    state = store.load_state()
+    t = state.tasks[0]
+    state.tasks = [t.model_copy(update={"status": "failed", "builder_runs": 2, "reason": None}),
+                   state.tasks[1].model_copy(update={"status": "skipped", "reason": None})]
+    store.save_state(state)
+    plan = {"tasks": [{"id": t.id, "title": t.title, "kind": "feature", "description": "Add the API routes",
+                       "files_hint": ["app.py"], "depends_on": [], "covers": ["AC-1"], "check": "test",
+                       "parallel_safe": False},
+                      {"id": state.tasks[1].id, "title": "html", "kind": "feature", "description": "HTML",
+                       "files_hint": [], "depends_on": [t.id], "covers": ["AC-2"], "check": "test",
+                       "parallel_safe": False}]}
+    Path(store.plan_json).write_text(json.dumps(plan), encoding="utf-8")
+    for n in (1, 2):
+        path = store.builder_report_json(t.id, n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"status": "done", "summary": "already complete", "files_changed": [],
+                                    "tests_added": [], "checks_run": [], "notes": "no changes needed"}))
+    body = client.get("/api/task", params={"id": t.id}).json()
+    assert body["plan"]["description"] == "Add the API routes"
+    assert [(r["n"], r["files_changed"], r["gate"]) for r in body["runs"]] == [(1, [], None), (2, [], None)]
+    assert body["task"]["reason"].startswith("the Builder changed no files in 2 run(s)")
+    tasks = client.get("/api/state").json()["tasks"]
+    assert tasks[0]["reason"].startswith("the Builder changed no files")
+    assert tasks[1]["reason"] == f"skipped: depends on {t.id} (failed)"
+    assert client.get("/api/task", params={"id": "T99"}).status_code == 404
+    assert client.get("/api/task", params={"id": "../etc"}).status_code == 422

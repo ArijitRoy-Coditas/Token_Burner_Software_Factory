@@ -98,7 +98,8 @@ def run_file(commands: Commands, renv: RunEnv, f: HiddenTestFile) -> tuple[TestO
     outcome = run_test_target(commands, renv, f.target_path)
     messages = junit_messages(renv.workdir, commands.runner) if outcome.parsed else {}
     results = [HiddenTestResult(name=tid, passed=tid in outcome.passing, covers=_covers(tid, f.covers),
-                                message=None if tid in outcome.passing else messages.get(tid, "failed"))
+                                message=None if tid in outcome.passing else messages.get(tid, "failed"),
+                                file=f.target_path)
                for tid in sorted(outcome.passing | outcome.failing)]
     return outcome, results
 

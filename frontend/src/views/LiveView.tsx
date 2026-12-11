@@ -3,14 +3,14 @@ import { getJSON, getText, postJSON, withRun } from "../api";
 import { usePoll } from "../hooks";
 import { pageUrl } from "../router";
 import { ENDED, fmtDur, money, n } from "../format";
-import type { EventsPage, FactoryEvent, Launch, Question, RunState } from "../types";
+import type { EventsPage, FactoryEvent, Launch, QAReport, Question, RunState, RunTicket, TaskDetail } from "../types";
 import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat, copyText, useFlash } from "../ui";
 import { AgentActivity } from "./AgentActivity";
 
 const PHASES = ["preflight", "intake", "mapping", "analysing", "planning", "building", "final_gate", "shipping", "ci_wait", "done"];
 const POLL_MS = 3000;
 const KEEP_EVENTS = 50;
-const FINISHED = ["done", "failed"]; // a run in these phases cannot be resumed (SPEC §23.14)
+const FINISHED = ["done", "partial", "failed"]; // a run in these phases cannot be resumed (SPEC §23.14)
 
 export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRuns: boolean; onTitle: (t: string) => void }) {
   const [state, setState] = useState<RunState | null>(null);
@@ -21,6 +21,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
   const [error, setError] = useState("");
   const [resuming, setResuming] = useState(false); // a Resume launch is starting; the run is not live yet
   const [resumeError, setResumeError] = useState("");
+  const [selectedTask, setSelectedTask] = useState<string | null>(null);
+  useEffect(() => setSelectedTask(null), [run]);
   const after = useRef(0);
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
@@ -120,6 +122,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
         <Stat label="Open questions" value={state.open_questions.length} />
       </div>
 
+      <TicketCard run={run} />
+
       <Card title="Latest status" actions={<span className="muted small">tester: {state.tester.status} · {state.tester.files} file(s) · {state.tester.ui_checks} UI check(s)</span>}>
         <pre className="status">{status || "(no status report yet)"}</pre>
       </Card>
@@ -129,9 +133,14 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
           : <Empty>No open questions.</Empty>}
       </Card>
 
-      <Card wide title="Tasks">
-        <TaskTable state={state} />
+      <QACard run={run} />
+
+      <Card wide title="Tasks" actions={<span className="muted small">click a task for its details</span>}>
+        <TaskTable state={state} selected={selectedTask} onSelect={(id) => setSelectedTask(id === selectedTask ? null : id)} />
       </Card>
+
+      {selectedTask && <TaskDetailCard run={run} id={selectedTask} live={state.live}
+                                       onClose={() => setSelectedTask(null)} />}
 
       <AgentActivity run={run} live={state.live} />
 
@@ -166,18 +175,20 @@ function PhaseStepper({ phase }: { phase: string }) {
   );
 }
 
-function TaskTable({ state }: { state: RunState }) {
+function TaskTable({ state, selected, onSelect }: { state: RunState; selected: string | null; onSelect: (id: string) => void }) {
   if (!state.tasks.length) return <Empty>No plan yet.</Empty>;
   return (
     <div className="table-wrap">
       <table>
-        <thead><tr><th>id</th><th>title</th><th>status</th><th className="num">builder runs</th><th className="num">review rounds</th><th>commit</th></tr></thead>
+        <thead><tr><th>id</th><th>title</th><th>status</th><th>why</th><th className="num">builder runs</th><th className="num">review rounds</th><th>commit</th></tr></thead>
         <tbody>
           {state.tasks.map((t) => (
-            <tr key={t.id} className={state.current_task === t.id ? "row-current" : ""}>
+            <tr key={t.id} onClick={() => onSelect(t.id)} title="Show what this task did"
+                className={`row-click ${state.current_task === t.id ? "row-current" : ""} ${selected === t.id ? "row-selected" : ""}`}>
               <td className="mono">{t.id}</td>
               <td>{t.title}</td>
               <td><Badge status={t.status} />{state.current_task === t.id && <span className="now">now</span>}</td>
+              <td className={`why ${t.status === "failed" ? "error-text" : "muted"}`}>{t.reason || ""}</td>
               <td className="num">{t.builder_runs}</td>
               <td className="num">{t.review_rounds}</td>
               <td className="mono">{(t.commit || "").slice(0, 10)}</td>
@@ -186,6 +197,86 @@ function TaskTable({ state }: { state: RunState }) {
         </tbody>
       </table>
     </div>
+  );
+}
+
+/** One task's story: what it was asked to do, each builder run and its gate, reviews, changes. */
+function TaskDetailCard({ run, id, live, onClose }: { run: string; id: string; live: boolean; onClose: () => void }) {
+  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [error, setError] = useState("");
+  usePoll(async () => {
+    try { setDetail(await getJSON<TaskDetail>(withRun("/api/task", run, { id }))); setError(""); }
+    catch (e) { setError(`task ${id}: ${(e as Error).message}`); }
+  }, live ? 5000 : 60000, [run, id]);
+  useEffect(() => setDetail(null), [run, id]);
+  const t = detail?.task;
+  return (
+    <Card wide title={<>Task {id}{t && <> · {t.title} <Badge status={t.status} /></>}</>}
+          actions={<button className="btn" onClick={onClose}>Close</button>}>
+      <ErrorText text={error} />
+      {!detail ? <p className="loading">Loading task…</p> : (
+        <div className="task-detail">
+          {t?.reason && <p className={t.status === "failed" ? "error-text" : "muted"}><b>Why: </b>{t.reason}</p>}
+          {detail.plan && (
+            <section>
+              <h4>What it was asked to do</h4>
+              <p>{detail.plan.description}</p>
+              <p className="muted small">kind {detail.plan.kind} · covers {detail.plan.covers.join(", ") || "none"}
+                {" "}· check <code>{detail.plan.check}</code> · depends on {detail.plan.depends_on.join(", ") || "nothing"}
+                {detail.plan.files_hint.length > 0 && <> · files {detail.plan.files_hint.join(", ")}</>}</p>
+            </section>
+          )}
+          <section>
+            <h4>Builder runs ({detail.runs.length})</h4>
+            {detail.runs.length === 0 && <Empty>No builder run yet.</Empty>}
+            {detail.runs.map((r) => (
+              <details key={r.n} className="run-item" open={r.n === detail.runs.length}>
+                <summary>
+                  <b>Run {r.n}</b> <span className="muted">builder said</span> {r.status || "no valid finish"}
+                  {" · "}{r.files_changed.length ? `${r.files_changed.length} file(s) changed` : <span className="warn-text">no files changed</span>}
+                  {" · "}{r.gate === null ? <span className="muted">gate not run</span>
+                    : r.gate.passed ? <span className="ok-text">gate passed</span> : <span className="error-text">gate failed</span>}
+                </summary>
+                {r.summary && <p>{r.summary}</p>}
+                {r.files_changed.length > 0 && <p className="muted small">files: {r.files_changed.join(", ")}</p>}
+                {r.notes && <p className="muted small">notes: {r.notes}</p>}
+                {r.gate && (
+                  <ul className="gate-rows">
+                    {r.gate.checks.map((c) => (
+                      <li key={c.name}><span className={c.passed ? "ok-text" : "error-text"}>{c.passed ? "✓" : "✗"} {c.name}</span>
+                        {!c.passed && c.detail && <pre className="status">{c.detail}</pre>}</li>
+                    ))}
+                  </ul>
+                )}
+              </details>
+            ))}
+          </section>
+          {detail.reviews.length > 0 && (
+            <section>
+              <h4>Reviews</h4>
+              {detail.reviews.map((rv) => (
+                <div key={rv.n}><b>Round {rv.n}:</b> <Badge status={rv.verdict === "approve" ? "approved" : "changes_requested"} label={rv.verdict} />
+                  <ul>{rv.issues.map((i, k) => <li key={k}><span className="muted">{i.severity}</span> {i.file ? <code>{i.file}</code> : null} {i.message}</li>)}</ul>
+                </div>
+              ))}
+            </section>
+          )}
+          <section>
+            <h4>What it changed</h4>
+            {detail.changes ? <pre className="status">{detail.changes}</pre> : <Empty>No commit.</Empty>}
+          </section>
+          {detail.problems.length > 0 && (
+            <section>
+              <h4>Denied tools, retries and errors</h4>
+              <ul>{detail.problems.map((p, k) => <li key={k} className="small"><span className="muted">{p.type} {p.role || ""}</span> {p.detail}</li>)}</ul>
+            </section>
+          )}
+          {detail.transcripts.length > 0 && (
+            <p className="muted small">Transcripts (see Agent activity): {detail.transcripts.join(", ")}</p>
+          )}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -207,6 +298,69 @@ export function eventLine(e: FactoryEvent, full: boolean): [string, string, stri
 }
 
 const eventsText = (events: FactoryEvent[]) => events.map((e) => eventLine(e, true).join(" ")).join("\n");
+
+const VERDICT_TONE = { pass: "ok", fail: "bad", not_testable: "idle" } as const;
+
+/** The QA agent's latest pass: a verdict per criterion, with the actions code recorded as evidence. */
+function QACard({ run }: { run: string }) {
+  const [report, setReport] = useState<QAReport | null>(null);
+  usePoll(async () => { try { setReport(await getJSON<QAReport | null>(withRun("/api/qa", run))); } catch { /* keep last */ } },
+    5000, [run]);
+  useEffect(() => setReport(null), [run]);
+  if (!report) return null;
+  const evidence = new Map(report.evidence.map((e) => [e.id, e]));
+  const passed = report.results.filter((r) => r.verdict === "pass").length;
+  return (
+    <Card wide title={<>QA verification <span className="count">{passed}/{report.results.length}</span></>}
+          actions={<span className="muted small">pass {report.cycle} · {report.evidence.length} recorded action(s)</span>}>
+      {report.status !== "done" && <p className="warn-text">QA did not finish: {report.note || report.status}</p>}
+      <div className="qa-list">
+        {report.results.map((r) => (
+          <details key={r.id} className="qa-item" open={r.verdict !== "pass"}>
+            <summary>
+              <span className={`badge tone-${VERDICT_TONE[r.verdict]}`}>{r.verdict.replace("_", " ")}</span>
+              <b>{r.id}</b> <span className="muted">expected</span> {r.expected}
+              {r.observed && <> <span className="muted">· observed</span> <code>{r.observed}</code></>}
+              {r.reason && <span className="muted"> · {r.reason}</span>}
+            </summary>
+            {r.evidence.map((id) => {
+              const e = evidence.get(id);
+              return e ? (
+                <pre key={id} className="status qa-evidence">{`${e.id} ${e.action}${e.criterion ? ` (${e.criterion})` : ""}\n`
+                  + (e.expect ? `expected first: ${e.expect}\n` : "") + `${e.request}\n→ ${e.output}`}</pre>
+              ) : null;
+            })}
+          </details>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+/** What the run is solving: the ticket, then the Analyst's acceptance criteria once they exist. */
+function TicketCard({ run }: { run: string }) {
+  const [ticket, setTicket] = useState<RunTicket | null>(null);
+  const [error, setError] = useState("");
+  usePoll(async () => {
+    if (ticket && ticket.criteria.length) return; // both settled: nothing changes any more
+    try { setTicket(await getJSON<RunTicket>(withRun("/api/ticket", run))); setError(""); }
+    catch (e) { setError(`ticket: ${(e as Error).message}`); }
+  }, 10000, [run]);
+  useEffect(() => setTicket(null), [run]);
+  return (
+    <Card wide title="Problem statement" actions={ticket && <CopyButton text={ticket.ticket} />}>
+      {ticket?.ticket ? <pre className="status ticket">{ticket.ticket}</pre> : <Empty>{error || "No ticket yet."}</Empty>}
+      {ticket && ticket.criteria.length > 0 && (
+        <details className="criteria" open>
+          <summary>Acceptance criteria ({ticket.criteria.length})</summary>
+          <ul>{ticket.criteria.map((c) => (
+            <li key={c.id}><b>{c.id}</b> <span className="muted small">{c.type}</span> {c.statement}</li>))}</ul>
+        </details>
+      )}
+      <ErrorText text={error} />
+    </Card>
+  );
+}
 
 /** Every event of the run: `/api/events` pages them, so follow `next` until it stops moving. */
 async function allEvents(run: string): Promise<FactoryEvent[]> {

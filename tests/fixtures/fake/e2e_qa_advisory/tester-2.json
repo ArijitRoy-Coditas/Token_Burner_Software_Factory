@@ -1,0 +1,23 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "files": [
+          {
+            "target_path": "test_subtract_hidden.py",
+            "covers": [
+              "AC-1"
+            ]
+          }
+        ],
+        "ui_checks": [],
+        "notes": "AC-1 through the public subtract function"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 160,
+    "completion_tokens": 30
+  }
+}

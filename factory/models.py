@@ -708,6 +708,7 @@ class HiddenTestResult(Contract):
     passed: bool
     message: str | None = None
     covers: list[AcId] = []
+    file: str | None = None  # the hidden file's target_path (§23.28: maps a disputed test to its file)
 
     @field_validator("message")
     @classmethod
@@ -732,18 +733,58 @@ class UiCheckResult(Contract):
     warning: str | None = None
 
 
+class QAEvidence(Contract):
+    """One action the QA agent took, recorded by code (never by the model, §23.30).
+    ``expect`` is what the agent said it expected, written before the action ran."""
+
+    id: Annotated[str, Field(pattern=r"^E\d+$")]
+    action: Literal["start_app", "restart_app", "http_request", "call_function"]
+    criterion: AcId | None = None
+    expect: str = ""
+    request: str
+    output: str  # the rendered result the model saw; verdicts are grounded in it
+
+
+class QAVerdict(Contract):
+    id: AcId
+    verdict: Literal["pass", "fail", "not_testable"]
+    evidence: list[str] = []
+    expected: NonEmpty
+    observed: str = ""
+    reason: str = ""
+
+
+class QAOutput(Contract):
+    """The QA agent's finish: one verdict per acceptance criterion it checked."""
+
+    results: list[QAVerdict] = []
+    notes: str = ""
+
+
+class QAReport(Contract):
+    """qa/qa-<n>.json: the verdicts and every recorded action of one QA pass."""
+
+    cycle: Annotated[int, Field(ge=1)]
+    results: list[QAVerdict] = []
+    evidence: list[QAEvidence] = []
+    status: Literal["done", "invalid", "skipped"] = "done"
+    note: str = ""
+
+
 class FinalGateResult(GateResult):
     """final_gate-<n>.json."""
 
     hidden_tests: list[HiddenTestResult] = []
     ui: list[UiCheckResult] = []
+    qa: list[QAVerdict] = []  # §23.30: the QA agent's verdicts when qa.enabled
+    advisory: list[str] = []  # rows reported but not deciding ``passed`` (hidden tests in QA advisory mode)
 
 
 # --- §6.9 state.json ------------------------------------------------------
 
 Phase = Literal[
     "preflight", "intake", "mapping", "analysing", "planning", "building",
-    "final_gate", "shipping", "ci_wait", "done", "failed", "stopped",
+    "final_gate", "shipping", "ci_wait", "done", "partial", "failed", "stopped",
 ]
 TaskStatus = Literal[
     "pending", "running", "gate_failed", "in_review", "changes_requested",
@@ -760,6 +801,7 @@ class TaskState(Contract):
     review_rounds: Count = 0
     branch: str | None = None
     commit: str | None = None
+    reason: str | None = None  # why it failed or was skipped (§23.31)
 
 
 class TesterState(Contract):
@@ -1116,8 +1158,18 @@ PlannerOutput = Plan
 
 
 class TesterRecheckOutput(Contract):
+    """The Tester's answer to a disputed hidden test (§11.7 step 8, §23.28): keep it,
+    or rewrite it; a rewrite carries the complete new file in ``source``."""
+
     decision: Literal["keep", "rewritten"]
     reason: NonEmpty
+    source: Annotated[str, Field(max_length=TESTER_COMPACT_SOURCE_MAX_CHARS)] | None = None
+
+    @model_validator(mode="after")
+    def _rewrite_has_source(self) -> "TesterRecheckOutput":
+        if self.decision == "rewritten" and not (self.source or "").strip():
+            raise ValueError("decision 'rewritten' needs source: the complete corrected test file")
+        return self
 
 
 class FixerOutput(Contract):
@@ -1136,6 +1188,7 @@ ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
     "builder": BuilderOutput,
     "reviewer": ReviewOutput,
     "fixer": FixerOutput,
+    "qa": QAOutput,
 }
 
 

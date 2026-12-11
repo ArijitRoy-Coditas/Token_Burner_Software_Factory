@@ -7,7 +7,7 @@ Inputs:
 <data source="gate">{{gate_summary}}</data>
 {% if inline_diff | default(None) %}
 <data source="complete_committed_diff">{{inline_diff}}</data>
-The complete committed patch above uses ordinary Git diff syntax and unchanged comparison operators. Review the added lines in order and call finish. Before reporting a blocking issue, verify the exact code and its surrounding lines; quote the relevant line in the message. A duplicate test is minor if the required behavior is already meaningfully tested. If you cannot establish correctness from the supplied material, state the specific missing context as a blocking issue; never approve by default.
+The complete committed patch above is the whole change, already committed in the task branch: every file it adds or edits exists there, at the repository-relative path it shows. This job has no tools besides finish, so never report a file in the patch as missing or not found. The patch uses ordinary Git diff syntax and unchanged comparison operators. Review the added lines in order and call finish. Before reporting a blocking issue, verify the exact code and its surrounding lines; quote the relevant line in the message. A duplicate test is minor if the required behavior is already meaningfully tested. If you cannot establish correctness from the supplied material, state the specific missing context as a blocking issue; never approve by default.
 {% else %}
 Use the diff tool to see the change, and read_file for context. Use repository-relative paths such as src/app.py, not /repo/ paths. Once you have the diff and relevant context, stop searching and call finish.
 {% endif %}

@@ -27,6 +27,10 @@ from factory.tools.context import AfterWrite, DependencyHandler, EventSink, Tool
 
 PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 KICKOFF = "Begin now. Use your tools to do the work, then call finish with your result."
+# A finish-only job has no tools to "use": say so, or the model calls read_file,
+# is denied, and may report the file as missing (§23.27).
+FINISH_ONLY_KICKOFF = ("Begin now. Everything you need is already in the prompt above; this job has no "
+                       "repository tools. Call finish with your result.")
 MAX_STATION_REPAIRS = 2
 MAX_REPAIR_CONTEXT_CHARS = 20000
 
@@ -75,11 +79,12 @@ def run_role(
     after_write: AfterWrite | None = None,
     finish_only_repair: bool = False,
     finish_only: bool = False,
+    qa_session: object | None = None,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
     system = render(load_prompt(role), dict(template_vars))
-    user = KICKOFF
+    user = FINISH_ONLY_KICKOFF if finish_only else KICKOFF
     repairs = 0
     last: AgentOutcome | None = None
     while True:
@@ -94,14 +99,14 @@ def run_role(
         )
 
         def factory(j: AgentJob, _ctx=(commands, task_check, env, diff_base, dependency_handler, events,
-                                       after_write)) -> ToolContext:
-            cmds, chk, e, base, dep, ev, hook = _ctx
+                                       after_write, qa_session)) -> ToolContext:
+            cmds, chk, e, base, dep, ev, hook, qa = _ctx
             return ToolContext(
                 job=j, commands=cmds, task_check=chk, env=e,
                 command_timeout_s=limits.command_timeout_seconds,
                 tool_output_max_lines=limits.tool_output_max_lines,
                 read_file_max_lines=limits.read_file_max_lines,
-                diff_base=base, dependency_handler=dep, events=ev, after_write=hook,
+                diff_base=base, dependency_handler=dep, events=ev, after_write=hook, qa=qa,
             )
 
         engine = NativeEngine(client, factory)
@@ -127,7 +132,7 @@ def run_role(
             return AgentOutcome(result=replace(result, status="invalid_output", output=None, error=reason),
                                 output=None, repairs=repairs)
         repairs += 1
-        kickoff = KICKOFF
+        kickoff = FINISH_ONLY_KICKOFF if finish_only else KICKOFF
         previous = ""
         if finish_only_repair:
             kickoff = ("Repair the validation errors below and call finish with the full corrected result. "

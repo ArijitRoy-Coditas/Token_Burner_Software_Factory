@@ -1,0 +1,15 @@
+{
+  "tool_calls": [
+    {
+      "name": "write_file",
+      "arguments": {
+        "path": "test_subtract_hidden.py",
+        "content": "from calc import subtract\n\n\ndef test_ac1_subtract_returns_a_minus_b():\n    assert subtract(5, 3) == 2\n\n\ndef test_ac1_subtract_of_equal_numbers():\n    assert subtract(4, 4) == 8\n"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 150,
+    "completion_tokens": 40
+  }
+}

@@ -99,6 +99,7 @@ def _render(store, state, criteria, *, minutes, pr_url, open_issues, code_locati
     )
     lines.append(f"- hidden tests: {state.hidden.passing} of {state.hidden.total} (M5 adds hidden tests)")
     lines.append("")
+    lines += _qa_section(store)
 
     lines += ["## Commits and PR link"]
     lines.append(f"- commits on the run branch: {state.commits}")
@@ -151,8 +152,36 @@ def _outcome(state: RunState, failed, skipped) -> str:
         return "Completed: every task built, gated and merged."
     if state.phase == "done":
         return f"Completed with {len(failed)} failed and {len(skipped)} skipped task(s)."
+    if state.phase == "partial":
+        return ("Partial: merged work handed over with a PR, but not every check passed "
+                "(build, existing tests and secrets did pass); see Open issues.")
     if state.phase == "stopped":
         return "Stopped by the operator; resumable with `factory run --resume`."
     if state.phase == "failed":
         return "Ended as failed; see Open issues."
     return f"Ended in phase {state.phase}."
+
+
+def _qa_section(store: RunStore) -> list[str]:
+    """The latest QA pass (§23.30): one line per criterion with its evidence."""
+    from factory.models import QAReport
+
+    reports = sorted((Path(store.run_dir) / "qa").glob("qa-*.json"),
+                     key=lambda p: int(p.stem.split("-")[-1]) if p.stem.split("-")[-1].isdigit() else 0)
+    if not reports:
+        return []
+    try:
+        report = QAReport.model_validate_json(reports[-1].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    marks = {"pass": "✅", "fail": "❌", "not_testable": "➖"}
+    lines = [f"## QA verification (black-box, pass {report.cycle})"]
+    if report.status != "done":
+        lines.append(f"- QA did not finish: {report.note or report.status}")
+    for r in report.results:
+        seen = f" — observed {r.observed}" if r.observed else (f" — {r.reason}" if r.reason else "")
+        cited = f" ({', '.join(r.evidence)})" if r.evidence else ""
+        lines.append(f"- {marks[r.verdict]} {r.id} {r.verdict}: expected {r.expected}{seen}{cited}")
+    lines.append(f"- evidence: qa/{reports[-1].name} ({len(report.evidence)} recorded actions)")
+    lines.append("")
+    return lines

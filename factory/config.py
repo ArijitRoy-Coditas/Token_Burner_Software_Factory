@@ -104,6 +104,21 @@ class ReviewerRoleConfig(RoleConfig):
     inline_small_diff: bool = False
 
 
+class QAConfig(_Section):
+    """Post-build QA agent (§11.8, §23.30): exercises the running app per acceptance
+    criterion with recorded evidence. Off by default."""
+
+    enabled: bool = False
+    model: str | None = None  # default: default.model
+    max_steps: Positive = 40
+    start_timeout_seconds: Positive = 30
+    request_timeout_seconds: Positive = 10
+    # What the Tester's up-front hidden tests do when QA is on: "gate" (they still
+    # decide, as without QA), "advisory" (run and reported, never fail the run),
+    # "off" (the Tester is not run).
+    hidden_tests: Literal["gate", "advisory", "off"] = "advisory"
+
+
 class RolesConfig(_Section):
     mapper: RoleConfig | None = None
     analyst: AnalystRoleConfig | None = None
@@ -187,6 +202,7 @@ class FactoryConfig(_Section):
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     status: StatusConfig = Field(default_factory=StatusConfig)
     ui_checks: UiChecksConfig = Field(default_factory=UiChecksConfig)
+    qa: QAConfig = Field(default_factory=QAConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
@@ -210,7 +226,16 @@ class FactoryConfig(_Section):
         """Models referenced by default (model + fallbacks) or any role, in order."""
         names = [self.default.model, *self.default.fallbacks]
         names += [self.model_for_role(role) for role in ROLES]  # type: ignore[arg-type]
+        if self.qa.enabled:
+            names.append(self.qa_model())
         return list(dict.fromkeys(names))
+
+    def qa_model(self) -> str:
+        return self.qa.model or self.default.model
+
+    def hidden_tests_mode(self) -> str:
+        """How the Tester's hidden tests count: "gate" unless QA is on (§23.30)."""
+        return self.qa.hidden_tests if self.qa.enabled else "gate"
 
     def uses_engine(self, engine: EngineName) -> bool:
         return any(self.engine_for_role(role) == engine for role in ROLES)  # type: ignore[arg-type]
@@ -326,6 +351,9 @@ def _used_models(raw: dict[str, Any]) -> list[tuple[str, Any]]:
     for role, settings in _mapping(raw, "roles").items():
         if isinstance(settings, dict) and settings.get("model") is not None:
             refs.append((f"roles.{role}.model", settings["model"]))
+    qa = _mapping(raw, "qa")
+    if qa.get("model") is not None:
+        refs.append(("qa.model", qa["model"]))
     return refs
 
 

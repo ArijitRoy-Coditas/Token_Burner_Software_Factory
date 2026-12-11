@@ -45,6 +45,7 @@ from factory.questions import QuestionError, answer_open_question, open_question
 from factory.reporting.report import build_report, compare_runs, list_run_ids
 from factory.runstore import RunStore, is_valid_run_id, run_is_live
 from factory.sandbox.env import scrubbed_env
+from factory.stations.intake import ticket_problem
 
 HOST = "127.0.0.1"  # never configurable (AC-16.3, AC-16.4)
 DEFAULT_PORT = 8765
@@ -200,7 +201,28 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         store = _store(ctx, run)
         data = json.loads(store.state_json.read_text(encoding="utf-8"))
         data["live"] = run_is_live(store)  # a `factory run` is working on it now (§23.14)
+        fill_task_reasons(store, data.get("tasks", []), ctx.home)
         return data
+
+    @app.get("/api/ticket")
+    def ticket(run: str | None = None) -> dict[str, Any]:
+        """What the run is solving: the ticket text and, once the Analyst wrote
+        them, its acceptance criteria (§23.29)."""
+        return run_ticket(_store(ctx, run))
+
+    @app.get("/api/qa")
+    def qa(run: str | None = None) -> dict[str, Any] | None:
+        """The latest QA pass (§23.30): verdicts and the evidence code recorded."""
+        return latest_qa(_store(ctx, run))
+
+    @app.get("/api/task")
+    def task(id: Annotated[str, Query(pattern=r"^T\d{1,4}$")], run: str | None = None) -> dict[str, Any]:
+        """One task's story (§23.31): plan, each builder run and its gate, reviews,
+        what it changed, denied tools and errors, and its transcripts."""
+        detail = task_detail(_store(ctx, run), id, ctx.home)
+        if detail is None:
+            raise HTTPException(404, "no such task")
+        return detail
 
     @app.get("/api/status")
     def status(run: str | None = None) -> PlainTextResponse:
@@ -426,6 +448,156 @@ def _default_run(ctx: DashboardContext) -> str | None:
     return ids[0] if ids else None
 
 
+TASK_TEXT_MAX = 1500
+TASK_EVENTS_MAX = 15
+
+
+def _json_or_none(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _clip(text: Any, n: int = TASK_TEXT_MAX) -> str:
+    text = text if isinstance(text, str) else ""
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def task_detail(store: RunStore, task_id: str, home: Path) -> dict[str, Any] | None:
+    """Everything the run recorded about one task, bounded for the page."""
+    state = store.load_state()
+    ts = next((t for t in state.tasks if t.id == task_id), None)
+    if ts is None:
+        return None
+    plan = _json_or_none(Path(store.plan_json)) or {}
+    planned = next((t for t in plan.get("tasks", []) if isinstance(t, dict) and t.get("id") == task_id), None)
+    runs = []
+    for n in range(1, max(ts.builder_runs, 0) + 1):
+        report = _json_or_none(store.builder_report_json(task_id, n)) or {}
+        gate = _json_or_none(store.task_gate_json(task_id, n))
+        runs.append({
+            "n": n,
+            "status": report.get("status"), "summary": _clip(report.get("summary"), 800),
+            "files_changed": report.get("files_changed", [])[:30], "notes": _clip(report.get("notes"), 800),
+            "checks_run": report.get("checks_run", [])[:10],
+            "gate": None if gate is None else {
+                "passed": bool(gate.get("passed")),
+                "checks": [{"name": c.get("name"), "passed": c.get("passed"),
+                            "detail": _clip(c.get("output_tail"), 800)} for c in gate.get("checks", [])],
+                "feedback": _clip(gate.get("feedback_for_builder")),
+            },
+        })
+    reviews = []
+    n = 1
+    while (review := _json_or_none(store.review_json(task_id, n))) is not None:
+        reviews.append({"n": n, "verdict": review.get("verdict"),
+                        "issues": [{"severity": i.get("severity"), "file": i.get("file"),
+                                    "message": _clip(i.get("message"), 400)} for i in review.get("issues", [])[:10]]})
+        n += 1
+    problems: list[dict[str, Any]] = []
+    path = Path(store.events_jsonl)
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if f'"task":"{task_id}"' not in line.replace(" ", ""):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("task") == task_id and event.get("type") in ("tool_denied", "error", "retry"):
+                problems.append({"ts": event.get("ts"), "type": event.get("type"), "role": event.get("role"),
+                                 "detail": _clip(json.dumps(event.get("detail")), 400)})
+    transcripts = sorted(p.name for p in Path(store.transcripts_dir).glob(f"*-{task_id}-*.jsonl")
+                         if _TRANSCRIPT_RE.match(p.name))
+    task = ts.model_dump(mode="json")
+    if task.get("reason") is None and ts.status == "failed":
+        task["reason"] = derived_reason(runs, reviews)
+    return {"task": task, "plan": planned, "runs": runs, "reviews": reviews,
+            "problems": problems[-TASK_EVENTS_MAX:], "transcripts": transcripts,
+            "changes": _task_changes(store, ts.branch, ts.commit, home)}
+
+
+def fill_task_reasons(store: RunStore, tasks: list[dict[str, Any]], home: Path) -> None:
+    """Reasons for runs recorded before ``TaskState.reason`` (§23.31), in place."""
+    plan = _json_or_none(Path(store.plan_json)) or {}
+    deps = {t.get("id"): t.get("depends_on", []) for t in plan.get("tasks", []) if isinstance(t, dict)}
+    status = {t.get("id"): t.get("status") for t in tasks}
+    for t in tasks:
+        if t.get("reason"):
+            continue
+        if t.get("status") == "failed":
+            detail = task_detail(store, t["id"], home)
+            t["reason"] = detail["task"]["reason"] if detail else None
+        elif t.get("status") == "skipped":
+            blocked = [f"{d} ({status[d]})" for d in deps.get(t["id"], []) if status.get(d) in ("failed", "skipped")]
+            t["reason"] = "skipped: depends on " + ", ".join(blocked) if blocked else "skipped"
+
+
+def derived_reason(runs: list[dict[str, Any]], reviews: list[dict[str, Any]]) -> str:
+    """A failure reason from the run files, for runs recorded before ``TaskState.reason``."""
+    if runs and all(r["gate"] is None for r in runs) and all(not r["files_changed"] for r in runs):
+        return (f"the Builder changed no files in {len(runs)} run(s) (it reported the work as already done), "
+                "and a task with no change cannot pass")
+    last_gate = next((r["gate"] for r in reversed(runs) if r["gate"] is not None), None)
+    if last_gate is not None and not last_gate["passed"]:
+        failed = ", ".join(c["name"] for c in last_gate["checks"] if not c["passed"])
+        return f"the task gate failed ({failed}): {last_gate['feedback'][:300]}"
+    if reviews and reviews[-1]["verdict"] == "changes":
+        return "the Reviewer still asked for changes after the last builder run"
+    return "the gate never passed within the builder-run budget"
+
+
+def _task_changes(store: RunStore, branch: str | None, commit: str | None, home: Path) -> str:
+    """``git diff --stat`` of the task's work against where it started (bounded)."""
+    if not commit:
+        return ""
+    repo = Path(store.repo_dir)
+    env = scrubbed_env(home / "sandbox_home")
+    try:
+        base = run_git(repo, ["-c", "core.fsmonitor=false", "merge-base", f"factory/{store.run_id}",
+                              branch or commit], env).stdout.strip()
+        if base == commit:
+            return "(no changes of its own: the task branch has no commit beyond where it started)"
+        if not base:
+            base = f"{commit}^"
+        stat = run_git(repo, ["-c", "core.fsmonitor=false", "diff", "--stat", "--no-color", base, commit], env)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "\n".join(stat.stdout.splitlines()[-40:]) if stat.returncode == 0 else ""
+
+
+def latest_qa(store: RunStore) -> dict[str, Any] | None:
+    """qa/qa-<n>.json with the highest n, as JSON; None when QA has not run."""
+    from factory.models import QAReport
+
+    reports = sorted((Path(store.run_dir) / "qa").glob("qa-*.json"),
+                     key=lambda p: int(p.stem.split("-")[-1]) if p.stem.split("-")[-1].isdigit() else 0)
+    if not reports:
+        return None
+    try:
+        return QAReport.model_validate_json(reports[-1].read_text(encoding="utf-8")).model_dump(mode="json")
+    except (OSError, ValueError):
+        return None
+
+
+def run_ticket(store: RunStore) -> dict[str, Any]:
+    """The ticket body without intake's provenance footer (bounded), plus id, type
+    and statement of each acceptance criterion when acceptance.json is valid."""
+    path = Path(store.ticket_md)
+    text = path.read_text(encoding="utf-8", errors="replace")[:MAX_TICKET_BYTES] if path.is_file() else ""
+    criteria: list[dict[str, str]] = []
+    acceptance = Path(store.acceptance_json)
+    if acceptance.is_file():
+        try:
+            data = json.loads(acceptance.read_text(encoding="utf-8"))
+            criteria = [{"id": str(c["id"]), "type": str(c["type"]), "statement": str(c["statement"])}
+                        for c in data.get("criteria", []) if c.get("id") != "AC-0"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            criteria = []
+    return {"ticket": ticket_problem(text).strip(), "criteria": criteria}
+
+
 def _store(ctx: DashboardContext, run: str | None) -> RunStore:
     run_id = run or _default_run(ctx)
     if not run_id or not is_valid_run_id(run_id):
@@ -578,7 +750,8 @@ def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
     return _spawn(ctx, launch, run_argv(ctx, ticket, repo, launch.run_id_file), config)
 
 
-RESUMABLE_NOT = {"done": "is done", "failed": "failed; a failed run cannot be resumed, start a new run"}
+RESUMABLE_NOT = {"done": "is done", "partial": "ended partial; its merged work was handed over, start a new run",
+                 "failed": "failed; a failed run cannot be resumed, start a new run"}
 
 
 def resume_run(ctx: DashboardContext, run_id: str) -> Launch:

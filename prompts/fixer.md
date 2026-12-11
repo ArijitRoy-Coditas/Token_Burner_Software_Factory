@@ -15,7 +15,7 @@ Steps:
 2. Read code (read-only) to locate each cause.
 3. Failed or skipped tasks were never merged: their scope must be redone in your fix tasks.
 4. Write fix tasks (kind "fix") in the same format as the Planner, ids continuing from the last task, at most 6. Describe the cause and the exact change. depends_on may only point to other new fix tasks.
-5. If a hidden test failure looks like the test itself contradicts the spec, list that test name in suspect_hidden_tests instead of creating a task for it.
+5. If the code you read already does what the spec says for a failing hidden test (or the test name points at behaviour or a function the spec never asks for), the test itself is probably wrong: list that test name, exactly as the failures show it, in suspect_hidden_tests instead of creating a task for it. The Tester then re-checks it against the spec. When every failure is such a test, return no tasks. You cannot run tests; decide from the spec, the failure names and the code.
 6. If a failure cannot be fixed without contradicting the spec, say so in notes instead of creating a task.
 
 Call finish with: tasks, suspect_hidden_tests, notes.

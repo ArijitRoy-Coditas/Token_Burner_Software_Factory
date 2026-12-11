@@ -319,6 +319,8 @@ def gate_feedback(checks: list[GateCheck]) -> str:
             parts.append("Acceptance tests failed:\n" + (c.output_tail or "").strip())
         elif c.name == "standards":
             parts.append("Standards violations:\n" + _findings_text(c.blocked))
+        elif c.name == "qa":
+            parts.append("QA found criteria not met by the running app:\n" + (c.output_tail or "").strip())
         else:
             parts.append(f"{c.name} failed.")
     return "\n\n".join(parts)[:_FEEDBACK_MAX_CHARS]

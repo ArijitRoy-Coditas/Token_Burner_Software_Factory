@@ -1,0 +1,16 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "decision": "rewritten",
+        "reason": "subtract(4, 4) is 4 minus 4, which the spec gives as 0, not 8",
+        "source": "from calc import subtract\n\n\ndef test_ac1_subtract_returns_a_minus_b():\n    assert subtract(5, 3) == 2\n\n\ndef test_ac1_subtract_of_equal_numbers():\n    assert subtract(4, 4) == 0\n"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 150,
+    "completion_tokens": 50
+  }
+}

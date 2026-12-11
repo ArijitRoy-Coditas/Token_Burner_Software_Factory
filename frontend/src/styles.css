@@ -257,3 +257,23 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .tx-think pre { color: var(--muted); font-style: italic; }
 .tx-call { display: inline-block; font: 12px/1.4 var(--mono); background: var(--accent-soft); color: var(--accent); border-radius: 6px;
            padding: 2px 8px; margin-top: 6px; }
+
+pre.ticket { max-height: 220px; }
+.criteria { margin-top: 10px; }
+.criteria summary { cursor: pointer; font-weight: 600; }
+.criteria ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.55; }
+
+.qa-list { display: grid; gap: 6px; }
+.qa-item summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; line-height: 1.6; }
+.qa-item code { font: 12px var(--mono); background: var(--surface-2); padding: 0 4px; border-radius: 4px; }
+pre.qa-evidence { margin: 6px 0 4px 18px; max-height: 200px; }
+
+tr.row-click { cursor: pointer; }
+tr.row-selected, tr.row-selected:hover { background: var(--accent-soft); outline: 1px solid var(--accent); }
+td.why { max-width: 360px; font-size: 12.5px; line-height: 1.4; }
+.task-detail section { margin-top: 12px; }
+.task-detail h4 { margin: 0 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.run-item { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin-bottom: 6px; }
+.run-item summary { cursor: pointer; }
+.gate-rows { list-style: none; padding-left: 0; margin: 6px 0 0; }
+.gate-rows pre.status { margin: 4px 0 6px; max-height: 220px; }

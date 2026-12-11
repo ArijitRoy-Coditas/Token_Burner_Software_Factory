@@ -1,4 +1,4 @@
-export const ENDED = ["done", "failed", "stopped"];
+export const ENDED = ["done", "partial", "failed", "stopped"];
 
 export function fmtDur(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
@@ -15,7 +15,7 @@ export const clock = (ts: string | null) => (ts ? new Date(ts).toLocaleTimeStrin
 export function tone(status: string): "ok" | "bad" | "warn" | "run" | "idle" {
   if (["done", "merged", "approved"].includes(status)) return "ok";
   if (["failed", "skipped", "gate_failed"].includes(status)) return "bad";
-  if (["stopped", "changes_requested"].includes(status)) return "warn";
+  if (["stopped", "partial", "changes_requested"].includes(status)) return "warn";
   if (["pending"].includes(status)) return "idle";
   return "run";
 }

@@ -204,6 +204,9 @@ def _report_run(orch: "object", outcome: str) -> None:
     if outcome == "failed":
         console.print("[red]run failed.[/red]")
         raise typer.Exit(EXIT_FAILURES)
+    if outcome == "partial":
+        console.print("[yellow]partial: merged work handed over, but not every check passed.[/yellow]")
+        raise typer.Exit(EXIT_FAILURES)
     failed = [t for t in orch.state.tasks if t.status in ("failed", "skipped")]
     if failed:
         console.print(f"[yellow]done with {len(failed)} failed/skipped task(s).[/yellow]")

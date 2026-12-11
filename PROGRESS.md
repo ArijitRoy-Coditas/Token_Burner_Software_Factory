@@ -297,6 +297,28 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - Opt-in compact Tester (`roles.tester.compact`, SPEC §23.26): no tools, one structured finish with test sources,
   validated in memory then written under hidden_tests/files; default protocol unchanged; tests/test_tester_compact.py.
   Not yet tried on a live NVIDIA run.
+- Finish-only jobs (SPEC §23.27), from live run 20261211-211020: the inline Reviewer was told to use tools it
+  did not have, was denied read_file, and blocked a correct slugify.py as "not found" → nothing merged, all hidden
+  tests failed with ModuleNotFoundError. Finish-only prompt notice, kickoff and denial text; inline reviewer prompt;
+  `check_grounded_in_patch` repair for blockers that call a patched file missing. tests/test_finish_only_review.py (7).
+  1010 passed (`uv run pytest -q -o addopts=""`). Not yet tried on a live run.
+- Wrong hidden tests + partial delivery (SPEC §23.28), from live Super 120B run 20261211-224221 (correct clamp
+  merged; 2/9 hidden tests wrong → reported failed): Tester rejects imports of names neither spec nor base code
+  gives; Fixer may return only suspect_hidden_tests; stations/recheck.py + prompts/tester_recheck.md re-check each
+  disputed file once (finish only, exception kind only, never implementation values); new terminal phase `partial`
+  (≥1 merged, only hidden_tests failing, ≥1 hidden passing) with an honest `factory (partial)` PR.
+  tests/test_disputed_hidden_tests.py (20, incl. e2e_disputed / e2e_disputed_keep). 1032 passed.
+- SPEC §23.29: the compact Tester skips the UI-only batch when ui_checks are disabled (Todo run 20261211-231323 failed
+  there); the dashboard Live view has a Problem statement card (GET /api/ticket: ticket + acceptance criteria).
+  The dashboard bundle was rebuilt with Node 24 (the Mac default 20.10 is too old for Vite/rolldown).
+- QA agent (SPEC §11.8, §23.30), opt-in `qa.enabled`: post-build black-box checks per acceptance criterion in the
+  gate worktree (start_app/restart_app/http_request/call_function; expectation stated before each action; evidence
+  recorded by code; verdicts grounded in it). New final-gate row `qa`; hidden tests gate|advisory|off (default
+  advisory). Dashboard QA card (GET /api/qa), summary QA section. tests/test_qa_agent.py (31). 1072 passed.
+  Not yet tried live.
+- SPEC §23.31: TaskState.reason (specific failure/skip reason); dashboard Tasks 'why' column and click-through task
+  card (GET /api/task: plan, builder runs + gates, reviews, own diff stat, problems). Found in live Todo+QA run
+  20261211-234650: T1 built everything, T2 changed nothing and failed (open: treat an already-satisfied task as done).
 - Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
 
 ## Pending small items (do before or during M2)

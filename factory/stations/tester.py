@@ -24,6 +24,7 @@ same rules, writes it under ``hidden_files_dir``, and continues as above.
 import ast
 import re
 import shutil
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -65,7 +66,8 @@ class TesterResult:
 
 
 def validate_tester_output(output: TesterOutput, acceptance: Acceptance, files_root: Path,
-                           runner: str, base_worktree: Path | None = None) -> list[str]:
+                           runner: str, base_worktree: Path | None = None,
+                           names_text: str | None = None) -> list[str]:
     """Code checks on the Tester's output (repair messages; empty = ok). With
     ``base_worktree``, a destination that exists at base or runs through a
     symlink is refused (the gate would refuse it too, §23.22)."""
@@ -73,15 +75,18 @@ def validate_tester_output(output: TesterOutput, acceptance: Acceptance, files_r
     for f in output.files:
         stored = files_root / f.target_path
         texts[f.target_path] = stored.read_text(encoding="utf-8", errors="replace") if stored.is_file() else None
-    return _check_files(output, texts, acceptance, runner, base_worktree)
+    return _check_files(output, texts, acceptance, runner, base_worktree, names_text)
 
 
 def _check_files(output: TesterOutput, texts: Mapping[str, str | None], acceptance: Acceptance, runner: str,
-                 base_worktree: Path | None) -> list[str]:
+                 base_worktree: Path | None, names_text: str | None = None) -> list[str]:
     """The per-file and coverage rules shared by both Tester protocols; ``texts``
-    maps each target to its source (None = never written)."""
+    maps each target to its source (None = never written). With ``names_text``
+    (spec + acceptance), a Python test may only import names the spec mentions or
+    the base code defines (§23.28)."""
     errors: list[str] = []
     known = {c.id for c in acceptance.criteria}
+    defined = _base_definitions(base_worktree) if names_text is not None else set()
     for f in output.files:
         text = texts.get(f.target_path)
         if text is None:
@@ -99,6 +104,9 @@ def _check_files(output: TesterOutput, texts: Mapping[str, str | None], acceptan
                 ast.parse(text, filename=f.target_path)
             except SyntaxError as exc:
                 errors.append(f"{f.target_path}: does not compile (line {exc.lineno}: {exc.msg})")
+            else:
+                if names_text is not None:
+                    errors += invented_imports(f.target_path, text, names_text, defined)
         if len(f.covers) > 1:
             named = {f"AC-{n}" for n in AC_IN_NAME.findall(text)}
             unnamed = [ac for ac in f.covers if ac not in named]
@@ -112,15 +120,100 @@ def _check_files(output: TesterOutput, texts: Mapping[str, str | None], acceptan
     return errors
 
 
+# Modules a hidden test may import anything from: the standard library and test tools.
+_TEST_LIBS = frozenset({"pytest", "hypothesis", "unittest", "mock", "_pytest"})
+_BASE_SCAN_MAX_FILES = 300
+_BASE_SCAN_MAX_BYTES = 200_000
+_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".factory", ".pytest_cache"})
+
+
+def _base_definitions(base_worktree: Path | None) -> set[str]:
+    """Top-level names (def, class, assignment) in the base commit's Python files, bounded."""
+    names: set[str] = set()
+    if base_worktree is None or not base_worktree.is_dir():
+        return names
+    seen = 0
+    for path in sorted(base_worktree.rglob("*.py")):
+        if seen >= _BASE_SCAN_MAX_FILES:
+            break
+        rel = path.relative_to(base_worktree)
+        if any(part in _SKIP_DIRS for part in rel.parts) or path.is_symlink() or not path.is_file():
+            continue
+        seen += 1
+        try:
+            if path.stat().st_size > _BASE_SCAN_MAX_BYTES:
+                continue
+            names |= _top_level_names(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return names
+
+
+def base_definitions_at(repo: Path, commit: str | None, env: Mapping[str, str]) -> set[str]:
+    """The same bounded top-level names, read from ``commit`` with git (no worktree)."""
+    if not commit:
+        return set()
+    listed = run_git(repo, ["ls-tree", "-r", "--name-only", commit], env)
+    if listed.returncode:
+        return set()
+    names: set[str] = set()
+    paths = [p for p in listed.stdout.splitlines()
+             if p.endswith(".py") and not any(part in _SKIP_DIRS for part in Path(p).parts)]
+    for path in paths[:_BASE_SCAN_MAX_FILES]:
+        shown = run_git(repo, ["show", f"{commit}:{path}"], env)
+        if shown.returncode == 0 and len(shown.stdout) <= _BASE_SCAN_MAX_BYTES:
+            names |= _top_level_names(shown.stdout)
+    return names
+
+
+def _top_level_names(source: str) -> set[str]:
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return names
+
+
+def invented_imports(target_path: str, source: str, names_text: str, defined: set[str]) -> list[str]:
+    """Repair messages for names a Python hidden test imports from project code
+    that neither the spec mentions nor the base code defines: a test of a function
+    nobody asked for can never pass (live run 20261211-224221, ``in_range``)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+            continue
+        root = node.module.split(".")[0]
+        if root in sys.stdlib_module_names or root in _TEST_LIBS:
+            continue
+        for alias in node.names:
+            name = alias.name
+            if name == "*" or name in defined or re.search(rf"(?<!\w){re.escape(name)}(?!\w)", names_text):
+                continue
+            errors.append(f"{target_path}: imports {name!r} from {node.module}, but the spec never names it and "
+                          "the existing code does not define it; test only the functions and names the spec gives")
+    return errors
+
+
 def validate_compact_output(output: TesterCompactOutput, acceptance: Acceptance, runner: str,
-                            base_worktree: Path) -> list[str]:
+                            base_worktree: Path, names_text: str | None = None) -> list[str]:
     """The compact Tester's finish, checked in memory before anything is written
     (§23.26): the same file, syntax and coverage rules, and never an empty result."""
     if not output.files and not output.ui_checks:
         return ["the result is empty: return files with each test's target_path, source and covers"]
     texts = {f.target_path: f.source for f in output.files}
     return [e.replace("never written with write_file", "has no source")
-            for e in _check_files(output.as_tester_output(), texts, acceptance, runner, base_worktree)]
+            for e in _check_files(output.as_tester_output(), texts, acceptance, runner, base_worktree, names_text)]
 
 
 def materialize_compact(output: TesterCompactOutput, files_root: Path) -> None:
@@ -190,6 +283,7 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
     files_root = store.hidden_files_dir
     files_root.mkdir(parents=True, exist_ok=True)
     worktree = store.tester_worktree
+    names_text = spec_text + "\n" + acceptance_text
     add_detached_worktree(repo, worktree, base, env)
     try:
         outcome = run_role(
@@ -199,7 +293,7 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
             workdir=worktree, write_base=files_root, env=env, transcript_ident="tester",
             max_steps=config.limits.agent_max_steps, events=events,
             extra_validate=lambda out: validate_tester_output(  # type: ignore[arg-type]
-                out, acceptance, files_root, commands.runner, worktree),
+                out, acceptance, files_root, commands.runner, worktree, names_text),
         )
     finally:
         remove_worktree(repo, worktree, env)
@@ -209,13 +303,16 @@ def run_tester(client: LLMClient, store: RunStore, config: FactoryConfig, *, rep
     return _finish(store, config, repo, base, commands, output, env, test_env_for, outcome)
 
 
-def compact_batches(acceptance: Acceptance, limit: int = 4) -> list[Acceptance]:
-    """Keep small jobs unchanged; split larger API/logic output to fit finishes."""
+def compact_batches(acceptance: Acceptance, limit: int = 4, include_ui: bool = True) -> list[Acceptance]:
+    """Keep small jobs unchanged; split larger API/logic output to fit finishes.
+
+    The UI-only batch asks for browser checks alone; with ``ui_checks.enabled:
+    false`` nothing would ever run them, so it is left out (§23.29)."""
     criteria = [c for c in acceptance.criteria if c.type in ("api", "logic")]
     if len(criteria) <= limit:
         return [acceptance]
     batches = [Acceptance(criteria=criteria[i:i+limit]) for i in range(0, len(criteria), limit)]
-    ui = [c for c in acceptance.criteria if c.type == "ui"]
+    ui = [c for c in acceptance.criteria if c.type == "ui"] if include_ui else []
     return batches + ([Acceptance(criteria=ui)] if ui else [])
 
 
@@ -227,7 +324,15 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
     files_root = store.hidden_files_dir
     worktree = store.tester_worktree
     size = config.roles.tester.compact_batch_size if config.roles.tester else 4
-    batches = compact_batches(acceptance, size)
+    names_text = spec_text + "\n" + acceptance_text
+    batches = compact_batches(acceptance, size, include_ui=config.ui_checks.enabled)
+    skipped_ui = [c.id for c in acceptance.criteria if c.type == "ui"] if not config.ui_checks.enabled else []
+    if skipped_ui and len(batches) > 1:
+        from factory.reporting.summary import append_decision
+
+        append_decision(store, "tester", "no UI checks written for " + ", ".join(skipped_ui),
+                        "ui_checks.enabled is false in factory.yaml, so no browser check would run; "
+                        "these criteria are not verified by the factory")
     add_detached_worktree(repo, worktree, base, env)
     files: dict[str, TesterCompactFile] = {}
     output = TesterOutput()
@@ -246,7 +351,7 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
 
             def validate(result: TesterCompactOutput | TesterSingleOutput, current: Acceptance = batch) -> list[str]:
                 out = result.as_compact() if isinstance(result, TesterSingleOutput) else result
-                errors = validate_compact_output(out, current, commands.runner, worktree)
+                errors = validate_compact_output(out, current, commands.runner, worktree, names_text)
                 errors += [f"{f.target_path}: filename already used by another batch; choose a different test filename"
                            for f in out.files if f.target_path in files]
                 return errors
@@ -285,7 +390,7 @@ def _run_compact(client: LLMClient, store: RunStore, config: FactoryConfig, *, r
             output.notes = "\n".join(x for x in (output.notes, converted.notes) if x)
             files.update({f.target_path: f for f in compact.files})
         _materialize_compact_files(files.values(), files_root)
-        if validate_tester_output(output, acceptance, files_root, commands.runner, worktree):
+        if validate_tester_output(output, acceptance, files_root, commands.runner, worktree, names_text):
             shutil.rmtree(files_root)  # fail closed if combined coverage does not validate
             outcome.output = None
             return TesterResult(outcome, None)
