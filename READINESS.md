@@ -1,6 +1,6 @@
 # Buildathon evidence, 11 December 2026
 
-Dedicated branch `buildathon/readiness-dec11` started at `ab62ec6`. Deadline 15:30 UTC. Competition PDF pages 18–20 define priorities, runtime constraints and the reporting format. The 100-point scale in the owner brief is internal.
+Dedicated branch `buildathon/readiness-dec11` started at `ab62ec6`. Deadline 16:00 UTC (9:30 pm IST). Competition PDF pages 18–20 define priorities, runtime constraints and the reporting format. The 100-point scale in the owner brief is internal.
 
 | Evidence | Observed result |
 | --- | --- |
@@ -43,3 +43,9 @@ At 13:17 UTC Chrome submitted the slugify requirement and a tiny Python repo wit
 - [Potato OAuth overview](https://potato.coditas.org/docs/auth/overview) and [quick start](https://potato.coditas.org/docs/auth/quick-start) were readable. For an applicable task, verify S256 PKCE, state and a server-side token exchange using non-production test registration and secrets kept server-side. This is documented guidance, not an implemented standards gate. The official Sunset UI guide required Google sign-in; use approved repo-local rules or supplied excerpts, and do not infer component/package requirements.
 - The same NVIDIA fixture with the Mapper fix reached Analyst and passed the original test (1/1), then stopped on a string-encoded acceptance list. Run `20261211-194808-extend-this-fc6b`, 136.33 s command time; still no newly generated output. The next fix keeps normal schema validation and accepts only bounded structured JSON in the observed fields.
 - Reviewer checkpoint `9bf2895` passed 23 independent offline checks including accounting, rejection/repair, and exhausted review budgets. Compatibility patch `8bdf414` passed 50 focused checks. Full independent factory suite on `8bdf414`: 951 passed, 1 skipped, 1 deprecation warning in 80.83 s on macOS. This still is not a live application acceptance result.
+
+### Later real-model rehearsals
+
+- Free NVIDIA Nemotron, role-specific native finish schemas, compact independent Tester and no paid fallback. The `clamp` run `20261211-202027-add-clamp-va-e478` generated a genuine change: 14 hidden tests and all seven independent holdout checks passed. The overall run did not pass: the gate rejected a different task for editing an existing test and another task was skipped. Do not use this as a fully green demonstration.
+- `e123dc9` makes incomplete plans fail rather than displaying successful completion and catches unavailable planned checks. `76ce109` prevents already-detected dependency setup from being repeated as a build step. Existing-test protection remains enabled.
+- Independent offline macOS regression before the duplicate-install fix: 980 passed, one skipped; after the fix, 21 focused Mapper and Planner cases passed. Linux and the organizer's feature remain untested.
