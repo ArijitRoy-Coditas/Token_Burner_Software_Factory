@@ -1,6 +1,8 @@
 """Control screen (SPEC §15, AC-16.1–16.6): endpoints, loopback-only rules, New run."""
 
 import json
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -375,3 +377,24 @@ def test_new_run_page_checks_the_path_as_you_type(setup) -> None:
     _, client, _, _ = setup
     page = client.get("/").text
     assert "/api/repo-check" in page and "setTimeout(checkRepoPath, 400)" in page
+
+
+def test_events_can_be_copied_shown_or_all(setup) -> None:
+    _, client, _, _ = setup
+    page = client.get("/").text
+    assert 'id="copy-events"' in page and 'id="copy-all-events"' in page
+    assert "navigator.clipboard.writeText" in page and "eventLine(e, true)" in page
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("page", ["index.html", "report.html"])
+def test_page_scripts_parse(page: str, tmp_path: Path) -> None:
+    """A syntax error (e.g. a duplicate `const`) stops the whole page script."""
+    html = (dash.STATIC_DIR / page).read_text(encoding="utf-8")
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert scripts
+    for i, script in enumerate(scripts):
+        path = tmp_path / f"{page}-{i}.js"
+        path.write_text(script, encoding="utf-8")
+        result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr

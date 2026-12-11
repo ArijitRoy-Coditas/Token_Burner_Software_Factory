@@ -59,6 +59,7 @@ class GateContext:
     dependencies_installed: list[InstalledDependency] = field(default_factory=list)
     standards_check: StandardsCheck | None = None
     events: EventSink | None = None
+    new_project: bool = False  # the run started from an empty project (§23.17)
 
 
 # --- commit-before-gate (§11.1) -------------------------------------------
@@ -137,7 +138,7 @@ def run_task_gate(ctx: GateContext, commit_message: str) -> GateResult:
     # 1. integrity (cheap, first). A cheating diff stops the gate.
     integrity = integrity_mod.check_integrity(
         ctx.workdir, ctx.base, ctx.commands.runner, ctx.env,
-        dependencies_requested=ctx.dependencies_requested,
+        dependencies_requested=ctx.dependencies_requested, new_project=ctx.new_project,
     )
     checks.append(integrity)
     if not integrity.passed:

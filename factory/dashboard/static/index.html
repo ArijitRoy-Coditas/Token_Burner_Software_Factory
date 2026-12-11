@@ -17,6 +17,16 @@
   .counters { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; }
   .counter b { display:block; font-size:18px; } .counter span { color:var(--muted); font-size:12px; }
   .events { max-height:420px; overflow:auto; }
+  .ev-head { margin-bottom:8px; }
+  .tx { max-height:560px; overflow:auto; display:flex; flex-direction:column; gap:6px; }
+  .tx-rec { border-left:3px solid var(--line); padding:4px 8px; font-size:13px; overflow-wrap:anywhere; }
+  .tx-rec .who { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; }
+  .tx-rec pre { margin:2px 0 0; max-height:320px; overflow:auto; }
+  .tx-rec.assistant { border-left-color:var(--accent); } .tx-rec.tool { border-left-color:var(--ok); }
+  .tx-rec.user { border-left-color:var(--warn); } .tx-rec.denied { border-left-color:var(--bad); }
+  .tx-rec .think pre { color:var(--muted); font-style:italic; }
+  .tx-call { font:12px/1.4 ui-monospace, monospace; background:var(--chip); border-radius:4px; padding:2px 6px; margin-top:2px; }
+  .tx-head select { max-width:min(420px, 100%); } .ev-head h2.card { margin:0; flex:1; }
   .ev { font:12px/1.4 ui-monospace, monospace; padding:2px 0; border-bottom:1px dotted var(--line); overflow-wrap:anywhere; }
   .ev .t { font-weight:600; }
   .t-error, .t-budget_exceeded, .t-tool_denied { color:var(--bad); }
@@ -57,7 +67,9 @@
     <section class="wide">
       <div class="row" style="justify-content:space-between">
         <h2 class="card" style="margin:0">Stations</h2>
-        <button id="stop" class="danger">Stop (graceful)</button>
+        <div class="row"><span id="live-msg" class="muted"></span>
+          <button id="resume" class="primary" hidden>Resume</button>
+          <button id="stop" class="danger">Stop (graceful)</button></div>
       </div>
       <div class="strip" id="strip" style="margin-top:8px"></div>
       <p>Resume: <code class="cmd" id="resume-cmd"></code> <button id="copy-resume">Copy</button></p>
@@ -71,7 +83,22 @@
       <table><thead><tr><th>id</th><th>title</th><th>status</th><th>builder runs</th><th>review rounds</th><th>commit</th></tr></thead>
       <tbody id="tasks"></tbody></table>
     </section>
-    <section class="wide"><h2 class="card">Events (last 50)</h2><div class="events" id="events"></div></section>
+    <section class="wide">
+      <div class="row ev-head tx-head"><h2 class="card">Agent activity</h2>
+        <span id="tx-msg" class="muted"></span>
+        <label class="row" style="gap:4px"><input type="checkbox" id="tx-follow" checked> follow the latest agent</label>
+        <select id="tx-select" aria-label="Agent transcript"></select>
+        <button id="tx-copy" title="Copy this agent's conversation as text">Copy</button></div>
+      <p class="muted" id="tx-hint" style="margin:0 0 6px">What the agent reads, thinks, calls and gets back. Thinking shows only for models that report it.</p>
+      <div class="tx" id="tx"></div>
+    </section>
+    <section class="wide">
+      <div class="row ev-head"><h2 class="card">Events (last 50)</h2>
+        <span id="copy-events-msg" class="muted"></span>
+        <button id="copy-events" title="Copy the events shown, with full detail">Copy shown</button>
+        <button id="copy-all-events" title="Copy every event of this run, with full detail">Copy all</button></div>
+      <div class="events" id="events"></div>
+    </section>
     <section class="wide"><h2 class="card">Screenshots</h2><div class="thumbs" id="shots"><span class="muted">none yet</span></div></section>
   </div>
   <p id="no-run" class="muted" hidden>No run selected. Open the menu to pick a run, or start one with New run.</p>
@@ -127,6 +154,9 @@ const PHASES = ["preflight","intake","mapping","analysing","planning","building"
 const POLL_MS = 3000;
 let run = new URLSearchParams(location.search).get("run");
 let eventsAfter = 0, eventLog = [], models = null;
+let resuming = false;  // a Resume launch is starting (the run is not live yet)
+let tx = {name: null, after: 0, records: []};  // the transcript shown in Agent activity
+let liveNow = false;  // a process is working on the shown run
 
 function q(params = {}) { const p = new URLSearchParams(params); if (run) p.set("run", run); const s = p.toString(); return s ? "?" + s : ""; }
 function errText(d, fallback) {
@@ -162,7 +192,7 @@ function showView() {
 window.addEventListener("hashchange", showView);
 
 function setRun(id) {
-  run = id; eventsAfter = 0; eventLog = [];
+  run = id; eventsAfter = 0; eventLog = []; resuming = false; tx = {name: null, after: 0, records: []};
   history.replaceState(null, "", "/?run=" + encodeURIComponent(id) + "#live");
   Shell.setCurrent(id); showView(); poll();
 }
@@ -174,6 +204,13 @@ function renderState(s) {
   document.getElementById("strip").replaceChildren(...PHASES.map((p, i) =>
     el("span", {class: p === s.phase ? "current" : (idx > i || s.phase === "done") ? "done" : ""}, p.replace("_", " "))));
   document.getElementById("resume-cmd").textContent = `factory run --resume ${s.run_id}`;
+  const finished = ["done", "failed"].includes(s.phase);
+  document.getElementById("stop").hidden = !s.live;
+  document.getElementById("resume").hidden = s.live || finished;
+  liveNow = !!s.live;
+  if (s.live) resuming = false;
+  document.getElementById("resume").disabled = resuming;
+  document.getElementById("live-msg").textContent = s.live ? "running" : resuming ? "resuming…" : finished ? "" : "not running (stopped or killed)";
   document.getElementById("stuck").textContent = `stuck on: ${s.stuck_on || "nothing"}`;
   const ended = ["done", "failed", "stopped"].includes(s.phase);
   const elapsed = ((ended ? new Date(s.updated_at) : new Date()) - new Date(s.started_at)) / 1000;
@@ -191,14 +228,129 @@ function renderState(s) {
     : [el("tr", {}, el("td", {colspan: 6, class: "muted"}, "no plan yet"))]));
 }
 
+// --- Agent activity: one agent's transcript, live ------------------------------
+const TX_CLIP = 2000;  // longer texts are folded
+
+function txText(text, open) {
+  text = text || "";
+  if (text.length <= TX_CLIP) return el("pre", {}, text);
+  const d = el("details", open ? {open: ""} : {}, el("summary", {}, `${text.slice(0, 160)}… (${text.length} chars)`), el("pre", {}, text));
+  return d;
+}
+
+function txArgs(raw) {
+  try { return JSON.stringify(JSON.parse(raw), null, 1); } catch { return raw || ""; }
+}
+
+function txTime(r) { return r.ts ? new Date(r.ts).toLocaleTimeString() + " · " : ""; }
+
+function txRecord(r) {
+  if (r.role === "system")
+    return el("div", {class: "tx-rec"}, el("div", {class: "who"}, txTime(r) + "system prompt"),
+      el("details", {}, el("summary", {}, `instructions and inputs (${(r.content || "").length} chars)`), el("pre", {}, r.content || "")));
+  if (r.role === "assistant") {
+    const parts = [el("div", {class: "who"}, txTime(r) + "model" + (r.model ? " · " + r.model : ""))];
+    if (r.reasoning) parts.push(el("div", {class: "think"}, el("span", {class: "muted"}, "thinking"), txText(r.reasoning, true)));
+    if (r.content) parts.push(txText(r.content, true));
+    for (const c of r.tool_calls || []) {
+      const f = c.function || {};
+      parts.push(el("div", {class: "tx-call"}, `→ ${f.name}`), txText(txArgs(f.arguments), false));
+    }
+    if (parts.length === 1) parts.push(el("span", {class: "muted"}, "(empty reply)"));
+    return el("div", {class: "tx-rec assistant"}, ...parts);
+  }
+  if (r.role === "tool") {
+    const denied = (r.content || "").startsWith("DENIED");
+    return el("div", {class: "tx-rec tool" + (denied ? " denied" : "")}, el("div", {class: "who"}, txTime(r) + (denied ? "tool result · denied" : "tool result")), txText(r.content, false));
+  }
+  return el("div", {class: "tx-rec user"}, el("div", {class: "who"}, txTime(r) + "factory → model"), txText(r.content, true));
+}
+
+function txLine(r) {
+  const head = `[${r.ts || ""}] ${r.role}${r.model ? " (" + r.model + ")" : ""}`;
+  const body = [r.reasoning ? "thinking: " + r.reasoning : "", r.content || "",
+    ...(r.tool_calls || []).map(c => `call ${c.function?.name} ${c.function?.arguments}`)].filter(Boolean).join("\n");
+  return head + "\n" + body;
+}
+
+async function pollTranscript() {
+  const box = document.getElementById("tx"), sel = document.getElementById("tx-select");
+  const list = await getJSON("/api/transcripts" + q());
+  const key = list.map(t => t.name).join(",");
+  if (sel.dataset.key !== key) {
+    const keep = sel.value;
+    sel.replaceChildren(...list.slice().reverse().map(t => el("option", {value: t.name}, `${t.role} · ${t.ident} · run ${t.n}`)));
+    sel.dataset.key = key;
+    if (keep) sel.value = keep;
+  }
+  if (!list.length) { tx = {name: null, after: 0, records: []}; box.replaceChildren(el("p", {class: "muted"}, "No agent has run yet.")); return; }
+  const want = document.getElementById("tx-follow").checked ? list[list.length - 1].name : (sel.value || list[list.length - 1].name);
+  if (want !== tx.name) { tx = {name: want, after: 0, records: []}; box.replaceChildren(); }
+  sel.value = want;
+  for (;;) {  // catch up page by page
+    const page = await getJSON("/api/transcript" + q({name: want, after: tx.after}));
+    if (!page.records.length) break;
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+    tx.records = tx.records.concat(page.records);
+    box.append(...page.records.map(txRecord));
+    if (atBottom || tx.after === 0) box.scrollTop = box.scrollHeight;
+    tx.after = page.next;
+    if (page.next >= page.total) break;
+  }
+  const last = tx.records[tx.records.length - 1];
+  const waiting = liveNow && document.getElementById("tx-follow").checked && last && last.role !== "assistant" && tx.records.length > 1;
+  document.getElementById("tx-msg").textContent = waiting ? "waiting for the model…" : "";
+}
+
+document.getElementById("tx-select").addEventListener("change", () => { document.getElementById("tx-follow").checked = false; poll(); });
+document.getElementById("tx-follow").addEventListener("change", () => poll());
+document.getElementById("tx-copy").addEventListener("click", () =>
+  copyText(tx.records.map(txLine).join("\n\n"), tx.records.length, "tx-msg", "record(s)"));
+
+// One event as a line of text; full = untruncated detail (for copying).
+function eventLine(e, full) {
+  const who = [e.station, e.task, e.role].filter(Boolean).join("/");
+  const detail = JSON.stringify(e.detail || {});
+  const extra = e.type === "model_call" ? `${e.model || ""} ${e.tokens_in || 0}→${e.tokens_out || 0} tok` : full ? detail : detail.slice(0, 300);
+  return [new Date(e.ts).toLocaleTimeString(), e.type, who, extra];
+}
+
+// Clipboard API first; a selected hidden textarea + execCommand where the browser denies it.
+function copyFallback(text) {
+  const area = el("textarea", {style: "position:fixed;top:0;left:-9999px", readonly: ""});
+  area.value = text;
+  document.body.append(area);
+  area.select();
+  try { return document.execCommand("copy"); } finally { area.remove(); }
+}
+
+async function copyText(text, n, msgId = "copy-events-msg", what = "event(s)") {
+  const msg = document.getElementById(msgId);
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch { ok = copyFallback(text); }
+  msg.textContent = ok ? `copied ${n} ${what}` : "copy failed: the browser blocked the clipboard";
+  setTimeout(() => { msg.textContent = ""; }, 3000);
+}
+
+const eventsText = events => events.map(e => eventLine(e, true).join(" ")).join("\n");
+
+async function allEvents() {
+  let after = 0, out = [];
+  for (;;) {  // the API pages events; follow `next` until it stops moving
+    const page = await getJSON("/api/events" + q({after}));
+    out = out.concat(page.events);
+    if (page.next === after || page.next >= page.total) return out;
+    after = page.next;
+  }
+}
+
 function renderEvents(newEvents) {
   eventLog = eventLog.concat(newEvents).slice(-50);
   const box = document.getElementById("events");
   const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 10;
   box.replaceChildren(...eventLog.map(e => {
-    const who = [e.station, e.task, e.role].filter(Boolean).join("/");
-    const extra = e.type === "model_call" ? `${e.model || ""} ${e.tokens_in || 0}→${e.tokens_out || 0} tok` : JSON.stringify(e.detail || {}).slice(0, 300);
-    return el("div", {class: "ev"}, `${new Date(e.ts).toLocaleTimeString()} `, el("span", {class: "t t-" + e.type}, e.type), ` ${who} ${extra}`);
+    const [time, type, who, extra] = eventLine(e, false);
+    return el("div", {class: "ev"}, `${time} `, el("span", {class: "t t-" + type}, type), ` ${who} ${extra}`);
   }));
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
@@ -229,6 +381,7 @@ async function poll() {
     document.getElementById("status").textContent = status || "(no status report yet)";
     if (eventsAfter === 0 && events.total > 50) { eventsAfter = events.total - 50; return poll(); }
     eventsAfter = events.next; renderEvents(events.events);
+    await pollTranscript();
     renderQuestions(qs);
     document.getElementById("shots").replaceChildren(...(shots.length ? shots.map(n => {
       const src = "/screenshots/" + encodeURIComponent(n) + q();
@@ -237,7 +390,28 @@ async function poll() {
   } catch (e) { document.getElementById("stuck").textContent = "dashboard: " + e.message; }
 }
 
+document.getElementById("copy-events").addEventListener("click", () => copyText(eventsText(eventLog), eventLog.length));
+document.getElementById("copy-all-events").addEventListener("click", async () => {
+  if (!run) return;
+  try { const all = await allEvents(); copyText(eventsText(all), all.length); }
+  catch (e) { document.getElementById("copy-events-msg").textContent = "copy failed: " + e.message; }
+});
 document.getElementById("copy-resume").addEventListener("click", () => navigator.clipboard.writeText(document.getElementById("resume-cmd").textContent));
+document.getElementById("resume").addEventListener("click", async () => {
+  if (!run || resuming) return;
+  const msg = document.getElementById("live-msg"), stuck = document.getElementById("stuck");
+  resuming = true; document.getElementById("resume").disabled = true; msg.textContent = "resuming…";
+  try {
+    const {launch_id} = await postJSON("/api/resume", {run});
+    const wait = async () => {
+      const l = await getJSON("/api/launch/" + launch_id);
+      if (l.status === "started") poll();
+      else if (l.status === "exited") { resuming = false; stuck.textContent = `factory run --resume exited (code ${l.returncode}):\n${l.log_tail}`; poll(); }
+      else setTimeout(wait, 1000);
+    };
+    wait();
+  } catch (e) { resuming = false; document.getElementById("resume").disabled = false; msg.textContent = ""; stuck.textContent = "resume: " + e.message; }
+});
 document.getElementById("stop").addEventListener("click", async () => {
   if (!run || !confirm(`Stop run ${run} after the current job? It can be resumed later.`)) return;
   try { await postJSON("/api/stop", {run}); poll(); } catch (e) { alert(e.message); }

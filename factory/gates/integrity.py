@@ -264,8 +264,15 @@ def check_integrity(
     env: Mapping[str, str],
     *,
     dependencies_requested: Sequence[str] = (),
+    new_project: bool = False,
 ) -> GateCheck:
-    """Produce the ``integrity`` gate check for ``base..HEAD`` of ``workdir``."""
+    """Produce the ``integrity`` gate check for ``base..HEAD`` of ``workdir``.
+
+    ``new_project`` (a run that started from an empty project, §23.17): the Builder
+    declares dependencies in the manifests itself, so manifest dependency changes,
+    package.json scripts and pyproject pytest config are allowed, but every added or
+    changed dependency must be a plain registry name and version (no URL, VCS, path,
+    alias or option), the same rule ``request_dependency`` applies (§10.5)."""
     allowed_pkgs = {name.lower() for name in dependencies_requested}
     violations: list[Finding] = []
 
@@ -313,7 +320,7 @@ def check_integrity(
                 add("skip_marker", dfile.path, f"added skip marker: {line.strip()[:120]}")
                 break
 
-    _check_manifests(workdir, base, env, changes, allowed_pkgs, add)
+    _check_manifests(workdir, base, env, changes, allowed_pkgs, add, new_project)
 
     return GateCheck(name="integrity", passed=not violations, violations=violations)
 
@@ -325,7 +332,7 @@ def _is_lockfile_reason(reason: str) -> bool:
     return _LOCKFILE_REASON in reason
 
 
-def _check_manifests(workdir, base, env, changes, allowed_pkgs, add) -> None:
+def _check_manifests(workdir, base, env, changes, allowed_pkgs, add, new_project: bool = False) -> None:
     """Section-level manifest rules that a path check can't see (§11.3)."""
     present = {c.path for c in changes if c.status in ("A", "M", "R", "C")}
     for path in present:
@@ -334,6 +341,15 @@ def _check_manifests(workdir, base, env, changes, allowed_pkgs, add) -> None:
         before = file_at_base(workdir, base, path, env)
         if before is None and change_renamed(changes, path):
             before = file_at_base(workdir, base, change_renamed(changes, path), env)
+
+        if re.match(r"requirements.*\.txt$", name) and _requirement_options(before) != _requirement_options(head):
+            # -r/-e/--index-url lines fetch from elsewhere; never the Builder's call.
+            add("dependency_change", path, "option lines (-r, -e, --index-url, …) in a requirements file changed")
+        if new_project:
+            if name in ("package.json", "pyproject.toml") or re.match(r"requirements.*\.txt$", name):
+                for problem in manifest_spec_problems(path, head, changed_from=before):
+                    add("dependency_spec", path, problem)
+            continue  # new project: plain declarations, scripts and test config are the Builder's job
 
         if name == "package.json":
             b, a = _load_json(before), _load_json(head)
@@ -350,6 +366,80 @@ def _check_manifests(workdir, base, env, changes, allowed_pkgs, add) -> None:
             _flag_pom_or_gradle(path, before, head, allowed_pkgs, add)
         elif re.match(r"build\.gradle(\.kts)?$", name):
             _flag_pom_or_gradle(path, before, head, allowed_pkgs, add)
+
+
+# --- plain dependency specs (new-project runs, §23.17) ----------------------
+
+_NPM_NAME_RE = re.compile(r"^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$")
+_PY_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_PY_OP = r"(?:===|==|>=|<=|~=|!=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+_PY_REQ_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"  # name
+    r"(?:\[[A-Za-z0-9._,\s-]+\])?\s*"  # [extras]
+    rf"(?:{_PY_OP}\s*(?:,\s*{_PY_OP}\s*)*)?"  # version specifiers
+    r"(?:;[^@/\\]*)?$"  # environment marker (no URL or path)
+)
+_JS_VERSION_RE = re.compile(r"^[0-9A-Za-z.*^~<>=|+\s-]{1,100}$")  # ranges; no ':' '/' (URL, git, file:, npm: alias)
+
+
+def plain_python_spec(spec: str) -> bool:
+    spec = spec.strip()
+    return "://" not in spec and "@" not in spec and bool(_PY_REQ_RE.match(spec))
+
+
+def plain_js_spec(name: str, version: str) -> bool:
+    return bool(_NPM_NAME_RE.fullmatch(name)) and bool(_JS_VERSION_RE.fullmatch(version)) \
+        and not version.strip().startswith(".")
+
+
+def _requirement_options(text: str | None) -> set[str]:
+    return {line.split("#", 1)[0].strip() for line in (text or "").splitlines()
+            if line.strip().startswith("-")}
+
+
+def _poetry_spec_plain(name: str, value: str) -> bool:
+    low = value.lower()
+    if any(word in low for word in ("git", "url", "path", "source", "://")):
+        return False
+    return name.lower() == "python" or bool(_PY_NAME_RE.fullmatch(name))
+
+
+def manifest_spec_problems(path: str, text: str | None, *, changed_from: str | None | bool = False) -> list[str]:
+    """Dependencies in a manifest that are not a plain registry name and version.
+    With ``changed_from`` (the file's earlier text, or None for a new file) only
+    added or changed entries are checked; without it, every entry is."""
+    name = PurePosixPath(path).name
+    problems: list[str] = []
+    check_all = changed_from is False
+    before = None if check_all else changed_from
+
+    def changed(now: dict[str, str], then: dict[str, str]) -> list[str]:
+        return sorted(now) if check_all else sorted(k for k in now if now.get(k) != then.get(k))
+
+    if re.match(r"requirements.*\.txt$", name):
+        for opt in sorted(_requirement_options(text) - (set() if check_all else _requirement_options(before))):
+            problems.append(f"option line not allowed: {opt[:120]}")
+        now, then = _requirements_map(text), _requirements_map(before)  # type: ignore[arg-type]
+        problems += [f"not a plain package and version: {now[k][:120]}" for k in changed(now, then)
+                     if not plain_python_spec(now[k])]
+    elif name == "package.json":
+        now, then = _js_dep_map(_load_json(text)), _js_dep_map(_load_json(before))  # type: ignore[arg-type]
+        problems += [f"not a plain package and version: {k}: {now[k][:120]}" for k in changed(now, then)
+                     if not plain_js_spec(k, now[k])]
+    elif name == "pyproject.toml":
+        now, then = _pyproject_deps(text), _pyproject_deps(before)  # type: ignore[arg-type]
+        for key in changed(now, then):
+            spec = now[key]
+            ok = plain_python_spec(spec) if not _is_poetry_style(spec) else _poetry_spec_plain(key, spec)
+            if not ok:
+                problems.append(f"not a plain package and version: {spec[:120]}")
+    return problems
+
+
+def _is_poetry_style(spec: str) -> bool:
+    """A poetry value (``^1.2``, ``*``, a table) rather than a PEP 508 string."""
+    s = spec.strip()
+    return s.startswith(("{", "^", "~", "*")) or bool(re.match(r"^[0-9]", s))
 
 
 def change_renamed(changes, path: str) -> str | None:

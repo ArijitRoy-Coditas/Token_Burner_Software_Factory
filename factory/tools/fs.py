@@ -40,7 +40,7 @@ def list_files(ctx: ToolContext, args: dict[str, object]) -> str:
         return note + raw
     lines: list[str] = []
     truncated = _walk(root, depth, 0, lines)
-    body = "\n".join(lines) if lines else "(empty)"
+    body = "\n".join(lines) if lines else "(empty: no files here yet)"
     if truncated:
         body += f"\n… (listing truncated at {MAX_LIST_ENTRIES} entries)"
     return note + body
@@ -56,8 +56,8 @@ def _walk(directory: Path, depth: int, level: int, lines: list[str]) -> bool:
     for entry in entries:
         if len(lines) >= MAX_LIST_ENTRIES:
             return True
-        if entry.is_dir() and entry.name in IGNORE_DIRS:
-            continue
+        if entry.name == ".git" or (entry.is_dir() and entry.name in IGNORE_DIRS):
+            continue  # a worktree's .git is a file; agents never see git either way
         indent = "  " * level
         if entry.is_dir():
             # List a symlinked directory by name but never descend into it: its real

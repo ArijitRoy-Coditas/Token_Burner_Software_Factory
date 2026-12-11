@@ -44,6 +44,7 @@ class FakeReply(_Strict):
     content: str | None = None
     tool_calls: list[FakeToolCall] = []
     usage: FakeUsage | None = None
+    reasoning: str | None = None  # a reasoning model's thinking (never in the history)
 
 
 def _sections(headings: tuple[str, ...]) -> str:
@@ -114,4 +115,6 @@ class FakeLLM:
                 }
                 for i, call in enumerate(fake.tool_calls, start=1)
             ]
+        if fake.reasoning:
+            message["reasoning"] = fake.reasoning  # the client takes it out of the message
         return message, fake.usage.model_dump() if fake.usage else None

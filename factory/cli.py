@@ -11,6 +11,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
+from factory import secrets
 from factory.config import ConfigError, load_config
 from factory.llm.client import LLMClient
 from factory.stations.preflight import Check, passed, run_doctor
@@ -38,7 +39,10 @@ def _not_implemented(command: str) -> NoReturn:
 
 
 def _load(config: Path):
-    """Load factory.yaml, printing every error and exiting 2 on failure."""
+    """Load factory.yaml, printing every error and exiting 2 on failure. Keys come
+    from the environment or the secrets file (as the dashboard reads them, §23.14),
+    so a terminal does not need `source secrets.env` first."""
+    secrets.load_file()
     try:
         return load_config(config)
     except ConfigError as exc:
@@ -128,11 +132,19 @@ def run(
 ) -> None:
     """Full run (--ticket FILE --repo PATH), or --resume RUN_ID."""
     from factory.orchestrator import Orchestrator
+    from factory.runstore import RunBusy
 
     cfg = _load(config)
     with LLMClient(cfg) as client:
         if resume:
-            orch = Orchestrator.resume(cfg, client, resume, skip_doctor=skip_doctor)
+            try:
+                orch = Orchestrator.resume(cfg, client, resume, skip_doctor=skip_doctor)
+            except RunBusy as exc:
+                console.print(f"[red]{escape(str(exc))}; watch it on the dashboard or stop it first.[/red]")
+                raise typer.Exit(EXIT_CONFIG) from None
+            except FileNotFoundError as exc:
+                console.print(f"[red]{escape(str(exc))}[/red]")
+                raise typer.Exit(EXIT_CONFIG) from None
         else:
             if ticket is None or repo is None:
                 console.print("[red]run needs --ticket FILE and --repo PATH (or --resume RUN_ID).[/red]")

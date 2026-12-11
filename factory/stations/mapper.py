@@ -174,7 +174,7 @@ def run_mapper(
 def _write_empty_project(store: RunStore, repo: Path, files: list[str], events: EventSink | None) -> AgentOutcome:
     detected = detect(repo)
     commands = write_test_commands(Commands(runner=detected.runner, install=list(detected.install),
-                                            build=detected.build))
+                                            build=detected.build, new_project=True))
     errors = validate_commands(commands)
     if errors:
         raise MapperError("; ".join(errors))

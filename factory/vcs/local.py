@@ -1,8 +1,14 @@
 """LocalVCS (SPEC §13): the factory's own clone of a local repo.
 
-``setup`` makes ``git clone --local <--repo path> workspace/<run_id>/repo`` (the
-source repo is never modified) and creates the run branch ``factory/<run_id>``
-from the base branch. ``push``, ``open_pr``, ``wait_for_checks``,
+``setup`` makes ``git clone --local <--repo path> workspace/<run_id>/repo`` and
+creates the run branch ``factory/<run_id>`` from the base branch. The agents only
+ever work in that clone.
+
+``push`` hands the work back (§13, §23.16): it fetches the run branch into the
+source repo as a branch of the same name. Nothing else in the source repo changes:
+not the checked-out branch, not the working files, no hooks run. If that branch is
+checked out there, or has commits the run branch lacks, git refuses and the
+refusal is logged; the run goes on. ``open_pr``, ``wait_for_checks``,
 ``comment_issue`` and ``merge_pr`` are no-ops that log an event, so the
 orchestrator's ship phase can call the same interface as ``GitHubVCS`` (M10).
 
@@ -36,8 +42,10 @@ class LocalVCS:
         env: Mapping[str, str],
         *,
         events: EventWriter | None = None,
+        source: str | None = None,
     ):
         self.run_id = run_id
+        self.source = Path(source).expanduser().resolve() if source else None
         self.repo_dir = Path(repo_dir)
         self.env = dict(env)
         self.events = events
@@ -47,6 +55,7 @@ class LocalVCS:
         """Clone ``source`` locally and create the run branch. Idempotent: if the
         clone already exists (resume), it is reused."""
         src = Path(source).expanduser().resolve()
+        self.source = src
         if not (src / ".git").exists():
             raise LocalError(f"{src}: not a git repository")
         if (self.repo_dir / ".git").exists():
@@ -83,10 +92,36 @@ class LocalVCS:
         run_git(path, ["commit", "-m", message], self.env)
         return run_git(path, ["rev-parse", "HEAD"], self.env).stdout.strip()
 
-    # --- no-ops that only log (real work is GitHubVCS, M10) -----------------
+    # --- hand-back to the source repo ------------------------------------------
 
     def push(self, branch: str) -> None:
-        self._log("commit", {"action": "push", "branch": branch, "local": True})
+        """Fetch ``branch`` from the clone into the source repo (same name). Never
+        raises: a refusal is logged with git's message."""
+        ok, message = self._fetch_into_source(branch)
+        self._log("commit", {"action": "push", "branch": branch, "local": True,
+                             "source": str(self.source) if self.source else None,
+                             "ok": ok, "message": message})
+
+    def _fetch_into_source(self, branch: str) -> tuple[bool, str]:
+        if self.source is None:
+            return False, "no source repo known"
+        if not (self.source / ".git").exists():
+            return False, f"{self.source}: not a git repository any more"
+        ref = f"refs/heads/{branch}"
+        proc = run_git(self.source, ["-c", "gc.auto=0", "fetch", "--quiet", "--no-tags",
+                                     "--no-write-fetch-head", str(self.repo_dir), f"{ref}:{ref}"], self.env)
+        if proc.returncode != 0:
+            return False, " ".join((proc.stderr or proc.stdout).split())[-500:]
+        return True, f"branch {branch} is in {self.source}"
+
+    def location(self, branch: str) -> str:
+        """Where a person finds the run's code, for the summary."""
+        if self.source is None:
+            return f"branch {branch} in {self.repo_dir}"
+        return (f"branch {branch} in {self.source} "
+                f"(review: git -C {shlex.quote(str(self.source))} diff HEAD...{branch})")
+
+    # --- no-ops that only log (real work is GitHubVCS, M10) -----------------
 
     def open_pr(self, branch: str, title: str, body: str) -> str:
         self._log("commit", {"action": "open_pr", "branch": branch, "title": title, "local": True})

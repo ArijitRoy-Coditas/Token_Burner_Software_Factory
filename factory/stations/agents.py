@@ -23,7 +23,7 @@ from factory.engines.prompts import render
 from factory.llm.client import LLMClient
 from factory.models import Commands
 from factory.runstore import RunStore
-from factory.tools.context import DependencyHandler, EventSink, ToolContext
+from factory.tools.context import AfterWrite, DependencyHandler, EventSink, ToolContext
 
 PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 KICKOFF = "Begin now. Use your tools to do the work, then call finish with your result."
@@ -71,6 +71,7 @@ def run_role(
     events: EventSink | None = None,
     extra_validate: ExtraValidate | None = None,
     transcript_start: int = 1,
+    after_write: AfterWrite | None = None,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
@@ -83,19 +84,20 @@ def run_role(
         job = AgentJob(
             role=role, run_id=store.run_id, task_id=task_id, model=model,
             system_prompt=system, user_prompt=user,
-            workdir=workdir, write_base=write_base, tools=_tools(role),
+            workdir=workdir, write_base=write_base, tools=_tools(role, commands, task_check),
             max_steps=max_steps, output_model=output_model, output_path=None,
             transcript_path=store.transcript(role, transcript_ident, n),
         )
 
-        def factory(j: AgentJob, _ctx=(commands, task_check, env, diff_base, dependency_handler, events)) -> ToolContext:
-            cmds, chk, e, base, dep, ev = _ctx
+        def factory(j: AgentJob, _ctx=(commands, task_check, env, diff_base, dependency_handler, events,
+                                       after_write)) -> ToolContext:
+            cmds, chk, e, base, dep, ev, hook = _ctx
             return ToolContext(
                 job=j, commands=cmds, task_check=chk, env=e,
                 command_timeout_s=limits.command_timeout_seconds,
                 tool_output_max_lines=limits.tool_output_max_lines,
                 read_file_max_lines=limits.read_file_max_lines,
-                diff_base=base, dependency_handler=dep, events=ev,
+                diff_base=base, dependency_handler=dep, events=ev, after_write=hook,
             )
 
         engine = NativeEngine(client, factory)
@@ -115,7 +117,13 @@ def run_role(
     return last  # pragma: no cover
 
 
-def _tools(role: str) -> list[str]:
+def _tools(role: str, commands: Commands | None, task_check: str | None) -> list[str]:
+    """The role's tools, without ``run`` when nothing in commands.json can be run
+    (an empty project): offering it only earns denials (§23.15)."""
     from factory.tools.registry import tools_for_role
+    from factory.tools.run import runnable_names
 
-    return tools_for_role(role)
+    tools = tools_for_role(role)
+    if "run" in tools and not runnable_names(commands, task_check):
+        tools = [t for t in tools if t != "run"]
+    return tools

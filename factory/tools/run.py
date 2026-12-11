@@ -9,6 +9,7 @@ the read path policy.
 
 import re
 
+from factory.models import Commands
 from factory.sandbox.commands import execute
 from factory.sandbox.paths import Denied, resolve_read
 from factory.tools.context import ToolContext
@@ -29,12 +30,22 @@ def _check_name(task_check: str | None) -> str | None:
     return task_check.split(":", 1)[0]
 
 
-def _allowed_names(ctx: ToolContext) -> set[str]:
+def runnable_names(commands: Commands | None, task_check: str | None) -> set[str]:
+    """The command names a builder can actually run: the standing ones (plus the
+    task's own check) that are set in commands.json. Empty = no ``run`` tool (§23.15)."""
+    if commands is None:
+        return set()
     names = set(BUILDER_RUN_NAMES)
-    check = _check_name(ctx.task_check)
+    check = _check_name(task_check)
     if check:
         names.add(check)
-    return names
+    configured = {"build": commands.build, "lint": commands.lint, "test": commands.test,
+                  "test_single": commands.test_single}
+    return {n for n in names if configured.get(n)}
+
+
+def _allowed_names(ctx: ToolContext) -> set[str]:
+    return runnable_names(ctx.commands, ctx.task_check)
 
 
 def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
@@ -43,11 +54,11 @@ def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
         raise ValueError("run needs a command 'name'")
     if ctx.commands is None:
         raise Denied("no commands are configured for this run")
-    if name not in _allowed_names(ctx):
-        raise Denied(
-            f"command {name!r} is not available; "
-            f"allowed: {', '.join(sorted(_allowed_names(ctx)))} (the full test suite runs at the gate)"
-        )
+    allowed = _allowed_names(ctx)
+    if name not in allowed:
+        listed = ", ".join(sorted(allowed)) or "none (no commands are set for this repo yet)"
+        raise Denied(f"command {name!r} is not available; you can run: {listed}. "
+                     "The full test suite runs at the gate after you call finish.")
     command = _resolve(ctx, name, args.get("arg"))
     result = execute(
         command, ctx.workdir, ctx.env, ctx.command_timeout_s, ctx.tool_output_max_lines

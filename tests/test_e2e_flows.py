@@ -42,7 +42,7 @@ def test_gate_failure_retries_builder_with_feedback(tmp_path: Path) -> None:
 
     # The second builder run was told why the first was sent back.
     transcript = store.transcript("builder", "T1", 2).read_text()
-    assert "Your previous run on this task was sent back" in transcript
+    assert "You have worked on this task before" in transcript
     assert "test_subtract" in transcript
     first = store.transcript("builder", "T1", 1).read_text()
     assert "sent back" not in first

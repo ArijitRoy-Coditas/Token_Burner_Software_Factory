@@ -1,0 +1,164 @@
+"""One process per run (SPEC §23.14): the run lock, resume refused while a run is
+live, `factory run` reading the secrets file, and the dashboard Resume button."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import typer
+
+from factory import cli, secrets
+from factory.llm.client import LLMClient
+from factory.orchestrator import Orchestrator
+from factory.runstore import RunBusy, RunStore, lock_run, run_is_live
+
+from tests.e2e_helpers import make_config, make_repo, make_ticket
+from tests.test_dashboard import setup  # noqa: F401 - pytest fixture
+
+RUN = "20261211-140908-build-a-smal-8d8d"
+
+
+def _store(tmp_path: Path) -> RunStore:
+    store = RunStore(tmp_path / "home", RUN)
+    store.ensure_layout()
+    return store
+
+
+# --- the lock -------------------------------------------------------------------------
+
+
+def test_second_lock_is_refused_until_the_first_is_released(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    held = lock_run(store)
+    with pytest.raises(RunBusy, match="already running"):
+        lock_run(store, wait=0.1)
+    held.close()
+    lock_run(store, wait=0).close()
+
+
+def test_liveness_probe_never_creates_the_lock_file(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert run_is_live(store) is False and not store.lock_file.exists()
+    held = lock_run(store)
+    assert run_is_live(store) is True
+    held.close()
+    assert run_is_live(store) is False
+
+
+def test_a_killed_process_leaves_the_run_unlocked(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    code = ("import sys, time; from pathlib import Path; from factory.runstore import RunStore, lock_run; "
+            f"h = lock_run(RunStore(Path({str(store.home)!r}), {RUN!r})); print('locked', flush=True); time.sleep(60)")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "locked"
+        assert run_is_live(store) is True
+    finally:
+        proc.kill()
+        proc.wait()
+    assert run_is_live(store) is False
+
+
+def test_resume_of_a_live_run_is_refused_and_changes_nothing(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    make_repo(source)
+    config = make_config(tmp_path)
+    with LLMClient(config) as client:
+        orch = Orchestrator.start(config, client, ticket_path=make_ticket(tmp_path / "t.md"),
+                                  repo_source=source, skip_doctor=True)
+        store = orch.store
+        Path(store.stop_file).write_text("stop\n", encoding="utf-8")
+        held = lock_run(store)  # another process is working on it
+        with pytest.raises(RunBusy):
+            Orchestrator.resume(config, client, store.run_id, skip_doctor=True)
+        assert Path(store.stop_file).exists()  # resume touched nothing
+        held.close()
+        resumed = Orchestrator.resume(config, client, store.run_id, skip_doctor=True)
+        assert run_is_live(store) is True  # held from resume() through run()
+        resumed._lock.close()  # type: ignore[union-attr]
+
+
+# --- `factory run` reads the secrets file ------------------------------------------------
+
+
+def test_cli_config_uses_keys_from_the_secrets_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FACTORY_TEST_DASH_KEY", raising=False)
+    cfg = tmp_path / "factory.yaml"
+    cfg.write_text(f"""team: t
+home: {tmp_path / 'home'}
+providers:
+  groq: {{type: openai, base_url: "http://x", api_key_env: FACTORY_TEST_DASH_KEY}}
+models:
+  m: {{provider: groq, id: x, context: 1000}}
+default: {{model: m}}
+""", encoding="utf-8")
+    with pytest.raises(typer.Exit):
+        cli._load(cfg)
+    secrets.DEFAULT_SECRETS_FILE.write_text("FACTORY_TEST_DASH_KEY=from-file\n", encoding="utf-8")
+    assert cli._load(cfg).team == "t"
+
+
+# --- dashboard Resume -----------------------------------------------------------------------
+
+
+def _set_phase(store: RunStore, phase: str) -> None:
+    store.save_state(store.load_state().model_copy(update={"phase": phase}))
+
+
+def test_state_says_whether_the_run_is_live(setup) -> None:  # noqa: F811
+    _, client, store, _ = setup
+    assert client.get("/api/state").json()["live"] is False
+    held = lock_run(store)
+    assert client.get("/api/state").json()["live"] is True
+    held.close()
+
+
+def test_resume_button_starts_factory_run_resume(setup, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    ctx, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    _set_phase(store, "building")
+    resp = client.post("/api/resume", json={"run": store.run_id})
+    assert resp.status_code == 200, resp.text
+    launch_id = resp.json()["launch_id"]
+    argv, log, cwd = launcher.calls[0]
+    run_id_file = ctx.home / "launches" / launch_id / "run_id"
+    assert argv[1:] == ["-m", "factory.cli", "run", "--resume", store.run_id, "--config", str(ctx.config_path),
+                        "--no-dashboard", "--run-id-file", str(run_id_file)]
+    assert client.get(f"/api/launch/{launch_id}").json()["status"] == "starting"
+
+
+@pytest.mark.parametrize("phase, live, message", [
+    ("building", True, "already running"),
+    ("done", False, "is done"),
+    ("failed", False, "cannot be resumed"),
+])
+def test_resume_refused(setup, monkeypatch: pytest.MonkeyPatch, phase: str, live: bool,  # noqa: F811
+                        message: str) -> None:
+    _, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    _set_phase(store, phase)
+    held = lock_run(store) if live else None
+    try:
+        resp = client.post("/api/resume", json={"run": store.run_id})
+    finally:
+        if held is not None:
+            held.close()
+    assert resp.status_code == 409 and message in resp.json()["detail"]
+    assert launcher.calls == []
+
+
+def test_resume_refuses_missing_key_and_unknown_run(setup, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    _, client, store, launcher = setup
+    monkeypatch.delenv("FACTORY_TEST_DASH_KEY", raising=False)
+    _set_phase(store, "building")
+    resp = client.post("/api/resume", json={"run": store.run_id})
+    assert resp.status_code == 400 and "FACTORY_TEST_DASH_KEY" in resp.json()["detail"]
+    assert client.post("/api/resume", json={"run": "20990101-000000-nope-0000"}).status_code == 404
+    assert launcher.calls == []
+
+
+def test_page_has_a_resume_button(setup) -> None:  # noqa: F811
+    _, client, _, _ = setup
+    page = client.get("/").text
+    assert 'id="resume"' in page and '"/api/resume"' in page

@@ -198,6 +198,35 @@ def relax_schema(schema: Any) -> Any:
     return out
 
 
+def without_required(schema: Any) -> Any:
+    """A copy of ``schema`` with no ``required`` lists; each required property says
+    "required" in its description instead. Used for ``finish`` only: the provider
+    must not reject a finish call for a missing field (Groq does, before our code
+    sees it), because our pydantic check tells the model exactly what is missing.
+    Tool schemas keep ``required`` (handlers expect their arguments)."""
+    if isinstance(schema, list):
+        return [without_required(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "required" and isinstance(value, list):
+            continue
+        if key in ("properties", "$defs", "definitions", "patternProperties") and isinstance(value, dict):
+            out[key] = {k: without_required(v) for k, v in value.items()}
+        else:
+            out[key] = without_required(value)
+    required = schema.get("required")
+    properties = out.get("properties")
+    if isinstance(required, list) and isinstance(properties, dict):
+        for name in required:
+            prop = properties.get(name)
+            if isinstance(prop, dict):
+                properties[name] = {**prop, "description": f"{prop['description']} (required)"
+                                    if prop.get("description") else "required"}
+    return out
+
+
 def _limit_note(key: str, value: Any) -> str:
     if key == "enum" and isinstance(value, list):
         return "one of: " + ", ".join(json.dumps(v) for v in value)
@@ -228,12 +257,13 @@ def finish_schema(output_model: type[BaseModel] | None) -> dict[str, Any]:
     if output_model is None:
         parameters: dict[str, Any] = {"type": "object", "properties": {}}
     else:
-        parameters = relax_schema(output_model.model_json_schema())
+        parameters = without_required(relax_schema(output_model.model_json_schema()))
     return {
         "type": "function",
         "function": {
             "name": FINISH,
-            "description": "Finish the job. Arguments must match the role's output schema.",
+            "description": "Finish the job. Arguments must match the role's output schema; "
+                           "fields marked required must be present.",
             "parameters": parameters,
         },
     }
@@ -246,6 +276,34 @@ def tool_schemas(tool_names: list[str], output_model: type[BaseModel] | None) ->
     return schemas
 
 
+# --- foreign tool names (gpt-oss) -------------------------------------------
+
+# gpt-oss was trained with a "repo_browser" tool set and sometimes calls those
+# names (or ours behind a "functions." prefix). Map them onto our tools; the
+# result tells the model the real name (§23.15). (target tool, argument renames)
+TOOL_ALIASES: dict[str, tuple[str, dict[str, str]]] = {
+    "repo_browser.list_files": ("list_files", {}),
+    "repo_browser.print_tree": ("list_files", {}),
+    "repo_browser.open_file": ("read_file", {"line_start": "start_line", "line_end": "end_line"}),
+    "repo_browser.read_file": ("read_file", {"line_start": "start_line", "line_end": "end_line"}),
+    "repo_browser.search": ("search", {"query": "pattern"}),
+    "repo_browser.write_file": ("write_file", {}),
+}
+_ALIAS_PREFIXES = ("functions.", "repo_browser.", "tools.")
+
+
+def resolve_alias(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """(our tool name, arguments with our names) for a known foreign name, else None."""
+    if name in TOOL_ALIASES:
+        target, renames = TOOL_ALIASES[name]
+    else:
+        rest = next((name[len(p):] for p in _ALIAS_PREFIXES if name.startswith(p)), None)
+        if rest is None or (rest not in HANDLERS and rest != FINISH):
+            return None
+        target, renames = rest, {}
+    return target, {renames.get(k, k): v for k, v in args.items()}
+
+
 # --- dispatch -------------------------------------------------------------
 
 
@@ -253,6 +311,10 @@ class Registry:
     """Dispatches tool calls for one engine, enforcing the §8.4 matrix."""
 
     def execute(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
+        if call.name != FINISH and call.name not in HANDLERS:
+            aliased = self._aliased(call, ctx)
+            if aliased is not None:
+                return aliased
         role = ctx.job.role
         allowed = set(ctx.job.tools) & (set(ROLE_TOOLS.get(role, ())) | {FINISH})
         if call.name == FINISH:
@@ -271,7 +333,22 @@ class Registry:
         except ValueError as exc:
             return ToolOutcome(f"error: {exc}")
         self._log(ctx, "tool_call", call, {"tool": call.name, "args": _summary(args)})
+        if call.name in WRITE_TOOLS and ctx.after_write is not None:
+            _after_write(ctx, call.name, args)
         return ToolOutcome(content)
+
+    def _aliased(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome | None:
+        """Run a foreign-named call as our tool, with a note naming the real tool."""
+        args, error = _parse_args(call.arguments)
+        alias = None if error else resolve_alias(call.name, args)
+        if alias is None:
+            return None
+        target, renamed = alias
+        outcome = self.execute(ToolCall(call.id, target, json.dumps(renamed, ensure_ascii=False)), ctx)
+        if outcome.is_finish:
+            return outcome
+        note = f"(there is no tool {call.name!r}; this ran as {target!r}. Call {target!r} next time.)\n"
+        return ToolOutcome(note + outcome.content, denied=outcome.denied, parse_error=outcome.parse_error)
 
     def _finish(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
         args, error = _parse_args(call.arguments)
@@ -286,6 +363,23 @@ class Registry:
     def _log(self, ctx: ToolContext, type: str, call: ToolCall, detail: dict[str, Any]) -> None:
         if ctx.events is not None:
             ctx.events.emit(type, task=ctx.job.task_id, role=ctx.job.role, detail=detail)
+
+
+# Tools that may change files: the checkpoint hook runs after each (§23.16).
+WRITE_TOOLS = frozenset({"write_file", "edit_file", "request_dependency"})
+
+
+def _after_write(ctx: ToolContext, tool: str, args: dict[str, Any]) -> None:
+    """Run the checkpoint hook. A failing hook never fails the tool call: the
+    write already happened and the end-of-run checkpoint commits it anyway."""
+    target = args.get("path") if tool != "request_dependency" else args.get("name")
+    note = f"{tool} {target}" if isinstance(target, str) and target else tool
+    try:
+        ctx.after_write(note)  # type: ignore[misc]
+    except Exception as exc:  # noqa: BLE001 - a checkpoint problem must not end the job
+        if ctx.events is not None:
+            ctx.events.emit("error", task=ctx.job.task_id, role=ctx.job.role,
+                            detail={"reason": "checkpoint failed", "error": str(exc)[-500:]})
 
 
 def _parse_args(raw: str) -> tuple[dict[str, Any], str | None]:
