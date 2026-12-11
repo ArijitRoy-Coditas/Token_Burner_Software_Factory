@@ -1,0 +1,25 @@
+# Buildathon evidence, 11 December 2026
+
+Dedicated branch `buildathon/readiness-dec11` started at `ab62ec6`. Deadline 15:30 UTC. Competition PDF pages 18–20 define priorities, runtime constraints and the reporting format. The 100-point scale in the owner brief is internal.
+
+| Evidence | Observed result |
+| --- | --- |
+| First checkout regression, .venv/bin/pytest -ra | 875 passed, 8 failed, 1 skipped, 41.76 s. Included CLI, retry, commit, search and dashboard checks. |
+| Focused rerun through uv run --frozen pytest | Untracked failing-test gate passed. Search fixture still failed because its explicit subprocess PATH is /usr/bin:/bin. |
+| Real CLI slugify preflight | Run 20261211-183901-add-a-python-3b87. Local qwen3.5:4b returned HTTP 500 loading its multimodal projection. Stopped in 0.640 s; no generated commit, no tests executed. |
+| Authentic run trail | status.md, status.log, events.jsonl, state.json, report.json and summary.md created. Preflight made a request; report counted zero role calls and zero tokens. |
+| Previous Ubuntu slugify and Todo | No original run directories in this checkout or the usual Mac factory home. Historical failure causes remain unverified. |
+| Runtime configuration | No active factory.yaml at checkout. Backup names Groq and NVIDIA endpoints. Endpoint billing and organizer authorization cannot be inferred from configured prices. |
+| Claude engineering | Authenticated Desktop Code session attached to the dedicated branch. Bundled standalone CLI reports logged out. |
+
+## Priority issues
+
+- Critical: end-to-end functionality and hidden-test pass rates on real generated software require independent evidence.
+- High: empty acceptance results, false completion, absent independent gates and repair need explicit tests at the public entry point.
+- High: competition-day provider and Coditas standards require organizer materials. Potato and Sunset are named in the PDF; detailed standards have not been supplied.
+- Medium: frontend needs a supported Node runtime; installed default is 20.10.0 while Vite requires 20.19+ or 22.12+.
+- Low: legacy instructions reference an absent v1-saturday tag and unimplemented setup-repo and eval commands.
+
+## Scoring
+
+An unexecuted acceptance or hidden suite has an undefined pass rate. CLI preflight and deterministic fixture tests do not establish a live generated application pass. Keep the 90-point threshold unverified until independent end-to-end results support it.

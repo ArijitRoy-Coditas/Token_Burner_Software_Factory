@@ -1,37 +1,48 @@
-# Saturday Runbook
+# Saturday competition runbook
 
-Hands-off rule: after the problem is revealed, nobody edits code. We may only start, watch, stop, restart (`--resume`) and answer the factory's questions.
+## Before the reveal
 
-## Morning (before the reveal)
+Use the existing checkout and the reviewed local branch. Install Python 3.11+, uv, git and ripgrep. For the dashboard use Node 22.12+ and npm. In the repository run:
 
-1. `git pull` the factory repo at tag `v1-saturday`. `uv sync`.
-2. Put the organisers' model keys in `~/.config/factory/secrets.env` (outside the repo and the factory home; `chmod 600`) and load them into your shell: `set -a; source ~/.config/factory/secrets.env; set +a`.
-3. Edit `factory.yaml`:
-   - `providers`: base URLs, `requests_per_minute` and `max_concurrent` from the organisers' limits.
-   - `models`: the model ids offered. If only one, define one model and delete the `roles` overrides.
-   - `limits.max_parallel_agents`: 1 unless the rate limit is generous and the eval showed parallel helps.
-   - `github`: enable only if the codebase is on GitHub; put the tokens in `~/.config/factory/secrets.env`.
-4. Get the codebase: `factory setup-repo <url>` (GitHub; then open the fork's Actions tab and enable workflows) or clone it yourself. The factory always works on its own copy, so this source stays untouched.
-5. `factory doctor --repo <path>`. Everything must be green. (The baseline is recorded at the start of the run.)
-6. Practice run on the real codebase with a tiny made-up ticket (for example "add a GET /health endpoint that returns {status: ok}"). Check: commits appear, status report every 3 minutes, dashboard works. No reset needed: the run used its own clone. Confirm `cache.enabled: false`.
+```sh
+git status --short --branch
+uv sync --frozen --extra dev
+npm --prefix frontend ci
+npm --prefix frontend run build
+uv run --frozen pytest -ra
+```
 
-## Reveal
+Prepare a local `factory.yaml` from `factory.yaml.example`. Set the team and factory home, remove unused providers, select an organizer-permitted free/open model, and verify every role and fallback. Keep the native engine, GitHub disabled, caching disabled, one builder, and status.every_seconds at 180. Supply only the provider's named environment variable in the launch shell or the supported private secrets file. Keep any paid or Claude runtime out of this config. For browser tests install the matching Chromium with `uv run playwright install chromium`.
 
-1. Paste the problem statement into `ticket.md` **exactly as given**. Do not improve it.
-2. `factory run --ticket ticket.md --repo <path>`.
-3. Open the dashboard link printed in the console. Hands off the keyboard.
+Use a local target repository with a committed baseline. Obtain relevant Potato or Sunset policies from the supplied codebase or organizers. Track each applicable rule, its source and the check that enforces it. Verify the provider, repo commands, installed dependencies and dashboard before the reveal:
 
-## During the run
+```sh
+uv run factory doctor --config factory.yaml --repo "$TARGET_REPO"
+uv run factory dashboard --config factory.yaml --port 8765
+```
 
-| You see | Do |
-| --- | --- |
-| A question card | Answer it on the dashboard (or `factory answer <run_id> Q1 "..."`). Short and specific. |
-| `stuck on: rate limit` for > 5 min | Nothing; it backs off and falls back. If it lasts > 15 min, ask the organisers. |
-| The process crashed | `factory run --resume <run_id>`. |
-| It looks stuck in a loop | Check events; budgets will end it. Only `factory stop <run_id>` if it is clearly broken, then `--resume`. |
+## At the reveal
 
-## End
+Save the organizer's exact requirement in ticket.md. Set TARGET_REPO to the absolute path of the supplied local target. Start from the dashboard's New run form or run the equivalent command in a second terminal:
 
-1. Confirm `summary.md` exists and the PR (if GitHub) is open with CI results.
-2. Zip `runs/<run_id>/` (events, status log, transcripts, screenshots) and put it wherever the judges asked for the trail.
-3. Note the final status report for the demo.
+```sh
+uv run factory run --config factory.yaml --repo "$TARGET_REPO" --ticket ticket.md --no-dashboard
+```
+
+Open the existing loopback dashboard and choose the new run. After reveal, watch, restart or answer questions. Leave code changes to the factory.
+
+## Monitor, demonstrate and recover
+
+Use the actual printed run ID. Keep the same config and factory home across restarts.
+
+```sh
+uv run factory status "$RUN_ID" --config factory.yaml
+uv run factory answer "$RUN_ID" Q1 "$ANSWER" --config factory.yaml
+uv run factory stop "$RUN_ID" --config factory.yaml
+uv run factory run --resume "$RUN_ID" --config factory.yaml --no-dashboard
+uv run factory report "$RUN_ID" --config factory.yaml
+```
+
+Wait for a graceful stop to finish before resuming. If a provider fails preflight, inspect the model error, correct the permitted endpoint or local runtime and rerun doctor. For a busy dashboard port, use a different loopback port. For a missing web bundle, rebuild with a supported Node version. If a quality gate fails, retain the failed run and its feedback.
+
+Show the original ticket, status timeline, task commits, independent acceptance and regression results, and an actual user journey. Inspect runs/<id>/ under the configured home for events.jsonl, status.log, summary.md and report.json. Record any missing tests, cost or UI evidence explicitly. Use a local or sandbox demonstration. This revision's setup-repo and eval CLI commands are stubs.
