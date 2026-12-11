@@ -141,3 +141,18 @@ def test_quote_repair_hint_preserves_strict_validation_and_suggests_ticket_text(
     assert "not copied exactly" in errors[0]
     assert "'slugify(text: str) -> str.'" in errors[0]
     assert bad.acceptance[0].source_quote == "Provide slugify(text: str) -> str."
+
+
+def test_restore_ticket_case_only_uses_unique_literal_with_same_words_and_punctuation():
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import restore_unambiguous_ticket_case
+
+    clause = "Return 400 for invalid JSON, a blank or non-string title."
+    ok = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": clause[0].lower() + clause[1:]})
+    altered = ok.model_copy(update={"source_quote": "return 500 for invalid JSON, a blank or non-string title."})
+    repaired = restore_unambiguous_ticket_case([ok], clause)
+    assert repaired[0].source_quote == clause
+    assert check_source_quotes(repaired, clause) == []
+    assert restore_unambiguous_ticket_case([altered], clause) == [altered]
+    assert restore_unambiguous_ticket_case([ok], clause + " " + clause) == [ok]
+    assert check_source_quotes([ok], clause)

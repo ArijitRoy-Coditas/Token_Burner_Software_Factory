@@ -36,6 +36,28 @@ AC0 = AcceptanceCriterion(
 )
 
 
+def restore_unambiguous_ticket_case(criteria: list[AcceptanceCriterion], ticket: str) -> list[AcceptanceCriterion]:
+    """Copy the literal source for a unique capitalization-only mismatch.
+
+    Whitespace follows the existing quote policy. Never repair different words,
+    punctuation, or ambiguity; the exact substring validator still runs on
+    the resulting evidence before it is saved.
+    """
+    source = normalise_whitespace(ticket)
+    if len(source) > 32000:
+        return criteria
+    out = []
+    for criterion in criteria:
+        quote = normalise_whitespace(criterion.source_quote or "")
+        if 3 <= len(quote.split()) and len(quote) <= 1000 and quote not in source:
+            matches = re.finditer(re.escape(quote), source, re.IGNORECASE | re.ASCII)
+            first = next(matches, None)
+            if first and next(matches, None) is None:
+                criterion = criterion.model_copy(update={"source_quote": first.group()})
+        out.append(criterion)
+    return out
+
+
 def quote_repair_feedback(criteria: list[AcceptanceCriterion], ticket: str) -> list[str]:
     """Retain strict validation and supply a bounded, literal repair hint.
 
@@ -84,6 +106,7 @@ def run_analyst(
     problem = ticket_problem(ticket_text)
 
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
+        output.acceptance = restore_unambiguous_ticket_case(list(output.acceptance), problem)
         return quote_repair_feedback(list(output.acceptance), problem)
 
     outcome = run_role(
