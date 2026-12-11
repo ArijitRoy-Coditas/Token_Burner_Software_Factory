@@ -3,7 +3,7 @@ import { getJSON, getText, postJSON, withRun } from "../api";
 import { usePoll } from "../hooks";
 import { pageUrl } from "../router";
 import { ENDED, fmtDur, money, n } from "../format";
-import type { EventsPage, FactoryEvent, Launch, QAReport, Question, RunState, RunTicket, TaskDetail } from "../types";
+import type { BugBook, EventsPage, FactoryEvent, Launch, QAReport, Question, RunState, RunTicket, TaskDetail } from "../types";
 import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat, copyText, useFlash } from "../ui";
 import { AgentActivity } from "./AgentActivity";
 
@@ -134,6 +134,8 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
       </Card>
 
       <QACard run={run} />
+
+      <BugsCard run={run} onTask={(id) => setSelectedTask(id)} />
 
       <Card wide title="Tasks" actions={<span className="muted small">click a task for its details</span>}>
         <TaskTable state={state} selected={selectedTask} onSelect={(id) => setSelectedTask(id === selectedTask ? null : id)} />
@@ -300,6 +302,46 @@ export function eventLine(e: FactoryEvent, full: boolean): [string, string, stri
 const eventsText = (events: FactoryEvent[]) => events.map((e) => eventLine(e, true).join(" ")).join("\n");
 
 const VERDICT_TONE = { pass: "ok", fail: "bad", not_testable: "idle" } as const;
+const BUG_TONE: Record<string, string> = {
+  open: "bad", reopened: "bad", accepted: "run", fixed: "warn",
+  retest_passed: "ok", not_a_bug: "idle", wont_fix: "idle",
+};
+const WHO_LABEL: Record<string, string> = { qa: "QA", developer: "Developer", ba: "BA", factory: "Factory" };
+
+/** The bug book: QA files, the developer triages, the BA rules, QA retests (SPEC §11.9). */
+function BugsCard({ run, onTask }: { run: string; onTask: (id: string) => void }) {
+  const [book, setBook] = useState<BugBook | null>(null);
+  usePoll(async () => { try { setBook(await getJSON<BugBook>(withRun("/api/bugs", run))); } catch { /* keep last */ } },
+    5000, [run]);
+  useEffect(() => setBook(null), [run]);
+  if (!book || !book.bugs.length) return null;
+  const open = book.bugs.filter((b) => !["retest_passed", "not_a_bug", "wont_fix"].includes(b.status)).length;
+  return (
+    <Card wide title={<>Bugs <span className="count">{open} open / {book.bugs.length}</span></>}
+          actions={<span className="muted small">QA files · developer triages · BA rules · QA retests</span>}>
+      <div className="qa-list">
+        {book.bugs.map((b) => (
+          <details key={b.id} className="qa-item" open={["open", "reopened"].includes(b.status)}>
+            <summary>
+              <span className={`badge tone-${BUG_TONE[b.status] || "idle"}`}>{b.status.replace(/_/g, " ")}</span>
+              <b>{b.id}</b> <span className="muted">{b.criterion}</span> {b.title}
+              {b.reopens > 0 && <span className="warn-text"> · reopened {b.reopens}×</span>}
+              {b.task && <> · <a href="#" onClick={(e) => { e.preventDefault(); onTask(b.task!); }}>{b.task}</a></>}
+            </summary>
+            <p className="small"><span className="muted">expected</span> {b.expected}</p>
+            <p className="small"><span className="muted">actual</span> {b.actual}</p>
+            <ol className="bug-history">
+              {b.history.map((h, k) => (
+                <li key={k}><span className="muted small">{new Date(h.ts).toLocaleTimeString()}</span>{" "}
+                  <b>{WHO_LABEL[h.who] || h.who}</b> {h.action}{h.note && <span className="muted"> — {h.note}</span>}</li>
+              ))}
+            </ol>
+          </details>
+        ))}
+      </div>
+    </Card>
+  );
+}
 
 /** The QA agent's latest pass: a verdict per criterion, with the actions code recorded as evidence. */
 function QACard({ run }: { run: string }) {

@@ -125,6 +125,14 @@ def test_start_request_and_restart_keep_data_with_evidence(session) -> None:
     assert ev[0].criterion is None
 
 
+def test_a_json_encoded_body_string_is_sent_as_the_object(session) -> None:
+    ctx = _ctx(session)
+    qa_tool.start_app(ctx, {"command": "python app.py --port {port} --db {data_dir}/tasks.json"})
+    out = qa_tool.http_request(ctx, {"criterion": "AC-3", "expect": "HTTP 201", "method": "POST",
+                                     "path": "/api/tasks", "json": '{"title": "A"}'})
+    assert "HTTP 201" in out and 'json {"title": "A"}' in out
+
+
 def test_app_that_exits_is_reported_as_evidence_not_a_crash(session) -> None:
     out = qa_tool.start_app(_ctx(session), {"command": "python app.py --port {port}"})  # --db missing
     assert out.startswith("E1: failed: the app exited") and "required" in out
@@ -190,6 +198,8 @@ EVIDENCE = [
                output='HTTP 201 content-type: application/json\nbody: {"id": 1, "title": "A", "completed": false}'),
     QAEvidence(id="E3", action="http_request", criterion="AC-6", expect="HTTP 400", request="POST /api/tasks raw {",
                output="HTTP 400 content-type: application/json\nbody: {}"),
+    QAEvidence(id="E4", action="http_request", criterion="AC-3", expect="HTTP 201", request="POST /api/tasks",
+               output="HTTP 500 content-type: text/plain\nbody: Traceback"),
 ]
 
 
@@ -206,17 +216,26 @@ def test_grounded_verdicts_are_accepted() -> None:
 
 
 @pytest.mark.parametrize("verdict, message", [
-    (QAVerdict(id="AC-3", verdict="pass", evidence=["E2"], expected="201", observed="HTTP 200"), "does not appear"),
     (QAVerdict(id="AC-3", verdict="pass", evidence=["E3"], expected="201", observed="HTTP 400"), "made for AC-3"),
     (QAVerdict(id="AC-3", verdict="pass", evidence=["E9"], expected="201", observed="HTTP 201"), "no such evidence"),
     (QAVerdict(id="AC-3", verdict="pass", evidence=[], expected="201", observed="HTTP 201"), "cite the ids"),
-    (QAVerdict(id="AC-3", verdict="pass", evidence=["E2"], expected="201"), "copied from the evidence"),
+    (QAVerdict(id="AC-3", verdict="pass", evidence=["E4"], expected="201", observed="worked"), "shows an error"),
     (QAVerdict(id="AC-3", verdict="not_testable", expected="201"), "needs a reason"),
     (QAVerdict(id="AC-99", verdict="pass", evidence=["E2"], expected="201", observed="HTTP 201"), "not an acceptance"),
 ])
 def test_ungrounded_or_incomplete_verdicts_are_sent_back(verdict, message) -> None:
     errors = validate_qa_output(_out(verdict), ["AC-3"], ["AC-3"], EVIDENCE)
     assert any(message in e for e in errors), errors
+
+
+def test_reworded_observations_are_fine_because_code_recorded_the_evidence() -> None:
+    """Live run 20261211-234650: every QA verdict was a correct pass, but the verbatim-copy
+    rule rejected the reworded 'observed' text 8 times and the run failed (§23.32)."""
+    out = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E2"], expected="201",
+                         observed="HTTP 201 body has id 1 and completed false."))
+    assert validate_qa_output(out, ["AC-3"], ["AC-3"], EVIDENCE) == []
+    mixed = _out(QAVerdict(id="AC-3", verdict="pass", evidence=["E4", "E2"], expected="201", observed="ok"))
+    assert validate_qa_output(mixed, ["AC-3"], ["AC-3"], EVIDENCE) == []  # one real success is enough
 
 
 def test_every_api_and_logic_criterion_needs_a_verdict() -> None:
@@ -311,3 +330,29 @@ def test_wrong_advisory_hidden_test_no_longer_fails_a_correct_run(tmp_path: Path
     assert store.load_state().final_gate_cycles == 0
     assert not store.final_gate_json(2).exists()
     assert json.loads((store.run_dir / "qa" / "qa-1.json").read_text())["status"] == "done"
+
+
+def test_yaml_bare_off_means_hidden_tests_off() -> None:
+    """``hidden_tests: off`` in YAML 1.1 loads as False; it must mean "off", not a config error."""
+    import yaml
+
+    from factory.config import QAConfig
+
+    assert QAConfig.model_validate(yaml.safe_load("hidden_tests: off")).hidden_tests == "off"
+    with pytest.raises(ValueError):
+        QAConfig.model_validate({"hidden_tests": True})
+
+
+def test_a_denied_file_read_points_the_qa_agent_at_its_real_tools(tmp_path: Path) -> None:
+    """Live run 20261212-002814: QA called read_file five times, was denied each time and
+    the job ended before testing anything (§23.33)."""
+    from factory.engines.base import AgentJob
+    from factory.llm.client import ToolCall
+    from factory.tools.context import ToolContext
+    from factory.tools.registry import Registry, tools_for_role
+
+    job = AgentJob(role="qa", run_id="r", task_id=None, model="m", system_prompt="s", user_prompt="u",
+                   workdir=tmp_path, write_base=None, tools=tools_for_role("qa"), max_steps=5,
+                   output_model=QAOutput, output_path=None)
+    out = Registry().execute(ToolCall("c", "read_file", '{"path": "app.py"}'), ToolContext(job=job, env={}))
+    assert out.denied and "never read code" in out.content and "start_app" in out.content

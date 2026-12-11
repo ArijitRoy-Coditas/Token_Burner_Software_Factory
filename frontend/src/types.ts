@@ -181,3 +181,29 @@ export interface QAReport {
   results: { id: string; verdict: "pass" | "fail" | "not_testable"; evidence: string[]; expected: string; observed: string; reason: string }[];
   evidence: { id: string; action: string; criterion: string | null; expect: string; request: string; output: string }[];
 }
+
+/** `/api/bugs`: the run's bug book (SPEC §11.9). */
+export interface BugBook {
+  bugs: {
+    id: string; criterion: string; title: string; expected: string; actual: string; status: string;
+    found_in: number; reopens: number; task: string | null; ba_ruled: boolean; qa_reviewed: boolean;
+    evidence: { id: string; request: string; output: string }[];
+    history: { ts: string; who: string; action: string; note: string }[];
+  }[];
+}
+
+/** `/api/result`: what a run delivered (SPEC §23.34). */
+export interface RunResult {
+  run_id: string; phase: string; branch: string; repo: string; in_source_repo: boolean; pr_url: string | null;
+  commands: { checkout: string; diff: string };
+  files: { path: string; status: string; added: number | null; removed: number | null }[];
+  start_command: string | null;
+  tests: { baseline_passing: number; passing: number; total: number };
+  hidden: { passing: number; total: number };
+  qa: { status: string; passed: number; total: number } | null;
+  bugs: { total: number; open: number };
+  preview: { running: boolean; url: string | null; command: string | null };
+}
+
+/** `/api/result/file`: one changed file. */
+export interface ResultFile { path: string; diff: string; content: string; truncated: boolean; deleted: boolean }

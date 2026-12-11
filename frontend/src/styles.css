@@ -277,3 +277,26 @@ td.why { max-width: 360px; font-size: 12.5px; line-height: 1.4; }
 .run-item summary { cursor: pointer; }
 .gate-rows { list-style: none; padding-left: 0; margin: 6px 0 0; }
 .gate-rows pre.status { margin: 4px 0 6px; max-height: 220px; }
+
+.bug-history { margin: 6px 0 4px; padding-left: 20px; font-size: 12.5px; line-height: 1.6; }
+
+.result-where p { margin: 4px 0; }
+.result-files { display: grid; grid-template-columns: minmax(180px, 260px) 1fr; gap: 12px; align-items: start; }
+@media (max-width: 760px) { .result-files { grid-template-columns: 1fr; } }
+.file-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.file-btn { width: 100%; display: flex; gap: 8px; align-items: center; justify-content: space-between; text-align: left;
+            background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; color: inherit; cursor: pointer; }
+.file-btn.active { border-color: var(--accent); background: var(--accent-soft); }
+.file-btn .mono { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-status { font: 700 11px var(--mono); padding: 1px 5px; border-radius: 4px; background: var(--idle-soft); }
+.file-status.st-added { background: var(--ok-soft); color: var(--ok); } .file-status.st-deleted { background: var(--bad-soft); color: var(--bad); }
+.file-view { min-width: 0; }
+.file-view-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { background: transparent; border: 0; padding: 4px 10px; color: inherit; cursor: pointer; }
+.seg button.active { background: var(--accent-soft); font-weight: 600; }
+pre.code { margin: 0; font: 12px/1.5 var(--mono); background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+           padding: 8px 0; max-height: 560px; overflow: auto; }
+.code-line { display: block; padding: 0 12px; white-space: pre; }
+.code-line .ln { display: inline-block; width: 3.5em; color: var(--muted); user-select: none; }
+.code-line.add { background: var(--ok-soft); } .code-line.del { background: var(--bad-soft); } .code-line.hunk { color: var(--run); }

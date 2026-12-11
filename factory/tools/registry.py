@@ -46,6 +46,8 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "fixer": ("list_files", "read_file", "search"),
     # §23.30: black-box only. No file tools: the QA agent never reads the source.
     "qa": ("start_app", "restart_app", "http_request", "call_function"),
+    "ba": (),  # §11.9: rules on disputed bugs from the ticket, finish only
+    "qa_review": (),  # §11.9: QA's answer to "not a bug", finish only
 }
 
 Handler = Callable[[ToolContext, dict[str, Any]], str]
@@ -355,6 +357,15 @@ FINISH_ONLY_DENIAL = (
 )
 
 
+# Appended to a QA agent's denied call (§23.33): it tests as a user, so point it at
+# the tools it does have instead of letting it retry file reads until the job ends.
+QA_DENIAL = (
+    ". You test as a user and never read code. Start the app with start_app (the ticket's start command, "
+    "with {port} and {data_dir}), then use http_request; for a library, use call_function on a module from "
+    "project_files."
+)
+
+
 class Registry:
     """Dispatches tool calls for one engine, enforcing the §8.4 matrix."""
 
@@ -371,6 +382,8 @@ class Registry:
             reason = f"tool {call.name!r} is not available to role {role!r}"
             if set(ctx.job.tools) <= {FINISH}:
                 reason += FINISH_ONLY_DENIAL
+            elif role == "qa":
+                reason += QA_DENIAL
             return self._deny(ctx, call, reason)
         if call.name not in HANDLERS:
             return self._deny(ctx, call, f"unknown tool {call.name!r}")

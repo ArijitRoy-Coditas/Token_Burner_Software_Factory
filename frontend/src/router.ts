@@ -1,15 +1,15 @@
-// URL scheme kept from the plain-HTML pages: `/?run=<id>#live|#new|#models` and
+// URL scheme kept from the plain-HTML pages: `/?run=<id>#live|#result|#new|#models` and
 // `/report?run=<id>&compare=a,b`. No router dependency: history API + popstate.
 import { useEffect, useState } from "react";
 
-export type Page = "live" | "new" | "models" | "report";
+export type Page = "live" | "result" | "new" | "models" | "report";
 export interface Route { page: Page; run: string | null; compare: string[] }
 
 function read(): Route {
   const params = new URLSearchParams(location.search);
   const hash = location.hash.slice(1);
   const page: Page = location.pathname.startsWith("/report") ? "report"
-    : hash === "new" || hash === "models" ? hash : "live";
+    : hash === "new" || hash === "models" || hash === "result" ? hash : "live";
   return { page, run: params.get("run"), compare: (params.get("compare") ?? "").split(",").filter(Boolean) };
 }
 

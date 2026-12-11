@@ -843,6 +843,7 @@ class RunState(Contract):
     ci_fix_cycles: Count = 0
     open_questions: list[str] = []
     stuck_on: str | None = None
+    pr_url: str | None = None  # where the delivered work can be reviewed (§23.34)
     started_at: datetime
     updated_at: datetime
 
@@ -1172,10 +1173,68 @@ class TesterRecheckOutput(Contract):
         return self
 
 
+class TriageDecision(Contract):
+    """The developer's decision on one QA bug (§11.9)."""
+
+    bug: Annotated[str, Field(pattern=r"^BUG-\d+$")]
+    decision: Literal["accept", "not_a_bug", "needs_ba"]
+    reason: str = ""
+    task: str | None = None  # the fix task id, for "accept"
+
+
 class FixerOutput(Contract):
     tasks: list[Task] = []
     suspect_hidden_tests: list[str] = []
+    triage: list[TriageDecision] = []
     notes: str = ""
+
+
+class BAOutput(Contract):
+    """The BA's ruling on a disputed bug, from the ticket only (§11.9)."""
+
+    decision: Literal["bug", "not_a_bug"]
+    reason: NonEmpty
+    ticket_quote: str = ""
+
+
+class QAReviewOutput(Contract):
+    """QA's answer to the developer's "not a bug" (§11.9)."""
+
+    agree: bool
+    reason: NonEmpty
+
+
+BugStatus = Literal["open", "accepted", "fixed", "reopened", "retest_passed", "not_a_bug", "wont_fix"]
+BUG_CLOSED: tuple[str, ...] = ("retest_passed", "not_a_bug", "wont_fix")
+
+
+class BugEvent(Contract):
+    ts: datetime
+    who: Literal["qa", "developer", "ba", "factory"]
+    action: str
+    note: str = ""
+
+
+class Bug(Contract):
+    """One QA finding and its whole history (bugs.json, §11.9)."""
+
+    id: Annotated[str, Field(pattern=r"^BUG-\d+$")]
+    criterion: AcId
+    title: str
+    expected: str
+    actual: str
+    evidence: list[QAEvidence] = []
+    status: BugStatus = "open"
+    found_in: Annotated[int, Field(ge=1)] = 1
+    reopens: Annotated[int, Field(ge=0)] = 0
+    task: str | None = None
+    ba_ruled: bool = False  # the BA ruled it a bug: the developer may not call it "not a bug" again
+    qa_reviewed: bool = False  # QA already answered a "not a bug" for it
+    history: list[BugEvent] = []
+
+
+class BugBook(Contract):
+    bugs: list[Bug] = []
 
 
 ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
@@ -1189,6 +1248,8 @@ ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
     "reviewer": ReviewOutput,
     "fixer": FixerOutput,
     "qa": QAOutput,
+    "ba": BAOutput,
+    "qa_review": QAReviewOutput,
 }
 
 

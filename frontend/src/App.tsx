@@ -8,8 +8,9 @@ import { LiveView } from "./views/LiveView";
 import { NewRunView } from "./views/NewRunView";
 import { ModelsView } from "./views/ModelsView";
 import { ReportView } from "./views/ReportView";
+import { ResultView } from "./views/ResultView";
 
-const TITLES: Record<Page, string> = { live: "Live view", new: "New run", models: "Models", report: "Run report" };
+const TITLES: Record<Page, string> = { live: "Live view", result: "Result", new: "New run", models: "Models", report: "Run report" };
 
 export function App() {
   const route = useRoute();
@@ -25,12 +26,13 @@ export function App() {
   useEffect(() => setSubtitle(""), [route.page, run]);
   useEffect(() => { document.title = `${TITLES[route.page]} · Factory`; }, [route.page]);
 
-  const selectRun = (id: string) => navigate(pageUrl(route.page === "report" ? "report" : "live", id));
+  const selectRun = (id: string) => navigate(pageUrl(route.page === "report" || route.page === "result" ? route.page : "live", id));
   const started = (id: string) => { navigate(pageUrl("live", id)); void refreshRuns(); };
 
   let view;
   if (route.page === "new") view = <NewRunView onStarted={started} />;
   else if (route.page === "models") view = <ModelsView />;
+  else if (route.page === "result") view = <ResultView key={run ?? ""} run={run} onTitle={setSubtitle} />;
   else if (route.page === "report") view = <ReportView key={run ?? ""} run={run} compare={route.compare} runs={runs?.runs ?? []} onTitle={setSubtitle} />;
   else view = <LiveView key={run ?? ""} run={run} hasRuns={!!runs?.runs.length} onTitle={setSubtitle} />;
 

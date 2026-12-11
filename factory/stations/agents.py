@@ -80,11 +80,12 @@ def run_role(
     finish_only_repair: bool = False,
     finish_only: bool = False,
     qa_session: object | None = None,
+    kickoff: str | None = None,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
     system = render(load_prompt(role), dict(template_vars))
-    user = FINISH_ONLY_KICKOFF if finish_only else KICKOFF
+    user = kickoff or (FINISH_ONLY_KICKOFF if finish_only else KICKOFF)
     repairs = 0
     last: AgentOutcome | None = None
     while True:

@@ -17,6 +17,7 @@ read it; every POST also needs a loopback client, a matching ``Origin`` when one
 is sent, and a JSON body, so a cross-site form cannot start a run, answer or stop.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -38,7 +39,7 @@ from pydantic import BaseModel, Field
 
 from factory import secrets
 from factory.config import ConfigError, FactoryConfig, load_config, missing_env_vars
-from factory.dashboard import models_api
+from factory.dashboard import models_api, result_api
 from factory.events import complete_lines
 from factory.gates.integrity import GitError, run_git, run_git_checked
 from factory.questions import QuestionError, answer_open_question, open_questions
@@ -116,6 +117,7 @@ class DashboardContext:
     config_lock: Any = field(default_factory=threading.Lock)
     model_tests: dict[str, dict[str, Any]] = field(default_factory=dict)  # last Test per model (this process)
     static_dir: Path = STATIC_DIR
+    previews: dict[str, Any] = field(default_factory=dict)  # run id -> result_api.Preview (§23.34)
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -151,7 +153,13 @@ class NewRunBody(BaseModel):
 
 
 def create_app(ctx: DashboardContext) -> FastAPI:
-    app = FastAPI(title="factory control screen", docs_url=None, redoc_url=None, openapi_url=None)
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):  # noqa: ANN202
+        yield
+        result_api.stop_all(ctx.previews)  # never leave a delivered app running (§23.34)
+
+    app = FastAPI(title="factory control screen", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
 
     @app.middleware("http")
     async def loopback_only(request: Request, call_next):  # noqa: ANN001, ANN202
@@ -209,6 +217,52 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         """What the run is solving: the ticket text and, once the Analyst wrote
         them, its acceptance criteria (§23.29)."""
         return run_ticket(_store(ctx, run))
+
+    @app.get("/api/result")
+    def result(run: str | None = None) -> dict[str, Any]:
+        """What the run delivered (§23.34): where, what changed, how to run it."""
+        return result_api.summary(_store(ctx, run), ctx.previews)
+
+    @app.get("/api/result/file")
+    def result_file(path: Annotated[str, Query(min_length=1, max_length=1024)],
+                    run: str | None = None) -> dict[str, Any]:
+        try:
+            return result_api.file_view(_store(ctx, run), path)
+        except result_api.ResultError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/result/download")
+    def result_download(run: str | None = None) -> Response:
+        store = _store(ctx, run)
+        try:
+            data = result_api.archive(store)
+        except result_api.ResultError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return Response(data, media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{store.run_id}.zip"'})
+
+    @app.post("/api/result/run")
+    def result_run(body: StopBody) -> dict[str, Any]:
+        try:
+            return result_api.start_preview(_store(ctx, body.run), ctx.previews)
+        except result_api.ResultError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/result/stop")
+    def result_stop(body: StopBody) -> dict[str, Any]:
+        return {"stopped": result_api.stop_preview(_store(ctx, body.run).run_id, ctx.previews)}
+
+    @app.get("/api/bugs")
+    def bugs(run: str | None = None) -> dict[str, Any]:
+        """The run's bug book (§11.9): every bug, its status and its history."""
+        from factory.models import BugBook
+
+        path = Path(_store(ctx, run).run_dir) / "bugs.json"
+        try:
+            book = BugBook.model_validate_json(path.read_text(encoding="utf-8")) if path.is_file() else BugBook()
+        except (OSError, ValueError):
+            book = BugBook()
+        return book.model_dump(mode="json")
 
     @app.get("/api/qa")
     def qa(run: str | None = None) -> dict[str, Any] | None:

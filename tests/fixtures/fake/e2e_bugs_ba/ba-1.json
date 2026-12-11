@@ -1,0 +1,16 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "decision": "not_a_bug",
+        "reason": "The ticket asks for a minus b, which is 2 for 5 and 3; QA's 3 is not in the ticket.",
+        "ticket_quote": "The subtract function returns a minus b."
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 30
+  }
+}

@@ -100,6 +100,7 @@ def _render(store, state, criteria, *, minutes, pr_url, open_issues, code_locati
     lines.append(f"- hidden tests: {state.hidden.passing} of {state.hidden.total} (M5 adds hidden tests)")
     lines.append("")
     lines += _qa_section(store)
+    lines += _bugs_section(store)
 
     lines += ["## Commits and PR link"]
     lines.append(f"- commits on the run branch: {state.commits}")
@@ -183,5 +184,27 @@ def _qa_section(store: RunStore) -> list[str]:
         cited = f" ({', '.join(r.evidence)})" if r.evidence else ""
         lines.append(f"- {marks[r.verdict]} {r.id} {r.verdict}: expected {r.expected}{seen}{cited}")
     lines.append(f"- evidence: qa/{reports[-1].name} ({len(report.evidence)} recorded actions)")
+    lines.append("")
+    return lines
+
+
+def _bugs_section(store: RunStore) -> list[str]:
+    """The bug book (§11.9): each bug's status and the latest step of its history."""
+    from factory.models import BugBook
+
+    path = Path(store.run_dir) / "bugs.json"
+    if not path.is_file():
+        return []
+    try:
+        book = BugBook.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not book.bugs:
+        return []
+    lines = ["## Bugs"]
+    for b in book.bugs:
+        last = b.history[-1] if b.history else None
+        step = f" — last: {last.who} {last.action}" + (f" ({last.note[:160]})" if last and last.note else "") if last else ""
+        lines.append(f"- {b.id} {b.criterion} **{b.status}**: expected {b.expected[:120]}; actual {b.actual[:120]}{step}")
     lines.append("")
     return lines

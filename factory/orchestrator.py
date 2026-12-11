@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO
 
+from factory import bugs as bugbook
 from factory.budgets import Budget
 from factory.config import FactoryConfig
 from factory.engines.base import AgentResult
@@ -39,6 +40,7 @@ from factory.models import (
     GateResult,
     HiddenTestManifest,
     Plan,
+    QAReport,
     RunState,
     Task,
     TaskState,
@@ -59,6 +61,7 @@ from factory.stations import mapper as mapper_station
 from factory.stations import new_project as new_project_station
 from factory.stations import planner as planner_station
 from factory.stations import preflight as preflight_station
+from factory.stations import bug_triage
 from factory.stations import qa as qa_station
 from factory.stations import recheck as recheck_station
 from factory.stations import tester as tester_station
@@ -101,7 +104,8 @@ def _recompute(result: "FinalGateResult") -> "FinalGateResult":
                                      "feedback_for_builder": "" if passed else gate_feedback(deciding)})
 
 
-def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list, reason: str) -> str:
+def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list, reason: str,
+                    bugs: list | None = None) -> str:
     """An honest PR body for a partial run: what passed, what did not, what was disputed."""
     merged = [t for t in state.tasks if t.status == "merged"]
     incomplete = [t for t in state.tasks if t.status != "merged"]
@@ -123,6 +127,10 @@ def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list
                   + (f"; observed {r.observed[:120]}" if r.observed else "") for r in result.qa]
     if result.advisory:
         lines += ["", "Advisory checks (reported, not deciding): " + ", ".join(result.advisory)]
+    if bugs:
+        lines += ["", "Bugs:"]
+        lines += [f"- {b.id} ({b.criterion}) {b.status}: expected {b.expected[:100]}; actual {b.actual[:100]}"
+                  for b in bugs]
     if rechecks:
         lines += ["", "Disputed hidden tests re-checked by the Tester against the spec:"]
         lines += [f"- {r.target_path}: {r.decision} ({r.reason[:200]})" for r in rechecks]
@@ -437,6 +445,15 @@ class Orchestrator:
             ts.commit = result.commit
             self._save()
             self._merge_task_state(ts)
+        elif result.status == "satisfied":  # §23.32: nothing to merge, its check passes as is
+            ts.status = "merged"
+            ts.branch = result.branch
+            ts.commit = None
+            ts.reason = result.reason
+            self.state.current_task = None
+            append_decision(self.store, f"build/{task.id}", "task already done; nothing to merge", result.reason or "")
+            self._save()
+            self._bugs_after_task(task.id, None, None)
         else:
             ts.status = "failed"
             ts.branch = result.branch
@@ -446,6 +463,7 @@ class Orchestrator:
             ts.reason = result.reason or "the gate never passed within the builder-run budget"
             append_decision(self.store, f"build/{task.id}",
                             f"task failed after {result.builder_runs} builder run(s){kept}", ts.reason)
+            self._bugs_after_task(task.id, None, ts.reason)
             self._save()
 
     def _refresh_new_project(self) -> None:
@@ -476,6 +494,7 @@ class Orchestrator:
         self.state.commits += 1
         self.state.current_task = None
         self._save()
+        self._bugs_after_task(ts.id, sha, None)
         # Hand each merged task back as it lands, so the code is in the source
         # repo even if the run stops later (§13, §23.16).
         self.vcs.push(self.vcs.run_branch)
@@ -521,8 +540,12 @@ class Orchestrator:
             self._partial_or_fail(result, "final checks passed on partial output, but required tasks were not "
                                   "completed: " + ", ".join(incomplete))
             return
+        self._finish_done()
+
+    def _finish_done(self) -> None:
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
+        self.state.pr_url = pr_url or None
         self.state.current_task = None
         self.state.stuck_on = None
         self._advance("done")
@@ -592,17 +615,52 @@ class Orchestrator:
         cycle = 1
         while qa_station.qa_report_path(self.store, cycle).exists():
             cycle += 1
+        book = bugbook.load(self.store)
         run = qa_station.run_qa(
             self.client, self.store, self.config, workdir=gate, env=env, commands=commands,
             acceptance=self._acceptance(), cycle=cycle, git_env=self._git_env(), events=self.events,
-            ticket_text=ticket_problem(Path(self.store.ticket_md).read_text(encoding="utf-8")),
+            ticket_text=self._ticket(), bugs_text=bugbook.retest_text(book),
+            waived=frozenset(bugbook.waived(book)),
         )
         if run.outcome is not None:
             self._account(run.outcome.result)
         verdicts = ", ".join(f"{r.id} {r.verdict}" for r in run.report.results) or run.report.note
         append_decision(self.store, "qa", f"QA pass {cycle}: {run.row.passing} of {run.row.total} criteria passed",
                         verdicts[:300])
+        acceptance = self._acceptance()
+        notes = bugbook.sync_from_qa(
+            book, run.report, {c.id: c.statement for c in acceptance.criteria},
+            [c.id for c in acceptance.criteria if c.type in qa_station.REQUIRED_TYPES], self.config.qa.max_reopens)
+        bugbook.save(self.store, book)
+        if notes:
+            append_decision(self.store, "qa", f"bugs after QA pass {cycle}", "; ".join(notes)[:300])
         return add_row(result, run.row, run.report.results)
+
+    def _bugs_after_task(self, task_id: str, commit: str | None, failed_reason: str | None) -> None:
+        """A fix task ended: its bugs wait for retest, or go back to the developer (§11.9)."""
+        if not self.config.qa.enabled:
+            return
+        book = bugbook.load(self.store)
+        if failed_reason is None:
+            touched = bugbook.mark_fixed(book, task_id, commit)
+        else:
+            touched = bugbook.fix_failed(book, task_id, failed_reason, self.config.qa.max_reopens)
+        if touched:
+            bugbook.save(self.store, book)
+
+    def _ticket(self) -> str:
+        return ticket_problem(Path(self.store.ticket_md).read_text(encoding="utf-8"))
+
+    def _requalified(self, result: FinalGateResult) -> FinalGateResult:
+        """The gate result with its ``qa`` row recomputed after "not a bug" rulings (§11.9)."""
+        latest = qa_station.latest_qa_report(self.store)
+        report = read_model_or_none(latest, QAReport) if latest else None
+        if report is None:
+            return result
+        required = [c.id for c in self._acceptance().criteria if c.type in qa_station.REQUIRED_TYPES]
+        row = qa_station.qa_row(report, required, bugbook.waived(bugbook.load(self.store)))
+        checks = [row if c.name == "qa" else c for c in result.checks]
+        return _recompute(result.model_copy(update={"checks": checks}))
 
     def _fix_or_fail(self, result: FinalGateResult) -> None:
         """A failed final gate: run the Fixer and append its tasks, at most
@@ -618,22 +676,32 @@ class Orchestrator:
         self.state.stuck_on = f"final gate failed; fix cycle {cycles + 1}"
         self._save()
         existing = list(self._plan_tasks.values())
-        outcome = fixer_station.run_fixer(
-            self.client, self.store, self.config, repo=self.store.repo_dir, cycle=cycles + 1,
-            spec_text=Path(self.store.spec_md).read_text(encoding="utf-8"),
-            acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
-            existing=existing, failures=fixer_station.failures_text(result),
-            failed_tasks=self._failed_tasks_text(),
-            repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
-            env=self._git_env(), events=self.events,
-            failing_hidden=[] if "hidden_tests" in result.advisory else
-            [r.name for r in result.hidden_tests if not r.passed],
-        )
+        book = bugbook.load(self.store) if self.config.qa.enabled else None
+        tracked = book if book is not None and bugbook.active(book) else None
+        if book is not None and failed == ["qa"] and tracked is None:
+            # Nothing a developer can act on: QA could not finish, or every QA failure
+            # is a bug already closed as won't fix. Never spend a cycle on it (§11.9).
+            stuck = [f"{b.id} {b.status}" for b in bugbook.open_bugs(book)] or ["QA did not give verdicts"]
+            self._partial_or_fail(result, f"{reason} [no bug left for the developer: {', '.join(stuck)}]")
+            return
+        other_failures = any(name != "qa" for name in failed)
+        outcome = self._run_fixer(result, cycles + 1, existing, tracked, other_failures)
         self._account(outcome.result)
         output: FixerOutput | None = outcome.output  # type: ignore[assignment]
         if output is None:
             self._partial_or_fail(result, f"{reason} [the fixer produced no valid fix tasks]")
             return
+        if tracked is not None:
+            output = self._triage(output, tracked, result, cycles + 1, existing)
+            result = self._requalified(result)
+            if not output.tasks and not output.suspect_hidden_tests:
+                if result.passed:
+                    append_decision(self.store, "fixer", f"fix cycle {cycles + 1}: every open bug was ruled "
+                                    "not a bug; the final checks pass", "no code change needed")
+                    self._finish_done()
+                    return
+                self._partial_or_fail(result, f"{reason} [no fix task after triage]")
+                return
         rewritten = self._recheck_suspects(result, output.suspect_hidden_tests)
         if not output.tasks:
             if not rewritten:
@@ -652,6 +720,46 @@ class Orchestrator:
         append_decision(self.store, "fixer", f"fix cycle {cycles + 1}: added "
                         + ", ".join(t.id for t in output.tasks), reason[:300])
         self._save()
+
+    def _run_fixer(self, result: FinalGateResult, cycle: int, existing: list[Task], book: "BugBook | None",
+                   other_failures: bool, ident: str | None = None) -> "AgentOutcome":
+        return fixer_station.run_fixer(
+            self.client, self.store, self.config, repo=self.store.repo_dir, cycle=cycle,
+            spec_text=Path(self.store.spec_md).read_text(encoding="utf-8"),
+            acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
+            existing=existing, failures=fixer_station.failures_text(result),
+            failed_tasks=self._failed_tasks_text(),
+            repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
+            env=self._git_env(), events=self.events,
+            failing_hidden=[] if "hidden_tests" in result.advisory else
+            [r.name for r in result.hidden_tests if not r.passed],
+            book=book, other_failures=other_failures, transcript_ident=ident,
+        )
+
+    def _triage(self, output: FixerOutput, book: "BugBook", result: FinalGateResult, cycle: int,
+                existing: list[Task]) -> FixerOutput:
+        """The developer's triage, QA's answers and the BA's rulings (§11.9). Bugs
+        the BA rules real get one more Fixer call in this cycle to write their tasks."""
+        triage = bug_triage.apply_triage(self.client, self.store, self.config, book, output.triage,
+                                         ticket=self._ticket(), criteria=self._acceptance().criteria,
+                                         events=self.events)
+        for o in triage.outcomes:
+            self._account(o.result)
+        bugbook.save(self.store, book)
+        if triage.must_fix:
+            more = self._run_fixer(result, cycle, [*existing, *output.tasks], book, False,
+                                   ident=f"cycle-{cycle}-ba")
+            self._account(more.result)
+            extra: FixerOutput | None = more.output  # type: ignore[assignment]
+            if extra is not None:
+                bug_triage.apply_triage(self.client, self.store, self.config, book, extra.triage,
+                                        ticket=self._ticket(), criteria=self._acceptance().criteria,
+                                        events=self.events)
+                bugbook.save(self.store, book)
+                output = output.model_copy(update={"tasks": [*output.tasks, *extra.tasks]})
+        summary = ", ".join(f"{b.id} {b.status}" for b in book.bugs)
+        append_decision(self.store, "fixer", f"fix cycle {cycle}: triage", summary[:300] or "no bugs")
+        return output
 
     def _recheck_suspects(self, result: FinalGateResult, suspects: list[str]) -> list[str]:
         """Re-check each disputed hidden file once (§11.7 step 8, §23.28); returns the rewritten targets."""
@@ -711,9 +819,10 @@ class Orchestrator:
 
     def _finish_partial(self, result: FinalGateResult, reason: str) -> None:
         rechecks = recheck_station.load_rechecks(self.store).files
-        body = partial_pr_body(self.state, result, rechecks, reason)
+        body = partial_pr_body(self.state, result, rechecks, reason, bugbook.load(self.store).bugs)
         self.vcs.push(self.vcs.run_branch)
         pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory (partial): {self.store.run_id}", body)
+        self.state.pr_url = pr_url or None
         self.state.current_task = None
         self.state.stuck_on = "partial: " + reason[:300]
         append_decision(self.store, "orchestrator", "run ended partial; merged work handed over with a PR",

@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from factory.config import FactoryConfig
-from factory.gates.integrity import is_test_file
+from factory.gates.integrity import is_test_file, run_git
 from factory.llm.client import LLMClient
 from factory.models import Acceptance, Commands, Plan, validate_plan
 from factory.reporting.summary import append_decision
@@ -35,6 +35,43 @@ def check_known_commands(plan: Plan, commands: Commands) -> list[str]:
             if not is_test_file(test_path, commands.runner):
                 errors.append(f"{task.id}: '{test_path}' is not a recognized {commands.runner} test file. "
                               "Choose the full 'test' check or name the actual test file, not the implementation.")
+    return errors
+
+
+def check_test_targets(plan: Plan, existing: set[str]) -> list[str]:
+    """A task's ``test_single`` target must exist before the task runs: in the repo
+    at base, or written by the task itself or one of its dependencies (§23.32).
+
+    Live run 20261211-234650: T1-T3 checked tests/test_app.py, which only the
+    last task T4 created, so T1 had to write the tests and build the whole app to
+    pass its own check, and T2/T3 had nothing left to do."""
+    tasks = {t.id: t for t in plan.tasks}
+
+    def ancestors(task_id: str) -> set[str]:
+        seen: set[str] = set()
+        fringe = list(tasks[task_id].depends_on) if task_id in tasks else []
+        while fringe:
+            dep = fringe.pop()
+            if dep in seen or dep not in tasks:
+                continue
+            seen.add(dep)
+            fringe.extend(tasks[dep].depends_on)
+        return seen
+
+    errors: list[str] = []
+    for task in plan.tasks:
+        command, _, target = task.check.partition(":")
+        path = target.split("::", 1)[0].strip()
+        if command != "test_single" or not path or path in existing:
+            continue
+        writers = {task.id, *ancestors(task.id)}
+        if any(path in tasks[w].files_hint for w in writers if w in tasks):
+            continue
+        later = [t.id for t in plan.tasks if path in t.files_hint and t.id not in writers]
+        where = f"only {', '.join(later)} creates it, after {task.id}" if later else "no task creates it"
+        errors.append(f"{task.id}: its check runs {path}, but {where}. Each task must be checkable on its own: "
+                      f"put the test file {task.id} needs in {task.id}'s files_hint (it writes its own tests), "
+                      "or check a test file that already exists")
     return errors
 
 
@@ -128,10 +165,13 @@ def run_planner(
     """Run the Planner, validate the plan, write plan.json."""
 
     notes: list[str] = []
+    listed = run_git(repo, ["ls-files"], env)
+    existing = set(listed.stdout.splitlines()) if listed.returncode == 0 else set()
 
     def validate(plan: Plan) -> list[str]:  # type: ignore[override]
         notes[:] = normalize_plan_checks(plan, commands) if config.roles.planner and config.roles.planner.normalize_test_checks else []
-        return validate_plan(plan, acceptance) + check_known_commands(plan, commands)
+        return (validate_plan(plan, acceptance) + check_known_commands(plan, commands)
+                + check_test_targets(plan, existing))
 
     available_checks = ", ".join(k for k in ("test", "test_single", "build", "lint") if getattr(commands, k))
     if commands.new_project:

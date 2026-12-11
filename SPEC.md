@@ -927,6 +927,26 @@ After build, tests, ratchet and task checks, in the same `gate/` worktree (the m
 4. **Report.** `qa/qa-<cycle>.json` (`QAReport`: verdicts, all evidence, status `done` | `invalid`). The final-gate row `qa` passes when every api/logic criterion passed and no criterion failed (a not_testable ui criterion does not fail it). Its `output_tail` lists each failing criterion with expected, observed and the cited evidence; it is the Fixer's input and the Builder's feedback (no hidden source is involved). `FinalGateResult.qa` keeps the verdicts; summary.md gets a "QA verification" section; the dashboard shows a QA card (`GET /api/qa`).
 5. **Hidden tests while QA is on** (`qa.hidden_tests`): `gate` keeps §11.7 unchanged; `advisory` (default) runs them and reports them in `FinalGateResult.advisory`, but they do not decide `passed`, never reach the Fixer, and a Tester failure does not stop the run; `off` skips the Tester and the hidden row.
 
+
+### 11.9 Bug lifecycle (with `qa.enabled`)
+
+QA findings are tracked as bugs in `runs/<id>/bugs.json` (`BugBook`, `factory/bugs.py`), written only by factory code. Each bug has an id, its criterion, expected, actual, the QA evidence, a status, a reopen count, its fix task and a history of `{ts, who: qa | developer | ba | factory, action, note}`.
+
+1. **QA files** (after every QA pass, §11.8). A `fail` verdict, or a required criterion QA could not verify, opens a bug. There is one active bug per criterion: a later failing pass adds evidence to it instead of filing a duplicate. A criterion ruled "not a bug" is never filed again. A `pass` closes the criterion's bug: `retest_passed` (or "passed on retest" when it was not yet fixed).
+2. **The developer triages** (the Fixer, in the final-gate fix cycle, with read-only code access). Every `open` or `reopened` bug gets exactly one decision:
+   - `accept`, with the id of a fix task it writes (several bugs may share one task);
+   - `not_a_bug`, with a reason quoting the ticket;
+   - `needs_ba`.
+
+   Station repairs enforce this (`bug_triage.validate_triage`). With no task, the triage is valid only when `qa` is the only failing deciding row and some decision is not `accept`.
+3. **QA answers "not a bug" once** (role `qa_review`, finish only, ticket only). If QA agrees, the bug is `not_a_bug`. If it disagrees, or a second "not a bug" arrives after it already answered, the BA rules.
+4. **The BA rules once, finally** (role `ba`, finish only, ticket only, the Analyst's model). Its `ticket_quote` must be in the ticket. `not_a_bug` closes the bug. `bug` (and a missing or ungrounded ruling, which fails safe) makes it a bug the developer can only accept; in the same cycle one more Fixer call writes its fix task.
+5. **Fixes.** When the fix task merges, its accepted bugs become `fixed`. If the task fails, they go back to `open` and the failure counts as a reopen. An already-done fix task with nothing to merge (§23.32) also marks them `fixed`.
+6. **QA retests** in the next final gate: the QA prompt lists the fixed bugs to retest and the criteria ruled not a bug. `fail` on a fixed bug means `reopened`. More than `qa.max_reopens` reopens (default 2) closes it as `wont_fix`.
+7. **The gate.** The `qa` row waives criteria whose bug is `not_a_bug`. After triage the orchestrator recomputes the row (`_requalified`); if the whole gate now passes, the run ends `done` with no code change.
+8. **Bounds.** One QA pass and at most two Fixer calls per final-gate cycle (`final_gate_max_cycles`); one QA answer and one BA ruling per bug per run; the reopen limit. A cycle is never spent when nothing is left for the developer (`qa` is the only failing row and no bug is waiting for triage, e.g. QA could not finish or everything left is `wont_fix`): the run goes straight to partial or failed (§23.28).
+9. **Shown in:** summary.md "Bugs", the partial PR body, and the dashboard Bugs board (`GET /api/bugs`), which links each bug to its fix task's card.
+
 ---
 
 ## 12. Scheduler, worktrees and merging
@@ -1570,3 +1590,31 @@ Live run 20261211-234650 (Todo, QA on): the contract task T1 wrote the whole app
 - `GET /api/state` fills missing reasons for runs recorded before this field: a failed task's reason is derived from its run files (no change in any run, last gate failure, or a last review asking for changes); a skipped task's from its plan dependencies.
 - Live view: the Tasks table has a "why" column, and clicking a row opens a task card with Why, what it was asked to do, the builder runs (gate rows expanded on failure), reviews, what it changed, and problems.
 - Tests: `tests/test_dashboard.py::test_task_detail_explains_a_task_that_changed_nothing`, `tests/test_e2e_flows.py::test_exhausted_task_fails_and_dependents_are_skipped` (reasons).
+
+
+### 23.32 Bug lifecycle, plan check targets, already-done tasks, QA grounding (live run 20261211-234650)
+
+That Todo run (QA on, Super 120B) failed although the app worked: QA's verdicts were all correct passes, but the rule that `observed` be copied verbatim rejected the reworded text 8 times. The plan also made T1-T3 check `tests/test_app.py`, which only T4 created, so T1 built the whole app, T2 changed nothing and failed, and T3/T4 were skipped.
+- **QA grounding.** `observed` is a free note. Evidence is recorded by code, and a pass is rejected only when every action it cites for its criterion shows a crash: output starting with `failed:`, `no response`, `no result`, `timed out` or `HTTP 5xx` (`qa.broken`). `http_request` decodes a `json` argument that arrives as a JSON-encoded string holding an object or array.
+- **Plan check targets** (`planner.check_test_targets`, a station repair, always on). A task's `test_single:<path>` must exist at base (`git ls-files`) or be in the `files_hint` of the task or one of its dependencies.
+- **Already-done tasks** (`builder.build_task`). When the Builder finishes `done` with no change **and** the task's base holds commits this run made (`has_factory_commits`: not reachable from `origin/*`), the task gate runs on the unchanged tree. If it passes, the task is `satisfied`: state `merged` with no commit and the reason "already done by earlier work…", nothing merged, recorded in decisions.md. Otherwise the Builder gets the gate's feedback. Without earlier work, a no-change run still counts as a run with a corrective note, as before.
+- **Bug lifecycle** as §11.9: `QAConfig.max_reopens`; models `Bug`, `BugBook`, `BugEvent`, `TriageDecision` (`FixerOutput.triage`), `BAOutput`, `QAReviewOutput`; roles `ba` and `qa_review` (finish only); prompts `ba.md` and `qa_review.md`, plus bug inputs in `fixer.md` and `qa.md`. FakeLLM's minimal answers fail safe (BA `bug`, QA `disagree`).
+- Tests: `tests/test_bug_lifecycle.py` (transitions, limits, triage rules, rulings, and the FakeLLM scenarios `e2e_bugs_fix` (real bug, fixed, retest passes) and `e2e_bugs_ba` (dispute ruled not a bug, done without a code change)); `tests/test_plan_test_targets.py` (incl. `e2e_already_done`); `tests/test_qa_agent.py` (grounding, JSON strings); `tests/test_dashboard.py::test_bugs_endpoint_serves_the_bug_book`.
+
+### 23.33 QA's first step and denied reads (live run 20261212-002814)
+
+The plan rule of §23.32 worked: T1-T3 each merged on their first builder run (39/39 tests, about 547K tokens). QA then called `read_file` five times, was denied each time and ended with "too many denied tool calls" before testing anything. Two fixes:
+- A tool the `qa` role lacks is denied with `QA_DENIAL` appended ("you test as a user and never read code; start the app with start_app … then http_request; for a library, call_function").
+- `run_role(kickoff=…)` lets a station choose its first user message. QA uses `QA_KICKOFF`: start the app (or call_function for a library), check each criterion, finish.
+- `QAConfig.hidden_tests` accepts YAML's bare `off` (loaded as `false`) as `"off"`.
+- Tests: `tests/test_qa_agent.py::test_a_denied_file_read_points_the_qa_agent_at_its_real_tools`, `::test_yaml_bare_off_means_hidden_tests_off`.
+
+### 23.34 Result page: see, run and download what a run delivered
+
+A finished run gave no way to see its solution: in local mode the code is only a branch in the source repo (the "PR" is a `local://` placeholder), and the dashboard showed only the process. The dashboard gets a **Result** page (`#result`, in the side panel), backed by `dashboard/result_api.py`:
+- `GET /api/result?run=`: phase; branch `factory/<run_id>`; the repo that has it (the source repo after the local push, else the run clone); `pr_url` (`RunState.pr_url`, set at done and partial; older runs fall back to summary.md's PR line); copyable checkout and diff commands; changed files (`git diff --numstat` from the parent of the run's first own commit, i.e. the first not reachable from `origin/*`, to the branch head; ≤ 300); the start command; QA, bug and test counts; preview state.
+- `GET /api/result/file?path=`: the diff and the head content of **one changed file** (any other path is 404), via `git show` of the branch (never the disk); ≤ 200 KB each.
+- `GET /api/result/download`: `git archive --format=zip` of the branch head, files under `<run_id>/`.
+- `POST /api/result/run` / `POST /api/result/stop` (same loopback and Origin rules as every POST): start the delivered app from a fresh detached `workspace/<run>/preview` worktree (dependencies linked as in §10.5). The command is the latest QA pass's successful `start_app` request (a model-proposed command, so it gets the QA launcher rules, §11.8), else `commands.json.start`. It runs via `QASession`: danger check, allowed launchers, no absolute or `..` paths, `shlex.split`, scrubbed env, a free loopback port, its own process group. One preview per run; all are stopped on stop, on a new start and when the dashboard exits (FastAPI lifespan). A run with no known start command (a library) gets a 400 saying so.
+- Page: delivered code (branch, repo, PR or "local mode", copy buttons, Download .zip), Try it (Run app / Stop, the link), proof (QA verdicts, open bugs, tests, files changed, a link to the evidence on the Live view), and a file list with a Code / Changes viewer.
+- Tests: `tests/test_result_page.py` (on a real FakeLLM run: location, files, viewer limits, zip contents, library → 400, starting and stopping a delivered stdlib app, a recorded `bash -c` start refused, cross-origin POST refused).

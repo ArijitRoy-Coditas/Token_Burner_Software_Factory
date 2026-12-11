@@ -259,8 +259,16 @@ def http_request(ctx: Any, args: dict[str, Any]) -> str:
         kwargs["headers"] = {"Content-Type": str(args.get("content_type") or "application/json")}
         shown_body = " raw " + raw[:300]
     elif "json" in args and args["json"] is not None:
-        kwargs["json"] = args["json"]
-        shown_body = " json " + json.dumps(args["json"])[:300]
+        body = args["json"]
+        if isinstance(body, str):  # a model often sends the object JSON-encoded (§23.32)
+            try:
+                decoded = json.loads(body)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, (dict, list)):
+                body = decoded
+        kwargs["json"] = body
+        shown_body = " json " + json.dumps(body)[:300]
     request = f"{method} {path}{shown_body}"
     try:
         with httpx.Client(base_url=session.base_url, timeout=session.request_timeout_s, trust_env=False,

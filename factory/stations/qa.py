@@ -13,7 +13,7 @@ otherwise). The verdicts become the ``qa`` row of the final gate.
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +26,9 @@ from factory.runstore import RunStore, atomic_write_json
 from factory.stations.agents import AgentOutcome, run_role
 from factory.tools.qa import QASession
 
+QA_KICKOFF = ("Begin now. You cannot read files: test the finished software as a user. First start the app "
+              "with start_app (or, for a library with no app, use call_function), then check each acceptance "
+              "criterion, and call finish with your verdicts.")
 REQUIRED_TYPES = ("api", "logic")
 CHECKED_TYPES = ("api", "logic", "ui")
 FILES_MAX = 60
@@ -52,6 +55,14 @@ def latest_qa_report(store: RunStore) -> Path | None:
 
 def _norm(text: str) -> str:
     return _NOISE.sub("", text).lower()
+
+
+_BROKEN = re.compile(r"^(?:failed:|no response|no result|timed out|HTTP 5\d\d\b)", re.IGNORECASE)
+
+
+def broken(evidence: QAEvidence) -> bool:
+    """The action shows a crash, not behaviour: no response, a 5xx, a timeout, a failed start."""
+    return bool(_BROKEN.match(evidence.output.strip()))
 
 
 def grounded(observed: str, cited: Sequence[QAEvidence]) -> list[str]:
@@ -88,30 +99,31 @@ def validate_qa_output(output: QAOutput, required: Sequence[str], known: Sequenc
         if cited and not any(e.criterion == r.id for e in cited):
             errors.append(f"{r.id}: none of the cited actions was made for {r.id}; run a check with "
                           f"criterion {r.id} (expectation first) and cite it")
-        if not r.observed.strip():
-            errors.append(f"{r.id}: observed must be copied from the evidence output")
-        elif cited and (missing := grounded(r.observed, cited)):
-            errors.append(f"{r.id}: observed {', '.join(repr(m) for m in missing)} does not appear in the output of "
-                          f"{', '.join(e.id for e in cited)}; copy it exactly from the evidence, e.g. 'HTTP 400'")
+        own = [e for e in cited if e.criterion == r.id]
+        if r.verdict == "pass" and own and all(broken(e) for e in own):
+            errors.append(f"{r.id}: a pass needs evidence that shows the required behaviour, but every action you "
+                          f"cite for {r.id} shows an error ({', '.join(e.id for e in own)}); re-check it or mark it fail")
     absent = [ac for ac in required if ac not in seen]
     if absent:
         errors.append("give a verdict for every api and logic criterion; missing: " + ", ".join(absent))
     return errors
 
 
-def qa_row(report: QAReport, required: Sequence[str]) -> GateCheck:
+def qa_row(report: QAReport, required: Sequence[str], waived: Iterable[str] = ()) -> GateCheck:
     """The final-gate ``qa`` row: passes only when every required criterion passed
-    and no criterion failed (a not_testable ui criterion does not fail it)."""
+    and no criterion failed (a not_testable ui criterion does not fail it).
+    ``waived`` criteria were ruled "not a bug" (§11.9) and never fail it."""
+    waived = set(waived)
     if report.status != "done":
         return GateCheck(name="qa", passed=False, output_tail=f"QA did not finish: {report.note or report.status}")
     by_id = {e.id: e for e in report.evidence}
     verdicts = {r.id: r for r in report.results}
     lines: list[str] = []
     for ac in required:
-        if ac not in verdicts:
+        if ac not in verdicts and ac not in waived:
             lines.append(f"{ac} NOT CHECKED")
     for r in report.results:
-        if r.verdict == "pass" or (r.verdict == "not_testable" and r.id not in required):
+        if r.verdict == "pass" or r.id in waived or (r.verdict == "not_testable" and r.id not in required):
             continue
         lines.append(_issue_line(r, by_id))
     passing = sum(r.verdict == "pass" for r in report.results)
@@ -129,7 +141,8 @@ def _issue_line(r: QAVerdict, by_id: Mapping[str, QAEvidence]) -> str:
 
 def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir: Path, env: Mapping[str, str],
            commands: Commands, acceptance: Acceptance, ticket_text: str, cycle: int,
-           git_env: Mapping[str, str], events: EventWriter | None = None) -> QARun:
+           git_env: Mapping[str, str], events: EventWriter | None = None, bugs_text: str = "none",
+           waived: frozenset[str] = frozenset()) -> QARun:
     """One QA pass on the merged tree in ``workdir``; writes ``qa/qa-<cycle>.json``."""
     criteria = [c for c in acceptance.criteria if c.type in CHECKED_TYPES]
     required = [c.id for c in criteria if c.type in REQUIRED_TYPES]
@@ -146,9 +159,9 @@ def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir
         outcome = run_role(
             client=client, store=store, config=config, role="qa", model=config.qa_model(), output_model=QAOutput,
             template_vars={"ticket": ticket_text, "acceptance": shown, "files": files or "(none)",
-                           "start_command": commands.start or "none"},
+                           "start_command": commands.start or "none", "bugs": bugs_text},
             workdir=workdir, write_base=None, env=env, transcript_ident=f"cycle-{cycle}",
-            max_steps=config.qa.max_steps, events=events, qa_session=session,
+            max_steps=config.qa.max_steps, events=events, qa_session=session, kickoff=QA_KICKOFF,
             extra_validate=lambda out: validate_qa_output(out, required, known, session.evidence),  # type: ignore[arg-type]
         )
     finally:
@@ -162,7 +175,7 @@ def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir
     path = qa_report_path(store, cycle)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, report)
-    row = qa_row(report, required)
+    row = qa_row(report, required, waived)
     if events is not None:
         events.emit("gate_result", station="qa", role="qa",
                     detail={"qa": True, "passed": row.passed, "passing": row.passing, "total": row.total})

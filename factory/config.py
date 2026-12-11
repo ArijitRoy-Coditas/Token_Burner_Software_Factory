@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from factory import secrets
 from factory.models import ROLES, Role
@@ -117,6 +117,15 @@ class QAConfig(_Section):
     # decide, as without QA), "advisory" (run and reported, never fail the run),
     # "off" (the Tester is not run).
     hidden_tests: Literal["gate", "advisory", "off"] = "advisory"
+    @field_validator("hidden_tests", mode="before")
+    @classmethod
+    def _yaml_off(cls, value: object) -> object:
+        """YAML 1.1 reads a bare ``off`` as ``false``; take it as "off"."""
+        return "off" if value is False else value
+
+    # Bug lifecycle (§11.9): a bug reopened more often than this is closed as
+    # "won't fix in this run" and never triaged again.
+    max_reopens: NonNegative = 2
 
 
 class RolesConfig(_Section):

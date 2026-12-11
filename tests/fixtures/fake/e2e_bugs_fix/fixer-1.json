@@ -1,0 +1,40 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T2",
+            "title": "Make subtract return a - b",
+            "kind": "fix",
+            "description": "BUG-1: subtract adds; change it to return a - b.",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test",
+            "parallel_safe": false
+          }
+        ],
+        "suspect_hidden_tests": [],
+        "triage": [
+          {
+            "bug": "BUG-1",
+            "decision": "accept",
+            "reason": "subtract adds",
+            "task": "T2"
+          }
+        ],
+        "notes": ""
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 30
+  }
+}

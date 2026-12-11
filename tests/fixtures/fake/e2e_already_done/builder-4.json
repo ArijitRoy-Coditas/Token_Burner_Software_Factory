@@ -1,0 +1,19 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "status": "done",
+        "summary": "Already implemented by T1; no change needed",
+        "files_changed": [],
+        "tests_added": [],
+        "checks_run": [],
+        "notes": ""
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 20
+  }
+}

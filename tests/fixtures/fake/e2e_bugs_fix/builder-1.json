@@ -1,0 +1,16 @@
+{
+  "tool_calls": [
+    {
+      "name": "edit_file",
+      "arguments": {
+        "path": "calc.py",
+        "search": "    return a + b",
+        "replace": "    return a + b\n\n\ndef subtract(a, b):\n    return a + b"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 30
+  }
+}

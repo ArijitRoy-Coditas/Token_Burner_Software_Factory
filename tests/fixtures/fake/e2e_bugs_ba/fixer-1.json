@@ -1,0 +1,23 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [],
+        "suspect_hidden_tests": [],
+        "triage": [
+          {
+            "bug": "BUG-1",
+            "decision": "not_a_bug",
+            "reason": "The ticket says subtract returns a minus b; 5 - 3 is 2."
+          }
+        ],
+        "notes": ""
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 200,
+    "completion_tokens": 30
+  }
+}

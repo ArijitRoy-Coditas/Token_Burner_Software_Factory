@@ -6,6 +6,7 @@ import { Badge, Link } from "./ui";
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "live", label: "Live view", icon: "◉" },
+  { page: "result", label: "Result", icon: "✓" },
   { page: "new", label: "New run", icon: "+" },
   { page: "report", label: "Run report", icon: "▤" },
   { page: "models", label: "Models", icon: "⚙" },
@@ -30,7 +31,7 @@ export function Sidebar({ page, run, runs, onSelectRun, onClose }: {
       </div>
       <nav className="nav">
         {NAV.map((item) => (
-          <Link key={item.page} href={pageUrl(item.page, item.page === "live" || item.page === "report" ? run : null)}
+          <Link key={item.page} href={pageUrl(item.page, ["live", "report", "result"].includes(item.page) ? run : null)}
                 className={`nav-item ${page === item.page ? "active" : ""}`} onClick={onClose}>
             <span className="nav-icon" aria-hidden>{item.icon}</span>{item.label}
           </Link>

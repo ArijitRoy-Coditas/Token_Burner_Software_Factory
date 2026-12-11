@@ -68,6 +68,8 @@ MINIMAL_OUTPUTS: dict[str, dict[str, Any]] = {
     "reviewer": {"verdict": "approve"},
     "fixer": {},
     "qa": {"results": []},
+    "ba": {"decision": "bug", "reason": "fake", "ticket_quote": ""},
+    "qa_review": {"agree": False, "reason": "fake"},
 }
 
 class FakeLLM:

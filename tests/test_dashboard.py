@@ -485,3 +485,21 @@ def test_task_detail_explains_a_task_that_changed_nothing(setup) -> None:
     assert tasks[1]["reason"] == f"skipped: depends on {t.id} (failed)"
     assert client.get("/api/task", params={"id": "T99"}).status_code == 404
     assert client.get("/api/task", params={"id": "../etc"}).status_code == 422
+
+
+def test_bugs_endpoint_serves_the_bug_book(setup) -> None:
+    """The Live view's Bugs board (§11.9)."""
+    from datetime import datetime, timezone
+
+    from factory.models import Bug, BugBook, BugEvent
+
+    _, client, store, _ = setup
+    assert client.get("/api/bugs").json() == {"bugs": []}
+    bug = Bug(id="BUG-1", criterion="AC-2", title="blank title", expected="HTTP 400", actual="HTTP 201",
+              status="fixed", task="T5",
+              history=[BugEvent(ts=datetime.now(timezone.utc), who="qa", action="filed", note="E3")])
+    (Path(store.run_dir) / "bugs.json").write_text(BugBook(bugs=[bug]).model_dump_json(), encoding="utf-8")
+    body = client.get("/api/bugs").json()
+    assert body["bugs"][0]["status"] == "fixed" and body["bugs"][0]["history"][0]["who"] == "qa"
+    (Path(store.run_dir) / "bugs.json").write_text("{broken", encoding="utf-8")
+    assert client.get("/api/bugs").json() == {"bugs": []}

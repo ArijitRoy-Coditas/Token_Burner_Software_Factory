@@ -1,0 +1,48 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {
+            "id": "T1",
+            "title": "Add subtract with tests",
+            "kind": "feature",
+            "description": "Add subtract(a, b) returning a - b with its tests",
+            "files_hint": [
+              "calc.py",
+              "test_subtract.py"
+            ],
+            "depends_on": [],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test_single:test_subtract.py",
+            "parallel_safe": false
+          },
+          {
+            "id": "T2",
+            "title": "Expose subtract",
+            "kind": "feature",
+            "description": "Make subtract usable from calc",
+            "files_hint": [
+              "calc.py"
+            ],
+            "depends_on": [
+              "T1"
+            ],
+            "covers": [
+              "AC-1"
+            ],
+            "check": "test_single:test_subtract.py",
+            "parallel_safe": false
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 20
+  }
+}

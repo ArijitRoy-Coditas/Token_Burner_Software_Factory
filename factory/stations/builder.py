@@ -63,11 +63,13 @@ def task_branch(run_id: str, task_id: str) -> str:
 
 
 FAIL_REASON_MAX_CHARS = 600
+SATISFIED_REASON = ("already done by earlier work: the Builder needed no change and the task's check "
+                    "passes on the current code")
 
 
 @dataclass
 class TaskResult:
-    status: str  # "approved" | "failed"
+    status: str  # "approved" | "satisfied" (no change needed, gate passed) | "failed"
     builder_runs: int
     branch: str | None = None
     commit: str | None = None  # last task-branch commit (the trail)
@@ -175,6 +177,13 @@ def open_task_worktree(repo: Path, worktree: Path, branch: str, env: Mapping[str
     run_git(repo, ["worktree", "add", "-q", "-b", branch, str(worktree), base], env)
     link_worktree_deps(repo, worktree)
     return worktree, base, False
+
+
+def has_factory_commits(worktree: Path, base: str, env: Mapping[str, str]) -> bool:
+    """Whether ``base`` holds commits this run made (not in the source repo's
+    ``origin/*`` refs): only then can an earlier task have done this one (§23.32)."""
+    proc = run_git(worktree, ["rev-list", "--count", base, "--not", "--remotes=origin"], env)
+    return proc.returncode == 0 and proc.stdout.strip().isdigit() and int(proc.stdout.strip()) > 0
 
 
 def close_task_worktree(repo: Path, worktree: Path, env: Mapping[str, str]) -> None:
@@ -318,6 +327,18 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
             feedback = f"You marked the task blocked: {output.notes}. If it is actually doable, make the change."
             continue
         if not _has_changes(worktree, base, git_env):
+            earlier_work = has_factory_commits(worktree, base, git_env)
+            if output.status == "done" and earlier_work:  # §23.32: an earlier task may have done this one
+                gate = _run_gate(ctx, task, worktree, base, build_env, requested_names, installed, commands)
+                atomic_write_json(ctx.store.task_gate_json(task.id, runs), gate)
+                if gate.passed:
+                    close_task_worktree(ctx.repo, worktree, git_env)
+                    return TaskResult("satisfied", runs, branch=branch, commit=None, gate=gate,
+                                      reason=SATISFIED_REASON)
+                feedback = ("You changed no files, but this task's check does not pass on the current code, "
+                            "so it is not done yet. Implement it by editing files, then finish.\n"
+                            + (gate.feedback_for_builder or ""))
+                continue
             feedback = "No changes were detected in the worktree. Implement the task by editing files, then finish."
             continue
 

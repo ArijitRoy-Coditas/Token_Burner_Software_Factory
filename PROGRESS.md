@@ -319,6 +319,18 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - SPEC §23.31: TaskState.reason (specific failure/skip reason); dashboard Tasks 'why' column and click-through task
   card (GET /api/task: plan, builder runs + gates, reviews, own diff stat, problems). Found in live Todo+QA run
   20261211-234650: T1 built everything, T2 changed nothing and failed (open: treat an already-satisfied task as done).
+- Bug lifecycle (SPEC §11.9, §23.32): bugs.json; QA files, developer (Fixer) triages accept/not_a_bug/needs_ba,
+  QA answers once, BA rules once (final), Builder fixes, QA retests (retest_passed/reopened, max_reopens → wont_fix);
+  'not a bug' waives the criterion; dashboard Bugs board. Also: QA observed no longer verbatim (crash evidence
+  rejected instead), JSON-string bodies decoded, plan check targets must exist before the task, already-done tasks
+  are satisfied. tests/test_bug_lifecycle.py (16), test_plan_test_targets.py (4).
+- Live Todo run 20261212-003323 (Super 120B, QA on, hidden tests off): DONE in one pass, 0 fix cycles, ~241K tokens;
+  QA 10/10 criteria with 32 recorded actions; T2 'already done by earlier work'. Independently verified: acceptance
+  script passes, 17/17 repo tests, stdlib only. Caveat: QA's AC-11 ('tests cover…') pass cites only a GET, since QA
+  cannot see tests; criteria about the test suite should be judged by the gate, not QA (open).
+- Result page (SPEC §23.34): dashboard #result shows branch/repo/PR, checkout+diff commands, changed files with a
+  code/diff viewer, Download .zip, Run app/Stop (delivered app from a preview worktree, QA start rules), proof
+  counts. RunState.pr_url. tests/test_result_page.py (7).
 - Left for later M6: uninstall of a rejected dependency, `in_review`/`changes_requested` states in state.json.
 
 ## Pending small items (do before or during M2)
