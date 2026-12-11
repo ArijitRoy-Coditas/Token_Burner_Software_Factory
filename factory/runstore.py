@@ -1,13 +1,15 @@
 """Run directory layout (SPEC §4), run_id format and atomic writes (§6.9)."""
 
+import fcntl
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -217,6 +219,7 @@ class RunStore:
     summary_md = _run_file("summary.md")
     report_json = _run_file("report.json")
     stop_file = _run_file("STOP")
+    lock_file = _run_file("run.lock")
     hidden_tests_dir = _run_file("hidden_tests")
     tasks_dir = _run_file("tasks")
     transcripts_dir = _run_file("transcripts")
@@ -263,3 +266,50 @@ class RunStore:
 
     def load_state(self) -> RunState:
         return read_model(self.state_json, RunState)
+
+
+# --- run lock -------------------------------------------------------------
+
+LOCK_WAIT_SECONDS = 1.0  # rides out a dashboard's liveness probe (it holds the lock for microseconds)
+
+
+class RunBusy(Exception):
+    """Another process is working on this run (it holds ``run.lock``)."""
+
+
+def lock_run(store: RunStore, wait: float = LOCK_WAIT_SECONDS) -> IO[str]:
+    """Take the run's exclusive lock (``flock`` on ``run.lock``) and return the open
+    file: keep it open while working on the run, close it to release. The OS
+    releases it when the process exits, so a killed run is never left locked.
+    Raises ``RunBusy`` if another process still holds it after ``wait`` seconds."""
+    handle = open(store.lock_file, "a+", encoding="utf-8")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                handle.close()
+                raise RunBusy(f"run {store.run_id} is already running in another process") from None
+            time.sleep(0.05)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    return handle
+
+
+def run_is_live(store: RunStore) -> bool:
+    """True while a process holds the run's lock (a ``factory run`` is working on it)."""
+    try:
+        handle = open(store.lock_file, encoding="utf-8")  # read-only probe: never creates or writes
+    except FileNotFoundError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return False

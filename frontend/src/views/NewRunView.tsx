@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, getJSON, postJSON } from "../api";
-import type { Launch } from "../types";
+import type { Launch, RepoCheck } from "../types";
 import { Card, ErrorText } from "../ui";
 
 export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }) {
@@ -11,8 +11,24 @@ export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [check, setCheck] = useState<RepoCheck | null>(null);
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
+
+  // Check the path as it is typed (400 ms after the last key): a missing or empty folder
+  // offers "Create new project here", ticked; anything else says what the path is.
+  useEffect(() => {
+    let current = true;
+    const timer = setTimeout(async () => {
+      let r: RepoCheck;
+      try { r = await getJSON<RepoCheck>("/api/repo-check?" + new URLSearchParams({ path: repo })); }
+      catch (e) { r = { state: "error", message: (e as Error).message }; }
+      if (!current) return; // a newer check is on its way
+      const creatable = r.state === "missing" || r.state === "empty";
+      setCheck(r); setCanCreate(creatable); setCreate(creatable);
+    }, 400);
+    return () => { current = false; clearTimeout(timer); };
+  }, [repo]);
 
   const waitForRun = async (launchId: string) => {
     while (alive.current) {
@@ -53,8 +69,12 @@ export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }
         <label className="field">
           <span>Repo path <em>local git repo; the factory works on its own clone</em></span>
           <input value={repo} placeholder="/home/me/code/target-repo"
-                 onChange={(e) => { setRepo(e.target.value); setCanCreate(false); setCreate(false); }} />
+                 onChange={(e) => setRepo(e.target.value)} />
         </label>
+        {check?.message && (
+          <div className={`small ${check.state === "git" ? "ok-text" : ["not_git", "not_dir", "error"].includes(check.state) ? "error-text" : "muted"}`}
+               aria-live="polite">{check.message}</div>
+        )}
         {canCreate && (
           <label className="check">
             <input type="checkbox" checked={create} onChange={(e) => setCreate(e.target.checked)} />

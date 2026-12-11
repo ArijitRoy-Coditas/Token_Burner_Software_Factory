@@ -1,5 +1,5 @@
 // Small shared building blocks for the views.
-import { useState, type MouseEvent, type ReactNode } from "react";
+import { useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { navigate } from "./router";
 import { tone } from "./format";
 
@@ -44,14 +44,41 @@ export const Empty = ({ children }: { children: ReactNode }) => <p className="em
 
 export const ErrorText = ({ text }: { text: string }) => (text ? <div className="error" role="alert">{text}</div> : null);
 
-export function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
+/** Copy text: the Clipboard API first, a selected hidden textarea where the browser denies it. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
     await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.readOnly = true;
+    area.style.cssText = "position:fixed;top:0;left:-9999px";
+    document.body.append(area);
+    area.select();
+    try { return document.execCommand("copy"); } finally { area.remove(); }
+  }
+}
+
+/** "copied 12 event(s)" for 3 s after a copy; `flash` shows another message. */
+export function useFlash(): [string, (msg: string) => void] {
+  const [msg, setMsg] = useState("");
+  const timer = useRef<number>(undefined);
+  const flash = (m: string) => {
+    setMsg(m);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setMsg(""), 3000);
   };
-  return <button className="btn btn-ghost btn-sm" onClick={copy}>{copied ? "Copied" : "Copy"}</button>;
+  return [msg, flash];
+}
+
+export function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState("");
+  const copy = async () => {
+    setCopied((await copyText(text)) ? "Copied" : "Copy failed");
+    setTimeout(() => setCopied(""), 1500);
+  };
+  return <button className="btn btn-ghost btn-sm" onClick={copy}>{copied || "Copy"}</button>;
 }
 
 /** An in-app link: same-tab clicks change the route without a page load. */

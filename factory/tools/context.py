@@ -17,6 +17,12 @@ from factory.models import Commands
 # to the model. Installed synchronously by the orchestrator (§10.5); a stub in tests.
 DependencyHandler = Callable[[str, str | None, str], str]
 
+# Called after every tool that may change files (write_file, edit_file,
+# request_dependency) with a short note such as "write_file app/models.py". The
+# builder station uses it to commit a checkpoint, so finished files are in git
+# even if the run is killed (§12, §23.16).
+AfterWrite = Callable[[str], None]
+
 
 @dataclass
 class ToolContext:
@@ -31,6 +37,7 @@ class ToolContext:
     diff_base: str | None = None  # git ref the task worktree branched from (§8.4 diff)
     dependency_handler: DependencyHandler | None = None
     events: "EventSink | None" = None  # logs tool_call / tool_denied
+    after_write: AfterWrite | None = None  # checkpoint hook (builder only)
 
     @property
     def workdir(self) -> Path:

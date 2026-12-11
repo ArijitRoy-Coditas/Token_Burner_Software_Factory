@@ -43,7 +43,7 @@ from factory.events import complete_lines
 from factory.gates.integrity import GitError, run_git, run_git_checked
 from factory.questions import QuestionError, answer_open_question, open_questions
 from factory.reporting.report import build_report, compare_runs, list_run_ids
-from factory.runstore import RunStore, is_valid_run_id
+from factory.runstore import RunStore, is_valid_run_id, run_is_live
 from factory.sandbox.env import scrubbed_env
 
 HOST = "127.0.0.1"  # never configurable (AC-16.3, AC-16.4)
@@ -60,6 +60,8 @@ npm --prefix frontend run build</pre>
 MAX_TICKET_BYTES = 100_000
 LOG_TAIL_CHARS = 4000
 EVENTS_PAGE = 500
+TRANSCRIPT_PAGE = 300
+_TRANSCRIPT_RE = re.compile(r"^(?P<role>[a-z_]+)-(?P<ident>[A-Za-z0-9][A-Za-z0-9_.-]*)-(?P<n>\d+)\.jsonl$")
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
 _SCREENSHOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(png|jpe?g|webp)$")
 _LAUNCH_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -133,6 +135,10 @@ class StopBody(BaseModel):
     run: str | None = None
 
 
+class ResumeBody(BaseModel):
+    run: str = Field(max_length=128)
+
+
 class TestModelBody(BaseModel):
     model: str = Field(max_length=64)
 
@@ -190,9 +196,11 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         return {"runs": rows, "default": _default_run(ctx)}
 
     @app.get("/api/state")
-    def state(run: str | None = None) -> Response:
+    def state(run: str | None = None) -> dict[str, Any]:
         store = _store(ctx, run)
-        return Response(store.state_json.read_text(encoding="utf-8"), media_type="application/json")
+        data = json.loads(store.state_json.read_text(encoding="utf-8"))
+        data["live"] = run_is_live(store)  # a `factory run` is working on it now (§23.14)
+        return data
 
     @app.get("/api/status")
     def status(run: str | None = None) -> PlainTextResponse:
@@ -213,6 +221,40 @@ def create_app(ctx: DashboardContext) -> FastAPI:
                 continue
         return {"events": parsed, "next": after + len(lines), "total": total}
 
+    @app.get("/api/transcripts")
+    def transcripts(run: str | None = None) -> list[dict[str, Any]]:
+        """The run's agent transcripts, oldest change first (§23.15)."""
+        store = _store(ctx, run)
+        rows = []
+        for path in Path(store.transcripts_dir).glob("*.jsonl"):
+            match = _TRANSCRIPT_RE.match(path.name)
+            if match is None or not path.is_file():
+                continue
+            stat = path.stat()
+            rows.append({"name": path.name, "role": match["role"], "ident": match["ident"], "n": int(match["n"]),
+                         "size": stat.st_size, "mtime": stat.st_mtime})
+        return sorted(rows, key=lambda r: (r["mtime"], r["name"]))
+
+    @app.get("/api/transcript")
+    def transcript(name: Annotated[str, Query(max_length=200)], run: str | None = None,
+                   after: Annotated[int, Query(ge=0)] = 0) -> dict[str, Any]:
+        """Records of one transcript from line ``after`` (already redacted when written)."""
+        store = _store(ctx, run)
+        if _TRANSCRIPT_RE.match(name) is None:
+            raise HTTPException(404, "no such transcript")
+        path = Path(store.transcripts_dir) / name
+        if not path.is_file():
+            raise HTTPException(404, "no such transcript")
+        lines, total = complete_lines(path, after)
+        lines = lines[:TRANSCRIPT_PAGE]
+        records = []
+        for line in lines:
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                records.append({"role": "unreadable", "content": line[:500]})
+        return {"records": records, "next": after + len(lines), "total": total}
+
     @app.get("/api/questions")
     def questions(run: str | None = None) -> list[dict[str, Any]]:
         store = _store(ctx, run)
@@ -232,6 +274,11 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         store = _store(ctx, body.run)
         Path(store.stop_file).write_text("stop\n", encoding="utf-8")
         return {"run_id": store.run_id, "stop": "requested"}
+
+    @app.post("/api/resume")
+    def resume(body: ResumeBody) -> dict[str, str]:
+        launch = resume_run(ctx, body.run)
+        return {"launch_id": launch.id}
 
     @app.get("/api/screenshots")
     def screenshots(run: str | None = None) -> list[str]:
@@ -479,6 +526,11 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         raise HTTPException(400, f"repo path {repo} is not a directory")
     elif not (repo / ".git").exists():
         raise HTTPException(400, f"repo path {repo} is not a git repository")
+    return repo, config_with_keys(ctx)
+
+
+def config_with_keys(ctx: DashboardContext) -> FactoryConfig:
+    """factory.yaml, with every API key it names set (env or secrets file). HTTP 400 otherwise."""
     try:
         config = load_config(ctx.config_path, check_env=False)
     except ConfigError as exc:
@@ -487,7 +539,7 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
     missing = missing_env_vars(config)
     if missing:
         raise HTTPException(400, _missing_keys_message(missing))
-    return repo, config
+    return config
 
 
 def init_new_project(ctx: DashboardContext, repo: Path) -> None:
@@ -520,17 +572,44 @@ def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
     repo, config = check_new_run(ctx, ticket_text, repo_path, create_project)
     if create_project:
         init_new_project(ctx, repo)
+    launch = _new_launch(ctx)
+    ticket = launch.dir / "ticket.md"
+    ticket.write_text(ticket_text if ticket_text.endswith("\n") else ticket_text + "\n", encoding="utf-8")
+    return _spawn(ctx, launch, run_argv(ctx, ticket, repo, launch.run_id_file), config)
+
+
+RESUMABLE_NOT = {"done": "is done", "failed": "failed; a failed run cannot be resumed, start a new run"}
+
+
+def resume_run(ctx: DashboardContext, run_id: str) -> Launch:
+    """Start ``factory run --resume`` for a stopped or killed run (§23.14). 409 while a
+    process still works on it or when it ended; 400 when a key is missing."""
+    store = _store(ctx, run_id)
+    if run_is_live(store):
+        raise HTTPException(409, f"run {store.run_id} is already running")
+    phase = store.load_state().phase
+    if phase in RESUMABLE_NOT:
+        raise HTTPException(409, f"run {store.run_id} {RESUMABLE_NOT[phase]}")
+    config = config_with_keys(ctx)
+    launch = _new_launch(ctx)
+    argv = [sys.executable, "-m", "factory.cli", "run", "--resume", store.run_id,
+            "--config", str(ctx.config_path), "--no-dashboard", "--run-id-file", str(launch.run_id_file)]
+    return _spawn(ctx, launch, argv, config)
+
+
+def _new_launch(ctx: DashboardContext) -> Launch:
     launch_id = uuid.uuid4().hex[:12]
     launch = Launch(launch_id, ctx.home / "launches" / launch_id)
     launch.dir.mkdir(parents=True, exist_ok=False)
-    ticket = launch.dir / "ticket.md"
-    ticket.write_text(ticket_text if ticket_text.endswith("\n") else ticket_text + "\n", encoding="utf-8")
-    argv = run_argv(ctx, ticket, repo, launch.run_id_file)
+    return launch
+
+
+def _spawn(ctx: DashboardContext, launch: Launch, argv: list[str], config: FactoryConfig) -> Launch:
     try:
         launch.process = ctx.launcher(argv, launch.log, ctx.cwd, secrets.child_env(config.required_env_vars()))
     except OSError as exc:
         raise HTTPException(500, f"could not start factory run: {exc}") from exc
-    ctx.launches[launch_id] = launch
+    ctx.launches[launch.id] = launch
     return launch
 
 

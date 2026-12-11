@@ -63,11 +63,15 @@ def exclude_linked_dirs(clone: Path) -> None:
 
 
 def install_dependencies(
-    clone: Path, commands: list[str], env: Mapping[str, str], timeout: float, max_lines: int = 200
+    clone: Path, commands: list[str], env: Mapping[str, str], timeout: float, max_lines: int = 200,
+    *, exclude: bool = True,
 ) -> InstallResult:
     """Run ``commands`` in order in ``clone``, stopping at the first failure.
-    A failed install does not stop the run: the baseline records what works."""
-    exclude_linked_dirs(clone)
+    A failed install does not stop the run: the baseline records what works.
+    ``exclude=False`` for a task worktree (its ``.git`` is a file; commit-before-gate
+    excludes the dependency dirs there, §11.1)."""
+    if exclude:
+        exclude_linked_dirs(clone)
     result = InstallResult()
     for command in commands:
         outcome = execute(command, Path(clone), env, timeout, max_lines)
