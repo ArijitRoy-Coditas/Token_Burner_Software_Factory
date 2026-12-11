@@ -1,7 +1,7 @@
 """`factory` command line (SPEC §19).
 
-`doctor` runs the FR-1 preflight checks (M1); the other commands are stubs
-until their milestones.
+`doctor` (M1), `run`/`answer`/`stop` (M4), `status`/`dashboard`/`report` (M7).
+`setup-repo` and `eval` are stubs until their milestones.
 """
 
 from pathlib import Path
@@ -46,6 +46,29 @@ def _load(config: Path):
         for error in exc.errors:
             console.print(f"  - {escape(error)}")
         raise typer.Exit(EXIT_CONFIG)
+
+
+def _load_no_env(config: Path):
+    """Config for commands that only read run files: secret env vars not required."""
+    try:
+        return load_config(config, check_env=False)
+    except ConfigError as exc:
+        console.print(f"[red]{escape(str(config))}: {len(exc.errors)} problem(s)[/red]")
+        for error in exc.errors:
+            console.print(f"  - {escape(error)}")
+        raise typer.Exit(EXIT_CONFIG)
+
+
+def _open_run(cfg, run_id: str):  # noqa: ANN001, ANN202 - FactoryConfig -> RunStore
+    from factory.runstore import RunStore
+
+    try:
+        store = RunStore.open(cfg.home_path(), run_id)
+        store.load_state()
+    except (ValueError, OSError):
+        console.print(f"[red]no run {escape(run_id)} under {escape(str(cfg.home_path()))}[/red]")
+        raise typer.Exit(EXIT_FAILURES)
+    return store
 
 
 @app.command()
@@ -99,6 +122,8 @@ def run(
     resume: Annotated[str | None, typer.Option(help="Continue the run with this id.")] = None,
     no_dashboard: Annotated[bool, typer.Option("--no-dashboard")] = False,
     skip_doctor: Annotated[bool, typer.Option("--skip-doctor")] = False,
+    run_id_file: Annotated[Path | None, typer.Option("--run-id-file", hidden=True,
+                           help="Write the run id here once it exists (dashboard New run).")] = None,
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Full run (--ticket FILE --repo PATH), or --resume RUN_ID."""
@@ -114,8 +139,39 @@ def run(
                 raise typer.Exit(EXIT_CONFIG)
             orch = Orchestrator.start(cfg, client, ticket_path=ticket, repo_source=repo, skip_doctor=skip_doctor)
         console.print(f"run id: [bold]{orch.store.run_id}[/bold]")
-        outcome = orch.run()
+        if run_id_file is not None:
+            from factory.runstore import atomic_write_text
+
+            atomic_write_text(run_id_file, orch.store.run_id + "\n")
+        if not no_dashboard:
+            _start_dashboard(config, cfg, orch.store.run_id)
+        reporter = _status_reporter(orch, cfg)
+        reporter.start()
+        try:
+            outcome = orch.run()
+        finally:
+            reporter.stop()  # one last report: the done/failed/stopped state
     _report_run(orch, outcome)
+
+
+def _status_reporter(orch, cfg):  # noqa: ANN001, ANN202 - Orchestrator, FactoryConfig -> StatusReporter
+    from factory.reporting.status import StatusReporter
+
+    def echo(text: str) -> None:
+        console.print(text, markup=False, highlight=False)
+
+    return StatusReporter(orch.store, cfg.status.every_seconds, events=orch.events, echo=echo)
+
+
+def _start_dashboard(config: Path, cfg, run_id: str) -> None:  # noqa: ANN001 - FactoryConfig
+    from factory.dashboard.app import DEFAULT_PORT, HOST, context_for, serve_in_background
+
+    ctx = context_for(config, cfg.home_path(), default_run=run_id)
+    if serve_in_background(ctx) is None:
+        console.print(f"[yellow]dashboard: port {DEFAULT_PORT} is busy; open the running one or "
+                      f"`factory dashboard --run {run_id}` on another --port.[/yellow]")
+    else:
+        console.print(f"dashboard: http://{HOST}:{DEFAULT_PORT}/?run={run_id}")
 
 
 def _report_run(orch: "object", outcome: str) -> None:
@@ -147,13 +203,16 @@ def answer(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Answer an open question."""
-    from factory.questions import record_operator_answer
-    from factory.runstore import RunStore
+    from factory.questions import QuestionError, answer_open_question
 
-    cfg = _load(config)
-    store = RunStore.open(cfg.home_path(), run_id)
-    record_operator_answer(store, qid, text)
-    console.print(f"[green]recorded answer to {escape(qid)}[/green]")
+    cfg = _load_no_env(config)
+    store = _open_run(cfg, run_id)
+    try:
+        recorded = answer_open_question(store, qid, text)
+    except QuestionError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(EXIT_FAILURES)
+    console.print(f"[green]recorded answer to {escape(qid)}: {escape(recorded)}[/green]")
 
 
 @app.command()
@@ -162,22 +221,30 @@ def stop(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Graceful stop: the orchestrator finishes the current job and stops."""
-    from factory.runstore import RunStore
-
-    cfg = _load(config)
-    store = RunStore.open(cfg.home_path(), run_id)
+    cfg = _load_no_env(config)
+    store = _open_run(cfg, run_id)
     Path(store.stop_file).write_text("stop\n", encoding="utf-8")
     console.print(f"[yellow]STOP written for {escape(run_id)}; it will stop after the current job.[/yellow]")
 
 
 @app.command()
 def dashboard(
-    run_id: Annotated[str, typer.Option("--run", help="Run id.")],
+    run_id: Annotated[str | None, typer.Option("--run", help="Run id (default: the newest run).")] = None,
     port: Annotated[int, typer.Option()] = 8765,
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
-    """Control screen (binds to 127.0.0.1)."""
-    _not_implemented("dashboard")
+    """Control screen (binds to 127.0.0.1). Shows runs and starts new ones."""
+    from factory.dashboard.app import HOST, context_for, port_free, serve
+
+    cfg = _load_no_env(config)
+    if run_id is not None:
+        _open_run(cfg, run_id)
+    if not port_free(port):
+        console.print(f"[red]port {port} on {HOST} is busy (another dashboard?). Use --port.[/red]")
+        raise typer.Exit(EXIT_FAILURES)
+    suffix = f"/?run={run_id}" if run_id else "/"
+    console.print(f"dashboard: http://{HOST}:{port}{suffix}  (Ctrl+C to quit)")
+    serve(context_for(config, cfg.home_path(), default_run=run_id, port=port))
 
 
 @app.command("eval")
@@ -196,7 +263,32 @@ def status(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Print the latest status report."""
-    _not_implemented("status")
+    from factory.reporting.status import render_status
+
+    cfg = _load_no_env(config)
+    store = _open_run(cfg, run_id)
+    path = Path(store.status_md)
+    if path.exists():
+        console.print(path.read_text(encoding="utf-8"), end="", markup=False, highlight=False)
+    else:
+        console.print(render_status(store.load_state()), markup=False, highlight=False)
+
+
+@app.command()
+def report(
+    run_id: Annotated[str, typer.Argument()],
+    compare: Annotated[list[str] | None, typer.Option("--compare", help="Another run id to compare (repeatable).")] = None,
+    config: ConfigOption = DEFAULT_CONFIG,
+) -> None:
+    """Run report (timeline, tokens, loops, totals); also writes runs/<id>/report.json."""
+    from factory.reporting.report import compare_runs, render_text, write_report
+
+    cfg = _load_no_env(config)
+    store = _open_run(cfg, run_id)
+    result = write_report(store)
+    rows = compare_runs(cfg.home_path(), [run_id, *[c for c in compare or [] if c != run_id]]) if compare else None
+    console.print(render_text(result, rows), end="", markup=False, highlight=False, soft_wrap=True)
+    console.print(f"written: {escape(str(store.report_json))}", highlight=False)
 
 
 if __name__ == "__main__":

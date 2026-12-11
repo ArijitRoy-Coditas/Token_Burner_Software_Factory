@@ -177,6 +177,18 @@ class FactoryConfig(_Section):
         """factory_home, resolved relative to the working directory."""
         return ((cwd or Path.cwd()) / self.home).resolve()
 
+    def required_env_vars(self) -> list[str]:
+        """Secret env var names a run with this config needs (non-fake providers of
+        used models; the GitHub run token if enabled). Names only, never values."""
+        names: list[str] = []
+        for model in self.used_models():
+            provider = self.providers[self.models[model].provider]
+            if provider.type != "fake" and provider.api_key_env and provider.api_key_env not in names:
+                names.append(provider.api_key_env)
+        if self.github.enabled and self.github.run_token_env:
+            names.append(self.github.run_token_env)
+        return names
+
     def env_var_names(self) -> list[str]:
         """Every configured ``*_env`` name (for redaction)."""
         names = [p.api_key_env for p in self.providers.values() if p.api_key_env]
@@ -192,18 +204,25 @@ class ConfigError(Exception):
         self.errors = errors
 
 
-def load_config(path: Path, *, require_setup_token: bool = False) -> FactoryConfig:
-    """Read, validate and return the config. Raises ConfigError with all problems."""
+def load_config(path: Path, *, require_setup_token: bool = False, check_env: bool = True) -> FactoryConfig:
+    """Read, validate and return the config. Raises ConfigError with all problems.
+    ``check_env=False`` skips the secret env var checks (the dashboard can show runs
+    without keys; it checks them with ``missing_env_vars`` before starting a run)."""
     raw = _read_yaml(Path(path))
-    config, errors = validate_config(raw, require_setup_token=require_setup_token)
+    config, errors = validate_config(raw, require_setup_token=require_setup_token, check_env=check_env)
     if config is None:
         raise ConfigError(errors)
     secrets.register_names(config.env_var_names())
     return config
 
 
+def missing_env_vars(config: FactoryConfig) -> list[str]:
+    """Required env var names that are not set in this process (``secrets.is_set``)."""
+    return [name for name in config.required_env_vars() if not secrets.is_set(name)]
+
+
 def validate_config(
-    raw: Any, *, require_setup_token: bool = False
+    raw: Any, *, require_setup_token: bool = False, check_env: bool = True
 ) -> tuple[FactoryConfig | None, list[str]]:
     """Return (config, []) if valid, else (None, every error found)."""
     if not isinstance(raw, dict):
@@ -215,7 +234,8 @@ def validate_config(
     except ValidationError as exc:
         errors += [_format_error(e) for e in exc.errors()]
     errors += _check_references(raw)
-    errors += _check_env(raw, require_setup_token)
+    if check_env:
+        errors += _check_env(raw, require_setup_token)
     return (config if not errors else None), errors
 
 

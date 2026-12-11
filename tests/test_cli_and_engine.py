@@ -14,7 +14,7 @@ runner = CliRunner()
 def test_help_lists_all_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("doctor", "setup-repo", "run", "answer", "stop", "dashboard", "eval", "status"):
+    for command in ("doctor", "setup-repo", "run", "answer", "stop", "dashboard", "eval", "status", "report"):
         assert command in result.output
 
 
@@ -29,7 +29,7 @@ def test_doctor_reports_config_errors_with_exit_2(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize(
     "args",
     [["answer", "r", "Q1", "B"], ["stop", "r"], ["status", "r"], ["dashboard", "--run", "r"],
-     ["doctor"], ["run"], ["eval"]],
+     ["report", "r"], ["doctor"], ["run"], ["eval"]],
 )
 def test_commands_accept_config_option(args: list[str], tmp_path: Path) -> None:
     result = runner.invoke(app, [*args, "--config", str(tmp_path / "factory.yaml")])
@@ -38,7 +38,7 @@ def test_commands_accept_config_option(args: list[str], tmp_path: Path) -> None:
 
 
 def test_stub_commands_say_not_implemented() -> None:
-    result = runner.invoke(app, ["status", "20261212-143005-pricing-a3f9"])
+    result = runner.invoke(app, ["eval"])
     assert result.exit_code == 1
     assert "not implemented" in result.output
 

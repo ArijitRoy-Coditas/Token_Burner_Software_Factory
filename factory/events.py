@@ -59,10 +59,30 @@ class EventWriter:
                 f.flush()
 
 
-def read_events(path: Path) -> list[Event]:
-    """Parse every line of an events.jsonl file."""
+def read_events(path: Path, *, tolerant: bool = False) -> list[Event]:
+    """Parse every line of an events.jsonl file. ``tolerant`` skips lines that do
+    not parse (a reader racing the writer can see a half-written last line)."""
     path = Path(path)
     if not path.exists():
         return []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    return [Event.model_validate_json(line) for line in lines if line.strip()]
+    events: list[Event] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            events.append(Event.model_validate_json(line))
+        except ValueError:
+            if not tolerant:
+                raise
+    return events
+
+
+def complete_lines(path: Path, after: int = 0) -> tuple[list[str], int]:
+    """Lines ``after`` onward (0-based count of lines already seen) that end in a
+    newline, and the new count. A half-written last line is left for the next read."""
+    path = Path(path)
+    if not path.exists():
+        return [], after
+    text = path.read_text(encoding="utf-8")
+    lines = text.split("\n")[:-1]  # the piece after the last newline is incomplete
+    return lines[after:], max(after, len(lines))

@@ -187,6 +187,9 @@ stuck on: <reason or "nothing">
 - AC-16.1 A local web page (`factory dashboard`) shows: current station, task list with status, tests, commits, tokens, cost, elapsed time, the latest status report, the last 50 events, screenshots, and open questions with an answer box.
 - AC-16.2 A Stop (graceful) button; resuming is a CLI command shown on the page for copying. No button edits code.
 - AC-16.3 Refreshes at least every 5 seconds. Binds to 127.0.0.1 by default.
+- AC-16.4 A "New run" form on the control screen: a textarea for the ticket text, a repo path field and a Start button. It writes `ticket.md` and starts `factory run` as a background process with the same config; the page then follows that run. Only on 127.0.0.1. Before starting it checks that every API key env var the config needs is set in the dashboard's environment and refuses with a clear message if not (e.g. "FACTORY_GROQ_KEY is not set in the terminal that started the dashboard"). If the repo path does not exist or is an empty folder, the form offers "Create new project here": the folder is created, `git init` run and one empty initial commit made, then the run starts. A folder that already has files in it is never initialised.
+- AC-16.5 A "Run report" page per run, computed from `events.jsonl` and `state.json`: a short "Where did it go" summary at the top (the 3 slowest stations, the 3 most token-heavy roles, any task with more than 2 builder runs); a timeline of stations with start, end and duration; tokens in/out and model calls per station and per role; loop counts (builder runs and review rounds per task, final-gate cycles, CI cycles, retries, fallbacks, tool denials); totals for tokens, cost and wall time; and a list of runs to compare side by side.
+- AC-16.6 The same report as `factory report <run_id>` in the CLI (plain text) and as `runs/<run_id>/report.json`.
 
 ### FR-17 GitHub integration — Should (Must if the organisers use GitHub)
 

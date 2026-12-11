@@ -48,7 +48,7 @@ software-factory/
   README.md  REQUIREMENTS.md  SPEC.md  ROLE_PROMPTS.md  BUILD_PLAN.md  CLAUDE.md  RUNBOOK.md
   factory/
     __init__.py
-    cli.py                    # typer app: doctor, setup-repo, run, answer, stop, dashboard, eval
+    cli.py                    # typer app: doctor, setup-repo, run, answer, stop, status, dashboard, report, eval
     config.py                 # load + validate factory.yaml
     secrets.py                # the only reader of secret values (§10.3)
     models.py                 # pydantic models for every file contract (§6)
@@ -91,11 +91,12 @@ software-factory/
       base.py  local.py  github.py   (§13)
     reporting/
       status.py               # 3-minute status report (§14)
+      report.py               # run report / report.json (§6.14)
       summary.py              # summary.md
       pr_body.py              # PR description template
     dashboard/
       app.py                  # FastAPI (§15)
-      static/index.html
+      static/index.html  static/report.html
     eval/
       harness.py              # factory eval (§18)
   prompts/                    # one file per role, see ROLE_PROMPTS.md
@@ -118,6 +119,7 @@ software-factory/
 ```
 <factory_home>/                      # config `home`, default ./.factory (relative to the working directory)
   sandbox_home/                      # HOME of every subprocess (§10.3)
+  launches/<launch_id>/              # dashboard New run (§15): ticket.md, run_id, launch.log of the child `factory run`
   caches/                            # package caches shared by all runs and worktrees (npm, pnpm, yarn, pip, uv, poetry, go, gradle, maven; §10.3)
   workspace/<run_id>/
     repo/                            # the factory's OWN clone of --repo (git clone --local); branch factory/<run_id> (the "run branch"). The source repo is never modified.
@@ -145,6 +147,7 @@ software-factory/
     state.json
     events.jsonl
     status.md  status.log
+    report.json                      # run report (§6.14), written at the end of a run and by `factory report`
     questions.jsonl  answers.jsonl
     decisions.md
     summary.md
@@ -507,6 +510,33 @@ One JSON object per line:
 `decisions.md`: append-only list, each entry `- [HH:MM] <station/task>: <decision> — because <reason>`.
 
 `summary.md` sections: Outcome · What was built (per AC: pass/fail) · Tests (baseline → final, hidden pass rate) · Commits and PR link · Tokens, cost, minutes (per role) · Decisions and assumptions · Open issues.
+
+### 6.14 `report.json` (run report)
+
+Computed by code from `events.jsonl` and `state.json` only (`reporting/report.py`, models `RunReport`, `CompareRow` in `models.py`):
+
+```json
+{
+  "run_id": "…", "team": "agent-grid", "phase": "done",
+  "started_at": "…", "ended_at": "…", "generated_at": "…",
+  "where": {"slowest_stations": [{"station": "building", "duration_s": 300}],
+            "heaviest_roles": [{"role": "builder", "tokens": 16500}],
+            "long_tasks": [{"id": "T2", "title": "…", "status": "merged", "builder_runs": 4, "review_rounds": 1}]},
+  "stations": [{"station": "mapping", "start": "…", "end": "…", "duration_s": 100,
+                "model_calls": 1, "tokens_in": 1000, "tokens_out": 100, "cost_usd": 0}],
+  "roles": [{"role": "builder", "model_calls": 5, "tokens_in": 15000, "tokens_out": 1500, "cost_usd": 0.05,
+             "retries": 0, "fallbacks": 1, "tool_calls": 12, "tool_denials": 1}],
+  "loops": {"tasks": [{"id": "T1", "title": "…", "status": "merged", "builder_runs": 1, "review_rounds": 0}],
+            "final_gate_cycles": 0, "ci_fix_cycles": 0, "retries": 1, "fallbacks": 1, "tool_denials": 1, "questions": 0},
+  "totals": {"tokens_in": 18500, "tokens_out": 1850, "cost_usd": 0.05, "model_calls": 8, "wall_s": 510, "active_s": 510,
+             "commits": 2, "tests_baseline": 1, "tests_passing": 3, "tests_total": 3, "hidden_passing": 0, "hidden_total": 0}
+}
+```
+
+- **Stations** are the phases. A `phase_change` with `detail.to` opens one (the run starts in `preflight` at `state.started_at`); a STOP event (`detail.reason: "STOP requested"`) closes the open stretch; a resume event (`detail.reason: "resumed"`, written by `Orchestrator.resume`) closes a stretch a kill left open at the last event before it and opens a new one. `duration_s` is therefore time worked, without stopped or killed gaps; `end` is null while the station is running. Terminal phases are not stations. `status_report` events are not work.
+- A `model_call` counts toward the station open when it was written and toward its `role`. Builder runs, review rounds and cycles come from state; retries, fallbacks, tool calls/denials and questions are counted events. Totals use `state.tokens`/`state.cost_usd`; `wall_s` runs from `started_at` to the last event (or now while running).
+- `where` is the tuning summary: the 3 stations with the longest `duration_s`, the 3 roles with the most tokens (in + out), and every task with more than 2 builder runs.
+- Written atomically by the orchestrator at every end of a run (done, failed, stopped) and by `factory report`; the dashboard computes it on the fly and never writes it. A half-written last line of `events.jsonl` is skipped.
 
 ---
 
@@ -896,11 +926,11 @@ PR body template (`reporting/pr_body.py`): title `factory: <ticket title>`; sect
 
 ## 14. Status reporter (FR-15)
 
-A background thread started by `run`. Every `status.every_seconds`:
+A background thread started by `run` (`reporting/status.StatusReporter`). It reports once at start, then every `status.every_seconds`, and once more when the run ends (so `status.md` shows the done/failed/stopped state):
 
-1. Load `state.json`.
-2. Render the template from AC-15.1 using local time `HH:MM`. `task: <n> of <total>` is `min(merged + 1, total)` while building and `<total> of <total>` when no task is left; the title is the current task's, or the phase name (e.g. `final gate`, `done`) when idle. `tests:` always shows the full suite (baseline tests plus tests added by builders) so the number never jumps; hidden-test results are shown on the dashboard and in `summary.md`. `cost:` two decimals. `stuck on:` is `state.stuck_on` or `nothing`.
-3. Write `status.md`, append to `status.log` with a `---` separator, print to console, emit `status_report` event, and if enabled, post as a GitHub issue comment.
+1. Load `state.json` (read only; the orchestrator stays the only state writer).
+2. Render the template from AC-15.1 using local time `HH:MM`. `task: <n> of <total>` is `min(merged + 1, total)` while building and `<total> of <total>` when no task is left; the title is the current task's, or the phase name (e.g. `final gate`, `done`) when idle. `tests:` always shows the full suite (baseline tests plus tests added by builders) so the number never jumps; hidden-test results are shown on the dashboard and in `summary.md`. `cost:` two decimals. `station:` is `state.station`, or the phase name when it is null. `stuck on:` is `state.stuck_on` or `nothing`.
+3. Write `status.md`, append to `status.log` (entries separated by a `---` line), print to console, emit a `status_report` event (`detail.text` = the report), and if enabled, post as a GitHub issue comment (M10). A status error never stops the run.
 
 `stuck_on` is set by the orchestrator when: a model is unavailable, a question is open, a task is on its last builder run, or a budget is above 80%.
 
@@ -908,27 +938,42 @@ A background thread started by `run`. Every `status.every_seconds`:
 
 ## 15. Control screen (FR-16)
 
-`factory dashboard --run <run_id> [--port 8765]` (also auto-started by `run` unless `--no-dashboard`).
+`factory dashboard [--run <run_id>] [--port 8765]` (also auto-started by `run` on a background thread unless `--no-dashboard`; if the port is busy the run warns and continues). Without `--run` it shows the newest run, so the first run can be started from the page. FastAPI app in `dashboard/app.py`, pages `static/index.html` (live) and `static/report.html` (run report).
+
+Every run-scoped endpoint takes an optional `?run=<run_id>` (body field `run` for POSTs); the default is the dashboard's `--run`, else the newest run. A run id that is invalid or has no `state.json` is a 404.
 
 | Endpoint | Returns |
 | --- | --- |
 | `GET /api/state` | `state.json` |
 | `GET /api/status` | `status.md` text |
-| `GET /api/events?after=<line>` | new event lines |
+| `GET /api/events?after=<line>` | `{events, next, total}`: complete event lines after line `after` (at most 500); a half-written last line waits for the next poll |
 | `GET /api/questions` | open questions |
-| `POST /api/answer` `{id, answer}` | appends to `answers.jsonl` |
+| `POST /api/answer` `{id, answer}` | appends to `answers.jsonl` (only for an open question; an answer naming an option, case-insensitively, is stored as that option) |
 | `POST /api/stop` | writes `runs/<id>/STOP`; orchestrator finishes the current job and stops |
-| `GET /screenshots/<file>` | static files from the run dir |
+| `GET /api/screenshots` | file names in `screenshots/` |
+| `GET /screenshots/<file>` | one image from the run's `screenshots/` dir (name pattern checked, no other directory) |
+| `GET /api/runs` | every run (id, phase, started/updated) newest first, plus the default run |
+| `GET /api/report?compare=<id,id>` | `{report, compare}`: the §6.14 report and, when `compare` is given, one `CompareRow` per run (this run first) |
+| `POST /api/runs` `{ticket_text, repo_path, create_project}` | New run (below); returns `{launch_id}` |
+| `GET /api/launch/<launch_id>` | `{status: starting|started|exited, run_id, returncode, log_tail}` |
 
-The page shows: a station strip (highlight current), task table (id, title, status, builder runs, review rounds), tester status, counters (tests, hidden, commits, tokens, cost, elapsed), latest status block, live event log (last 50, colour by type), question cards with answer box, screenshot thumbnails. Polls every 3 s. Resume is a CLI action (`factory run --resume <id>`), shown as a copyable command on the page.
+The live page shows: a station strip (highlight current), task table (id, title, status, builder runs, review rounds), tester status, counters (tests, hidden, commits, tokens, cost, elapsed), latest status block, live event log (last 50, colour by type), question cards with option buttons and an answer box, screenshot thumbnails, a run picker, a link to the run report and the New run form. Polls every 3 s. Resume is a CLI action (`factory run --resume <id>`), shown as a copyable command on the page. All model- or ticket-derived text is inserted as text, never HTML.
+
+**New run (AC-16.4).** The form posts the ticket text (≤ 100 KB) and a repo path (absolute, or relative to the dashboard's working directory). Checks, in order, before anything is written: ticket non-empty; repo path is a git repository — or, if it does not exist or is an empty folder, the response offers "Create new project here" (`detail.can_create`), and with `create_project: true` it is accepted; `create_project` on a folder with any entry (even hidden) is refused; the config re-reads cleanly; every API key env var the config needs (`FactoryConfig.required_env_vars`: non-fake providers of used models, the GitHub run token if enabled) is set in the dashboard's environment (`secrets.is_set`), else 400 "`<NAME>` is not set in the terminal that started the dashboard". Then, for a new project, the folder is created (re-checked empty first), `git init -b main` and one empty `Initial commit` are made with hooks disabled. The ticket goes to `<home>/launches/<launch_id>/ticket.md` and the dashboard starts `python -m factory.cli run --ticket … --repo … --config <same file> --no-dashboard --run-id-file <home>/launches/<launch_id>/run_id` (argument list, no shell, own session, output to `launch.log`, working directory = the dashboard's, environment inherited). The page polls `/api/launch/<id>` and follows the run once `run_id` exists, or shows the end of `launch.log` if the process exits first. Intake copies the ticket into `runs/<run_id>/ticket.md` as for any run.
+
+**Run report (AC-16.5).** `/report?run=<id>` renders §6.14: "Where did it go" first, then totals, the station timeline (with bars), the role table, loops, and a checklist of runs to compare side by side.
+
+**127.0.0.1 only.** The server always binds `127.0.0.1` (not configurable). Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding); every POST must also come from a loopback client, carry a matching `Origin` when one is sent, and have `Content-Type: application/json` (a cross-site form cannot answer, stop or start a run). Otherwise 403. The dashboard reads run files only; its writes are `answers.jsonl`, `STOP` and `<home>/launches/` (plus the new project folder when asked).
 
 ---
 
 ## 16. Asking a human (FR-12)
 
-- `questions.ask(station, question, options, default)` appends to `questions.jsonl` and blocks only the asking job (others continue). The orchestrator reflects open questions into `state.open_questions` (it is the only state writer).
-- It polls `answers.jsonl` every 5 s until answered or the deadline passes; then records the answer (or default with `by: timeout`) and appends to `decisions.md`.
-- Escalation (orchestrator, not an agent) asks only when: (a) all fallback models fail — options "keep waiting" (default: retry every 2 minutes for up to 15 minutes) and "stop now" (graceful stop, resumable later); (b) the analyst returns a `blocking_question` — its own options and default.
+- `questions.ask(station, question, options, default)` appends to `questions.jsonl`, emits a `question` event and blocks only the asking job (others continue). The orchestrator reflects open questions into `state.open_questions` (it is the only state writer).
+- It polls `answers.jsonl` every 5 s until answered or the deadline passes; then records the answer (or default with `by: timeout`), emits an `answer` event and appends to `decisions.md`.
+- At most `limits.max_questions` questions per run (AC-12.1): past the cap the default is used at once without asking (`decisions.md` line and a `decision` event, answer `by: limit`; nothing is written to `questions.jsonl`).
+- Operator answers (`factory answer`, dashboard) are accepted only for an open question; an answer that names an option (case-insensitive) is stored as that option, any other text as typed.
+- Escalation (orchestrator, not an agent) asks only when: (a) all fallback models fail — `ModelUnavailable` propagates out of the engine (it does not count as a failed builder run or fail the station); options "keep waiting" (default: ping every used model every 2 minutes for up to 15 minutes; when one answers, the interrupted phase restarts with any in-progress task reset to `pending` as on resume; after 15 minutes the run ends `failed` with a summary) and "stop now" (graceful stop, resumable later); (b) the analyst returns a `blocking_question` — its own options and default.
 
 ---
 
@@ -982,11 +1027,13 @@ Write at least 4 practice tickets: one API feature, one UI page that must work o
 | `factory setup-repo <url>` | Fork (if configured) and clone into `<home>/sources/` (no branch; each run creates its own) |
 | `factory run --ticket FILE --repo PATH [--no-dashboard] [--skip-doctor]` | Full run. `--repo` is required (a local path; with GitHub, the path setup-repo printed). The factory clones it; the source is never modified. |
 | `factory run --resume RUN_ID` | Continue a run; needs no other flags |
+| `factory run … --run-id-file FILE` | (hidden; used by the dashboard New run) write the run id to FILE as soon as it exists |
 | `factory answer <run_id> <qid> "<text>"` | Answer a question |
 | `factory stop <run_id>` | Graceful stop |
-| `factory dashboard --run <run_id>` | Control screen |
+| `factory dashboard [--run <run_id>] [--port N]` | Control screen (127.0.0.1); without `--run` it shows the newest run |
 | `factory eval [...]` | Practice evaluation |
-| `factory status <run_id>` | Print latest status report |
+| `factory status <run_id>` | Print latest status report (rendered from state if no report was written yet) |
+| `factory report <run_id> [--compare RUN_ID ...]` | Print the run report (§6.14) as plain text and write `runs/<run_id>/report.json` |
 
 Exit codes: 0 success (final gate passed), 1 finished with failures, 2 config or doctor error, 3 stopped by operator.
 
@@ -1025,6 +1072,8 @@ Required pytest suites (they make the safety claims real):
 - `test_resume.py`: kill after builder step; resume completes without redoing finished stations.
 - `test_e2e_fake.py`: full run on a tiny fixture repo with FakeLLM in under 2 minutes (NFR-9).
 - `test_status.py`: exact status format, including idle and done states.
+- `test_report.py`: run report timeline (stop/kill gaps), per-station and per-role tokens, loops, "where did it go", compare, `factory report`.
+- `test_dashboard.py`: every endpoint, loopback/Host/Origin/JSON rules, New run (argv, missing API key, input checks, create-new-project only for a missing or empty folder).
 - `test_tokens.py`: no secret value (API key, GitHub token) appears in `events.jsonl`, transcripts, `state.json`, `summary.md`, PR body or any subprocess environment; config validation never reads values.
 - `test_gate_commit.py`: the task gate sees untracked new files and deleted test files (commit-before-gate).
 - `test_standards.py`: pack activation by dependency, import and ticket keyword; each check kind passes and fails on fixture diffs; warn vs block severity.
@@ -1222,3 +1271,18 @@ Choices made in M4 (thin end-to-end slice: stations, orchestrator, budgets, VCS,
   - *Generated files never committed (§10.3, §11.1).* The scrubbed env always sets `PYTHONDONTWRITEBYTECODE=1`: a gate's `.pyc` left in a task worktree is trusted by Python on a whole-second source mtime + size check, so a same-size edit made within a second of the previous gate was tested as stale bytecode (seen with FakeLLM), and the `.pyc` was committed by the next run's `git add -A`. Commit-before-gate also adds `__pycache__/`, `.pytest_cache/`, `*.pyc`, `node_modules` and `.venv` (with `.factory/`) to the clone's `info/exclude` (shared by all worktrees; untracked files only, so a repo that tracks one keeps tracking it). `node_modules`/`.venv` carry no trailing slash because a `dir/` pattern does not match the symlinks of §10.5. Test: `test_gate_commit.py::test_commit_leaves_out_generated_files_without_a_gitignore`.
   - *Budgets survive resume (§10.6).* `Budget` is seeded from `state.tokens`, so tokens spent before a kill count against `run_max_tokens`. `build_task(prior_runs=…)` continues from the task's stored `builder_runs`: `task_max_builder_runs` counts every run across resumes, and `run-<n>/` files and builder transcripts continue numbering instead of being overwritten. A task killed after its last allowed builder run (before its gate) becomes `failed` on resume — conservative by design.
 - **Tests (§21).** `test_e2e_fake.py` runs the whole pipeline on a tiny real **pytest** repo with the `fake` provider (scenario `e2e`, fixtures in `tests/fixtures/fake/e2e/`) in ~2 s — real gates, worktrees and squash merge, no network or model API. `test_resume.py` stops the run the moment it reaches `building`, then resumes to `done` and asserts the finished stations were not re-run (by counting `model_call` events per role). `test_m4_units.py` covers budgets, questions (operator answer and timeout-to-default), LocalVCS, `write_summary` and the branch/excerpt helpers. Review additions: `test_resume.py` also kills the run right after a builder step (resume keeps `builder_runs` and run tokens, never exceeds `task_max_builder_runs`, run numbering continues) and right after the merge commit (resume does not merge twice); `test_e2e_flows.py` (FakeLLM scenarios `e2e_retry`, `e2e_skip`, `e2e_multi`, `e2e_danger`) covers gate failure → builder retry with the feedback in its prompt, a task exhausting its runs → `failed` with its dependent `skipped` while an independent task merges, two tasks → exactly one commit each, and a dangerous `commands.json` → `failed` with a summary; `test_integrate.py` covers merge idempotency, half-done squash cleanup, source-history exclusion, disabled hooks and `GitError` on a failed commit; `test_dependencies.py` covers the `request_dependency` attack cases.
+
+### 23.7 M7 implementation notes
+
+Choices made in M7 (status reporter, control screen, run report, questions/escalation) beyond the text above. The three additions requested for M7 (New run form, Run report page, `factory report` + `report.json`) are written into §6.14, §15, §19 and REQUIREMENTS AC-16.4–16.6.
+
+- **`factory dashboard --run` is optional** (§15, §19). SPEC had `--run` required; without it the page shows the newest run (or only the New run form when there are none), so the first run can be started from the page. Every run-scoped endpoint takes `?run=`, so one dashboard serves any run.
+- **New run plumbing.** The run id exists only once `Orchestrator.start` reserves it, so the dashboard passes a hidden `factory run --run-id-file FILE` and polls `/api/launch/<id>`; the ticket lives in `<home>/launches/<launch_id>/` (new runtime dir, §4) until intake copies it. The child gets `--no-dashboard` (the dashboard is already up) and the dashboard's working directory, so a relative `home:` resolves to the same factory_home.
+- **API keys checked before launch.** `load_config(check_env=False)` lets the dashboard (and `status`/`report`/`answer`/`stop`, which only read run files) start without keys; before a New run, `missing_env_vars(config)` (via `FactoryConfig.required_env_vars` and `secrets.is_set` — names only, never values) refuses with "`<NAME>` is not set in the terminal that started the dashboard". The child inherits the dashboard's environment, which is the same way a CLI run gets the keys; no secret is passed on the command line.
+- **"Create new project here"** (requested mid-milestone). Offered only when the repo path does not exist or is an empty folder (no entries at all, hidden included; a symlink never qualifies). Every other check (ticket, config, keys) runs first, so a refused request creates nothing; the folder is re-checked empty right before `mkdir` + `git init -b main` + `git commit --allow-empty -m "Initial commit"` (factory identity, `core.hooksPath=/dev/null`, `--no-verify`, scrubbed env). A folder with files in it is never initialised, even if it is not a git repo. Whether the Mapper/baseline cope with a repo that has no files yet is untested with a real model.
+- **Loopback-only, enforced per request.** Beyond binding 127.0.0.1: a loopback `Host` header on every request (DNS rebinding could otherwise read run files), and for POSTs a loopback client, a matching `Origin` if present and a JSON content type. This matters because New run executes the target repo's install/build/test commands.
+- **Run report attribution.** Stations are phases (`mapping` covers mapper + baseline); model calls are attributed by timestamp to the open station, because `model_call.station` holds the role. `Orchestrator.resume` now writes a `phase_change` event `{phase, reason: "resumed"}` so the report can drop killed/stopped gaps; older runs without it fall back to reopening a station at the first event after a STOP. `report.json` is written at done, failed and stop (a report error is an `error` event, never a run failure). `events.read_events(tolerant=True)` and `events.complete_lines` skip a half-written last line.
+- **Escalation (§16 a).** `NativeEngine` re-raises `ModelUnavailable` instead of returning an `error` result, so an outage neither burns a builder run nor fails a station; `Orchestrator.run` catches it, asks the escalation question, and on "keep waiting" pings `config.used_models()` every 2 minutes for up to 15 minutes. `sleep`, `now` and `models_back` are injectable attributes for tests. Known gap: the tokens of the agent job that was cut off by the outage are not added to `state.tokens` (the engine's partial totals are lost with the exception); its transcript number is reused by the retry.
+- **Question cap and events.** `ask(..., events=, max_questions=)` emits `question`/`answer` events and enforces `limits.max_questions` (the M4 review gap). Over the cap the default is used with `by: limit` in memory only (`AnswerRecord.by` is unchanged: nothing is written to `answers.jsonl`). `factory answer` now refuses an unknown or already-answered question (exit 1) instead of appending a dangling answer.
+- **Status thread.** Reports immediately at start and once more at the end in addition to every `every_seconds`; `station:` falls back to the phase name when `state.station` is null (e.g. `done`). GitHub issue comments wait for M10 (no issue number exists yet).
+- **Tests.** `test_report.py`, `test_dashboard.py`, `test_status.py` (incl. a CLI `run` with FakeLLM checking `status.md`, `--run-id-file` and that `report.json` station/role token sums equal `state.tokens`), `test_questions.py`, `test_escalation.py` (keep waiting → recovers with the task's `builder_runs` untouched; stop now → stopped, then resumes to done; no model for 15 minutes → failed with summary; question cap 0 → default without asking). No real server or child process is started in tests (FastAPI `TestClient`, injected launcher).

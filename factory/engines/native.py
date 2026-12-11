@@ -112,8 +112,10 @@ class NativeEngine:
                     return self._result(job, "error", None, steps, state, start,
                                         "context too large for the provider and nothing to trim")
                 continue
-            except ModelUnavailable as exc:
-                return self._result(job, "error", None, steps, state, start, str(exc))
+            except ModelUnavailable:
+                # every model failed: not this job's fault. The orchestrator escalates
+                # (§16 a) instead of counting a failed builder run or failing the station.
+                raise
             steps += 1
             self._account(state, resp)
             state.messages.append(resp.message)

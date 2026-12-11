@@ -46,6 +46,26 @@
     (budgets, questions, LocalVCS, summary, helpers). All 565 pass (`uv run pytest`), no network / no model APIs.
   - Fresh-eyes review fixed B1–B5 and added the B6 tests (see "M4 fresh-eyes review" below); 629 pass.
 
+- M7 status reporter, control screen, run report, questions — NOT yet committed/tagged
+  - Built in the requested order: run report → `factory report` → dashboard + New run → status reporter → questions/escalation.
+  - reporting/report.py (§6.14): station timeline from phase_change events (stop/kill gaps excluded via the new
+    `resumed` event), tokens/calls per station and role, loop counts, totals, "Where did it go" (3 slowest stations,
+    3 most token-heavy roles, tasks with >2 builder runs), compare rows. `report.json` written at done/failed/stop
+    and by `factory report <id> [--compare id ...]`.
+  - dashboard/ (§15): FastAPI + index.html (live, 3 s poll, Stop, copyable resume, question cards, screenshots,
+    run picker, New run form) + report.html. Binds 127.0.0.1; loopback Host on every request; POSTs need a loopback
+    client, matching Origin, JSON. New run checks API key env vars first ("FACTORY_GROQ_KEY is not set in the
+    terminal that started the dashboard"), offers "Create new project here" only for a missing/empty folder
+    (git init + empty initial commit; never a folder with files), starts `factory run --run-id-file …` detached.
+  - reporting/status.py (§14): exact AC-15.1 format; thread reports at start, every `status.every_seconds`, and at end.
+  - questions.py + orchestrator (§16): question/answer events, `max_questions` cap, answers only to open questions
+    (option names normalised), escalation when all models fail (keep waiting: ping every 2 min ≤ 15 min; stop now:
+    resumable stop). NativeEngine now re-raises `ModelUnavailable`.
+  - CLI: `status`, `report`, `dashboard [--run]` (now optional), `run` starts status thread + background dashboard.
+  - SPEC §4, §6.14, §14, §15, §16, §19, §21, §23.7 and REQUIREMENTS AC-16.4–16.6 updated.
+  - Tests: test_report, test_dashboard, test_status, test_questions, test_escalation. 629 → 696 passed
+    (`uv run pytest -q -o addopts=""`), no network / no model APIs / no real server.
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in
@@ -140,10 +160,20 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 - M4 is done (see above). All its wiring points were used: baseline station calls `record_baseline`, the Mapper
   station calls `write_test_commands`, the build loop builds a `GateContext` per builder run and calls
   `run_task_gate`, and `validate_commands` is now called when the Mapper assembles commands.json.
-- Then order: M7, M5, M12, M6, M8 (see BUILD_PLAN.md "Order and schedule").
+- M7 done (see above). Next in order: M5, M12, M6, M8 (see BUILD_PLAN.md "Order and schedule").
 - M4 leaves clean seams for later milestones: the Reviewer slots between gate-pass and `approved` (M6); the Tester
   track + final gate + Fixer sit after `building` (M5); `shipping`/`ci_wait` + `GitHubVCS` are M10; `standards_check`
   on `GateContext` is still `None` until M12.
+
+## For the human to check (M7)
+- BUILD_PLAN M7 "Check it yourself": compare a status report character by character with the slides format
+  (tests in `test_status.py` pin the AC-15.1 text from REQUIREMENTS.md — check that matches the slides too).
+- Start `factory dashboard`, use New run on a practice repo, and watch the page follow the run; answer a question
+  from the page. Try the missing-key message by starting the dashboard in a terminal without the keys loaded.
+- "Create new project here" on an empty folder: the run will start on a repo with only an empty commit. Whether the
+  Mapper/baseline handle a repo with no files is untested with a real model.
+- Decisions worth a glance (SPEC §23.7): `dashboard --run` is optional; an outage's partial agent tokens are not
+  counted; stations in the report are phases (`mapping` includes the baseline).
 
 ## For the human to check (M4)
 - BUILD_PLAN M4 "Check it yourself": open a `runs/<id>/` from a real run and read files in station order

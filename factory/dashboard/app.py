@@ -1,0 +1,439 @@
+"""Control screen (SPEC §15, FR-16).
+
+A FastAPI app with two static pages (``index.html``: live run; ``report.html``:
+run report and comparison). It only **reads** run files; the only writes are the
+ones §15 allows: ``answers.jsonl`` (answer), ``STOP`` (stop) and, for the New run
+form, ``<home>/launches/<launch_id>/`` (the ticket and the child's log) before it
+starts ``factory run`` as a background process with the same config.
+
+Always bound to 127.0.0.1. Every request must carry a loopback ``Host``
+(``127.0.0.1:<port>`` or ``localhost:<port>``) so a DNS-rebinding page cannot
+read it; every POST also needs a loopback client, a matching ``Origin`` when one
+is sent, and a JSON body, so a cross-site form cannot start a run, answer or stop.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from pydantic import BaseModel, Field
+
+from factory.config import ConfigError, load_config, missing_env_vars
+from factory.events import complete_lines
+from factory.gates.integrity import GitError, run_git_checked
+from factory.questions import QuestionError, answer_open_question, open_questions
+from factory.reporting.report import build_report, compare_runs, list_run_ids
+from factory.runstore import RunStore, is_valid_run_id
+from factory.sandbox.env import scrubbed_env
+
+HOST = "127.0.0.1"  # never configurable (AC-16.3, AC-16.4)
+DEFAULT_PORT = 8765
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_TICKET_BYTES = 100_000
+LOG_TAIL_CHARS = 4000
+EVENTS_PAGE = 500
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+_SCREENSHOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(png|jpe?g|webp)$")
+_LAUNCH_RE = re.compile(r"^[0-9a-f]{12}$")
+
+Launcher = Callable[[list[str], Path, Path], Any]  # (argv, log_path, cwd) -> Popen-like
+
+
+def spawn_detached(argv: list[str], log_path: Path, cwd: Path) -> subprocess.Popen:
+    """Start ``factory run`` in its own session (it outlives the dashboard). No
+    shell; it inherits this process's environment, which is how a CLI run gets
+    the provider keys too."""
+    with open(log_path, "ab") as log:
+        return subprocess.Popen(
+            argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            cwd=cwd, start_new_session=True,
+        )
+
+
+@dataclass
+class Launch:
+    id: str
+    dir: Path
+    process: Any = None
+
+    @property
+    def run_id_file(self) -> Path:
+        return self.dir / "run_id"
+
+    @property
+    def log(self) -> Path:
+        return self.dir / "launch.log"
+
+
+@dataclass
+class DashboardContext:
+    home: Path  # resolved factory_home
+    config_path: Path  # absolute path of the factory.yaml the dashboard was started with
+    cwd: Path  # working directory for child runs (config `home` is relative to it)
+    default_run: str | None = None
+    port: int = DEFAULT_PORT
+    launcher: Launcher = spawn_detached
+    launches: dict[str, Launch] = field(default_factory=dict)
+
+    @property
+    def allowed_hosts(self) -> set[str]:
+        return {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+
+    @property
+    def allowed_origins(self) -> set[str]:
+        return {f"http://{h}" for h in self.allowed_hosts}
+
+
+class AnswerBody(BaseModel):
+    id: str
+    answer: str
+    run: str | None = None
+
+
+class StopBody(BaseModel):
+    run: str | None = None
+
+
+class NewRunBody(BaseModel):
+    ticket_text: Annotated[str, Field(max_length=4 * MAX_TICKET_BYTES)]  # hard cap; the byte check gives the message
+    repo_path: Annotated[str, Field(max_length=4096)]
+    create_project: bool = False  # "Create new project here": only for a missing or empty folder
+
+
+def create_app(ctx: DashboardContext) -> FastAPI:
+    app = FastAPI(title="factory control screen", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def loopback_only(request: Request, call_next):  # noqa: ANN001, ANN202
+        problem = _request_problem(ctx, request)
+        if problem:
+            return JSONResponse({"detail": problem}, status_code=403)
+        return await call_next(request)
+
+    # --- pages ---------------------------------------------------------
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+    @app.get("/report")
+    def report_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "report.html", media_type="text/html")
+
+    # --- §15 endpoints -------------------------------------------------
+
+    @app.get("/api/runs")
+    def runs() -> dict[str, Any]:
+        rows = []
+        for run_id in list_run_ids(ctx.home):
+            try:
+                state = RunStore(ctx.home, run_id).load_state()
+            except (OSError, ValueError):
+                continue
+            rows.append({"run_id": run_id, "phase": state.phase,
+                         "started_at": state.started_at.isoformat(),
+                         "updated_at": state.updated_at.isoformat()})
+        return {"runs": rows, "default": _default_run(ctx)}
+
+    @app.get("/api/state")
+    def state(run: str | None = None) -> Response:
+        store = _store(ctx, run)
+        return Response(store.state_json.read_text(encoding="utf-8"), media_type="application/json")
+
+    @app.get("/api/status")
+    def status(run: str | None = None) -> PlainTextResponse:
+        store = _store(ctx, run)
+        path = Path(store.status_md)
+        return PlainTextResponse(path.read_text(encoding="utf-8") if path.exists() else "")
+
+    @app.get("/api/events")
+    def events(run: str | None = None, after: Annotated[int, Query(ge=0)] = 0) -> dict[str, Any]:
+        store = _store(ctx, run)
+        lines, total = complete_lines(store.events_jsonl, after)
+        lines = lines[:EVENTS_PAGE]
+        parsed = []
+        for line in lines:
+            try:
+                parsed.append(json.loads(line))
+            except ValueError:
+                continue
+        return {"events": parsed, "next": after + len(lines), "total": total}
+
+    @app.get("/api/questions")
+    def questions(run: str | None = None) -> list[dict[str, Any]]:
+        store = _store(ctx, run)
+        return [q.model_dump(mode="json") for q in open_questions(store)]
+
+    @app.post("/api/answer")
+    def answer(body: AnswerBody) -> dict[str, str]:
+        store = _store(ctx, body.run)
+        try:
+            recorded = answer_open_question(store, body.id, body.answer)
+        except QuestionError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"id": body.id, "answer": recorded}
+
+    @app.post("/api/stop")
+    def stop(body: StopBody) -> dict[str, str]:
+        store = _store(ctx, body.run)
+        Path(store.stop_file).write_text("stop\n", encoding="utf-8")
+        return {"run_id": store.run_id, "stop": "requested"}
+
+    @app.get("/api/screenshots")
+    def screenshots(run: str | None = None) -> list[str]:
+        store = _store(ctx, run)
+        folder = Path(store.screenshots_dir)
+        if not folder.is_dir():
+            return []
+        return sorted(p.name for p in folder.iterdir() if p.is_file() and _SCREENSHOT_RE.match(p.name))
+
+    @app.get("/screenshots/{name}")
+    def screenshot(name: str, run: str | None = None) -> FileResponse:
+        store = _store(ctx, run)
+        if not _SCREENSHOT_RE.match(name):
+            raise HTTPException(404, "no such screenshot")
+        folder = Path(store.screenshots_dir).resolve()
+        path = (folder / name).resolve()
+        if path.parent != folder or not path.is_file():
+            raise HTTPException(404, "no such screenshot")
+        return FileResponse(path)
+
+    # --- run report (AC-16.5) ------------------------------------------
+
+    @app.get("/api/report")
+    def report(run: str | None = None, compare: str = "") -> dict[str, Any]:
+        store = _store(ctx, run)
+        result = build_report(store)
+        ids = [r for r in compare.split(",") if r] if compare else []
+        rows = compare_runs(ctx.home, [store.run_id, *[i for i in ids if i != store.run_id]])
+        return {"report": result.model_dump(mode="json"),
+                "compare": [r.model_dump(mode="json") for r in rows] if ids else []}
+
+    # --- New run (AC-16.4) ---------------------------------------------
+
+    @app.post("/api/runs")
+    def new_run(body: NewRunBody) -> dict[str, str]:
+        launch = start_run(ctx, body.ticket_text, body.repo_path, create_project=body.create_project)
+        return {"launch_id": launch.id}
+
+    @app.get("/api/launch/{launch_id}")
+    def launch_status(launch_id: str) -> dict[str, Any]:
+        launch = ctx.launches.get(launch_id) if _LAUNCH_RE.match(launch_id) else None
+        if launch is None:
+            raise HTTPException(404, "no such launch")
+        return describe_launch(launch)
+
+    return app
+
+
+# --- request checks ---------------------------------------------------------
+
+
+def _request_problem(ctx: DashboardContext, request: Request) -> str | None:
+    host = request.headers.get("host", "")
+    if host not in ctx.allowed_hosts:
+        return "the control screen only answers on 127.0.0.1"
+    if request.method in ("GET", "HEAD"):
+        return None
+    client = request.client.host if request.client else ""
+    if client not in LOOPBACK_CLIENTS:
+        return "requests must come from this machine"
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in ctx.allowed_origins:
+        return "cross-site requests are refused"
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        return "send JSON (Content-Type: application/json)"
+    return None
+
+
+def _default_run(ctx: DashboardContext) -> str | None:
+    if ctx.default_run:
+        return ctx.default_run
+    ids = list_run_ids(ctx.home)
+    return ids[0] if ids else None
+
+
+def _store(ctx: DashboardContext, run: str | None) -> RunStore:
+    run_id = run or _default_run(ctx)
+    if not run_id or not is_valid_run_id(run_id):
+        raise HTTPException(404, "no such run")
+    store = RunStore(ctx.home, run_id)
+    if not Path(store.state_json).is_file():
+        raise HTTPException(404, "no such run")
+    return store
+
+
+# --- New run ------------------------------------------------------------------
+
+
+def _missing_keys_message(names: list[str]) -> str:
+    verb = "is" if len(names) == 1 else "are"
+    return (f"{', '.join(names)} {verb} not set in the terminal that started the dashboard. "
+            "Load your keys there (set -a; source ~/.config/factory/secrets.env; set +a) "
+            "and restart the dashboard.")
+
+
+def _can_create(repo: Path) -> bool:
+    """A new project may be created only where nothing exists yet: a missing path
+    or an empty directory. A folder with any entry (even hidden) never qualifies."""
+    if not repo.exists() and not repo.is_symlink():
+        return True
+    return repo.is_dir() and not repo.is_symlink() and not any(repo.iterdir())
+
+
+def _offer_create(message: str) -> HTTPException:
+    return HTTPException(400, {"message": message, "can_create": True})
+
+
+def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
+                  create_project: bool = False) -> Path:
+    """Validate a New run request; returns the resolved repo path. Raises HTTPException(400).
+    Creates nothing: a new project is made by ``init_new_project`` after every check passed."""
+    if not ticket_text.strip():
+        raise HTTPException(400, "the ticket is empty")
+    if len(ticket_text.encode("utf-8")) > MAX_TICKET_BYTES:
+        raise HTTPException(400, f"the ticket is larger than {MAX_TICKET_BYTES} bytes")
+    if not repo_path.strip():
+        raise HTTPException(400, "the repo path is empty")
+    repo = Path(repo_path.strip()).expanduser()
+    if not repo.is_absolute():
+        repo = ctx.cwd / repo
+    repo = repo.resolve()
+    if _can_create(repo):
+        if not create_project:
+            what = "does not exist" if not repo.exists() else "is an empty folder"
+            raise _offer_create(f"repo path {repo} {what}. Tick \"Create new project here\" to start "
+                                "a new git project there.")
+    elif create_project:
+        raise HTTPException(400, f"repo path {repo} already has files in it; a new project is only "
+                                 "created in a missing or empty folder")
+    elif not repo.is_dir():
+        raise HTTPException(400, f"repo path {repo} is not a directory")
+    elif not (repo / ".git").exists():
+        raise HTTPException(400, f"repo path {repo} is not a git repository")
+    try:
+        config = load_config(ctx.config_path, check_env=False)
+    except ConfigError as exc:
+        raise HTTPException(400, f"{ctx.config_path}: " + "; ".join(exc.errors)) from exc
+    missing = missing_env_vars(config)
+    if missing:
+        raise HTTPException(400, _missing_keys_message(missing))
+    return repo
+
+
+def init_new_project(ctx: DashboardContext, repo: Path) -> None:
+    """Create the folder, ``git init`` and one empty initial commit. Re-checks that
+    the folder is missing or empty right before touching it."""
+    if not _can_create(repo):
+        raise HTTPException(400, f"repo path {repo} already has files in it; not creating a project")
+    repo.mkdir(parents=True, exist_ok=True)
+    env = scrubbed_env(ctx.home / "sandbox_home")
+    try:
+        run_git_checked(repo, ["init", "-q", "-b", "main"], env)
+        run_git_checked(repo, ["-c", "user.name=factory", "-c", "user.email=factory@local",
+                               "commit", "-q", "--allow-empty", "--no-verify", "-m", "Initial commit"], env)
+    except (GitError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(500, f"could not create a git project at {repo}: {exc}") from exc
+
+
+def run_argv(ctx: DashboardContext, ticket: Path, repo: Path, run_id_file: Path) -> list[str]:
+    """``factory run`` with the dashboard's own config; no dashboard of its own."""
+    return [
+        sys.executable, "-m", "factory.cli", "run",
+        "--ticket", str(ticket), "--repo", str(repo),
+        "--config", str(ctx.config_path), "--no-dashboard",
+        "--run-id-file", str(run_id_file),
+    ]
+
+
+def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
+              create_project: bool = False) -> Launch:
+    repo = check_new_run(ctx, ticket_text, repo_path, create_project)
+    if create_project:
+        init_new_project(ctx, repo)
+    launch_id = uuid.uuid4().hex[:12]
+    launch = Launch(launch_id, ctx.home / "launches" / launch_id)
+    launch.dir.mkdir(parents=True, exist_ok=False)
+    ticket = launch.dir / "ticket.md"
+    ticket.write_text(ticket_text if ticket_text.endswith("\n") else ticket_text + "\n", encoding="utf-8")
+    argv = run_argv(ctx, ticket, repo, launch.run_id_file)
+    try:
+        launch.process = ctx.launcher(argv, launch.log, ctx.cwd)
+    except OSError as exc:
+        raise HTTPException(500, f"could not start factory run: {exc}") from exc
+    ctx.launches[launch_id] = launch
+    return launch
+
+
+def describe_launch(launch: Launch) -> dict[str, Any]:
+    run_id = None
+    if launch.run_id_file.is_file():
+        text = launch.run_id_file.read_text(encoding="utf-8").strip()
+        run_id = text if is_valid_run_id(text) else None
+    code = launch.process.poll() if launch.process is not None else None
+    if run_id:
+        status = "started"
+    elif code is None:
+        status = "starting"
+    else:
+        status = "exited"
+    log_tail = ""
+    if status == "exited" and launch.log.is_file():
+        log_tail = launch.log.read_text(encoding="utf-8", errors="replace")[-LOG_TAIL_CHARS:]
+    return {"launch_id": launch.id, "status": status, "run_id": run_id,
+            "returncode": code, "log_tail": log_tail}
+
+
+# --- serving ------------------------------------------------------------------
+
+
+def port_free(port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((HOST, port))
+        except OSError:
+            return False
+    return True
+
+
+def make_server(ctx: DashboardContext):  # noqa: ANN201 - uvicorn.Server
+    import uvicorn
+
+    config = uvicorn.Config(create_app(ctx), host=HOST, port=ctx.port, log_level="warning")
+    return uvicorn.Server(config)
+
+
+def serve(ctx: DashboardContext) -> None:
+    """Blocking: ``factory dashboard``."""
+    make_server(ctx).run()
+
+
+def serve_in_background(ctx: DashboardContext):  # noqa: ANN201 - threading.Thread | None
+    """For ``factory run``: start the dashboard on a daemon thread. Returns None if
+    the port is taken (another dashboard is up); the run continues either way."""
+    import threading
+
+    if not port_free(ctx.port):
+        return None
+    server = make_server(ctx)
+    thread = threading.Thread(target=server.run, name="factory-dashboard", daemon=True)
+    thread.start()
+    return thread
+
+
+def context_for(config_path: Path, home: Path, default_run: str | None = None,
+                port: int = DEFAULT_PORT) -> DashboardContext:
+    return DashboardContext(home=home, config_path=Path(config_path).resolve(), cwd=Path(os.getcwd()),
+                            default_run=default_run, port=port)

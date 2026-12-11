@@ -15,6 +15,7 @@ exception inside a station ends the run as ``failed`` with a summary (§20).
 """
 
 import json
+import time
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from factory.config import FactoryConfig
 from factory.engines.base import AgentResult
 from factory.events import EventWriter
 from factory.gates.integrity import run_git
-from factory.llm.client import LLMClient
+from factory.llm.client import LLMClient, ModelUnavailable
 from factory.models import (
     Acceptance,
     Baseline,
@@ -36,7 +37,9 @@ from factory.models import (
     Task,
     TaskState,
 )
+from factory.questions import STOP_NOW, escalation_question
 from factory.questions import ask as ask_question
+from factory.reporting.report import write_report
 from factory.reporting.summary import append_decision, write_summary
 from factory.runstore import RunStore, read_model_or_none
 from factory.sandbox.env import scrubbed_env
@@ -52,6 +55,8 @@ from factory.stations.builder import BuildContext
 from factory.vcs.local import LocalVCS
 
 INPUTS_FILE = "inputs.json"
+MODEL_RETRY_SECONDS = 120  # §16 (a) "keep waiting": retry every 2 minutes …
+MODEL_WAIT_SECONDS = 15 * 60  # … for up to 15 minutes
 
 _PHASE_STATION = {
     "preflight": "preflight", "intake": "intake", "mapping": "mapper",
@@ -87,6 +92,10 @@ class Orchestrator:
         self.inputs = self._load_inputs()
         self.vcs = LocalVCS(store.run_id, store.repo_dir, self._git_env(), events=self.events)
         self._plan_tasks: dict[str, Task] = {}
+        # injectable for tests: the escalation wait (§16 a) and question polling
+        self.sleep = time.sleep
+        self.now = lambda: datetime.now(timezone.utc)
+        self.models_back = self._any_model_answers
 
     # --- construction helpers ----------------------------------------------
 
@@ -119,6 +128,9 @@ class Orchestrator:
         orch = cls(config, store, client)
         orch.skip_doctor = skip_doctor
         orch._resume_tasks()
+        # marks the restart so the run report leaves out the stopped/killed gap (§6.14)
+        orch.events.emit("phase_change", station=orch.state.station,
+                         detail={"phase": orch.state.phase, "reason": "resumed"})
         return orch
 
     def _load_inputs(self) -> _Inputs:
@@ -151,6 +163,10 @@ class Orchestrator:
                 return self._graceful_stop()
             try:
                 handlers[phase]()
+            except ModelUnavailable as exc:
+                outcome = self._escalate_models_down(exc)
+                if outcome is not None:
+                    return outcome
             except RunFailed as exc:
                 self._fail(str(exc))
                 return "failed"
@@ -342,6 +358,7 @@ class Orchestrator:
         self._advance("done")
         write_summary(self.store, self.state, self._acceptance(),
                       minutes=self.budget.minutes, pr_url=pr_url)
+        self._write_report()
 
     def _update_final_tests(self) -> None:
         from factory.gates.runner import RunEnv, run_tests
@@ -371,10 +388,56 @@ class Orchestrator:
             self._save()
 
         ask_question(self.store, "analyst", question,
-                     timeout_minutes=self.config.limits.question_timeout_minutes, on_asked=on_asked)
+                     timeout_minutes=self.config.limits.question_timeout_minutes, on_asked=on_asked,
+                     now=self.now, sleep=self.sleep, events=self.events,
+                     max_questions=self.config.limits.max_questions)
         self.state.open_questions = []
         self.state.stuck_on = None
         self._save()
+
+    # --- escalation: every model unavailable (§16 a) -----------------------
+
+    def _escalate_models_down(self, exc: ModelUnavailable) -> str | None:
+        """Ask "keep waiting" (default) / "stop now". Waiting pings the models every
+        2 minutes for up to 15; when one answers, the interrupted work restarts
+        (an in-progress task goes back to pending, as on resume). Returns a terminal
+        outcome, or None to carry on."""
+        self.events.emit("error", station=self.state.station,
+                         detail={"reason": "all models unavailable", "error": str(exc)[-1000:]})
+        self.state.stuck_on = "all models unavailable"
+        self._save()
+
+        def on_asked(qid: str) -> None:
+            self.state.open_questions = [qid]
+            self._save()
+
+        answer = ask_question(
+            self.store, "escalation", escalation_question(),
+            timeout_minutes=self.config.limits.question_timeout_minutes, now=self.now, sleep=self.sleep,
+            on_asked=on_asked, events=self.events, max_questions=self.config.limits.max_questions,
+        )
+        self.state.open_questions = []
+        if answer.answer.strip().lower() == STOP_NOW:
+            return self._graceful_stop()
+        self.state.stuck_on = "waiting for a model (retry every 2 minutes, up to 15 minutes)"
+        self._save()
+        waited = 0
+        while waited < MODEL_WAIT_SECONDS:
+            if self._stop_requested():
+                return self._graceful_stop()
+            self.sleep(MODEL_RETRY_SECONDS)
+            waited += MODEL_RETRY_SECONDS
+            if self.models_back():
+                append_decision(self.store, "escalation", "models are back; continuing",
+                                f"a model answered after {waited // 60} minute(s) of waiting")
+                self.state.stuck_on = None
+                self._resume_tasks()
+                return None
+        self._fail(f"all models unavailable for {MODEL_WAIT_SECONDS // 60} minutes")
+        return "failed"
+
+    def _any_model_answers(self) -> bool:
+        return any(self.client.ping(name).ok for name in self.config.used_models())
 
     # --- resume -------------------------------------------------------------
 
@@ -447,6 +510,7 @@ class Orchestrator:
         append_decision(self.store, "orchestrator", "run failed", reason)
         write_summary(self.store, self.state, self._acceptance_or_empty(),
                       minutes=self.budget.minutes, open_issues=[reason])
+        self._write_report()
 
     def _graceful_stop(self) -> str:
         """Finish gracefully on a STOP (§15). The working phase is left as-is so
@@ -454,7 +518,16 @@ class Orchestrator:
         self._save()
         self.events.emit("phase_change", station=self.state.station,
                          detail={"phase": self.state.phase, "reason": "STOP requested"})
+        self._write_report()
         return "stopped"
+
+    def _write_report(self) -> None:
+        """report.json (§6.14) at every end of a run. A report problem never fails the run."""
+        try:
+            write_report(self.store)
+        except Exception as exc:  # noqa: BLE001
+            self.events.emit("error", station=self.state.station,
+                             detail={"reason": f"report.json not written: {exc}"})
 
     def _stop_requested(self) -> bool:
         return Path(self.store.stop_file).exists()

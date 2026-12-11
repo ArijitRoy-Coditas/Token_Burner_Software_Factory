@@ -963,3 +963,121 @@ ROLE_OUTPUT_MODELS: dict[str, type[Contract]] = {
     "reviewer": ReviewOutput,
     "fixer": FixerOutput,
 }
+
+
+# --- §6.14 report.json (run report) ---------------------------------------
+
+
+class StationTiming(Contract):
+    """One station (phase) of the run. ``duration_s`` excludes time spent stopped."""
+
+    station: str
+    start: datetime
+    end: datetime | None = None  # None while the station is still running
+    duration_s: Annotated[float, Field(ge=0)] = 0.0
+    model_calls: Count = 0
+    tokens_in: Count = 0
+    tokens_out: Count = 0
+    cost_usd: Annotated[float, Field(ge=0)] = 0.0
+
+
+class RoleUsage(Contract):
+    role: str
+    model_calls: Count = 0
+    tokens_in: Count = 0
+    tokens_out: Count = 0
+    cost_usd: Annotated[float, Field(ge=0)] = 0.0
+    retries: Count = 0
+    fallbacks: Count = 0
+    tool_calls: Count = 0
+    tool_denials: Count = 0
+
+
+class TaskLoops(Contract):
+    id: str
+    title: str
+    status: str
+    builder_runs: Count = 0
+    review_rounds: Count = 0
+
+
+class LoopCounts(Contract):
+    tasks: list[TaskLoops] = []
+    final_gate_cycles: Count = 0
+    ci_fix_cycles: Count = 0
+    retries: Count = 0
+    fallbacks: Count = 0
+    tool_denials: Count = 0
+    questions: Count = 0
+
+
+class ReportTotals(Contract):
+    tokens_in: Count = 0
+    tokens_out: Count = 0
+    cost_usd: Annotated[float, Field(ge=0)] = 0.0
+    model_calls: Count = 0
+    wall_s: Annotated[float, Field(ge=0)] = 0.0
+    active_s: Annotated[float, Field(ge=0)] = 0.0
+    commits: Count = 0
+    tests_baseline: Count = 0
+    tests_passing: Count = 0
+    tests_total: Count = 0
+    hidden_passing: Count = 0
+    hidden_total: Count = 0
+
+
+class SlowStation(Contract):
+    station: str
+    duration_s: Annotated[float, Field(ge=0)]
+
+
+class HeavyRole(Contract):
+    role: str
+    tokens: Count
+
+
+class WhereItWent(Contract):
+    """The tuning summary at the top of the report: 3 slowest stations, 3 most
+    token-heavy roles, tasks with more than 2 builder runs."""
+
+    slowest_stations: list[SlowStation] = []
+    heaviest_roles: list[HeavyRole] = []
+    long_tasks: list[TaskLoops] = []
+
+
+class RunReport(Contract):
+    run_id: str
+    team: str
+    phase: str
+    started_at: datetime
+    ended_at: datetime | None = None  # None while the run is still going
+    generated_at: datetime
+    where: WhereItWent = Field(default_factory=WhereItWent)
+    stations: list[StationTiming] = []
+    roles: list[RoleUsage] = []
+    loops: LoopCounts = Field(default_factory=LoopCounts)
+    totals: ReportTotals = Field(default_factory=ReportTotals)
+
+
+class CompareRow(Contract):
+    """One run in the side-by-side comparison."""
+
+    run_id: str
+    phase: str
+    started_at: datetime
+    tasks_merged: Count = 0
+    tasks_total: Count = 0
+    builder_runs: Count = 0
+    review_rounds: Count = 0
+    final_gate_cycles: Count = 0
+    retries: Count = 0
+    fallbacks: Count = 0
+    tool_denials: Count = 0
+    model_calls: Count = 0
+    tokens_in: Count = 0
+    tokens_out: Count = 0
+    cost_usd: Annotated[float, Field(ge=0)] = 0.0
+    wall_s: Annotated[float, Field(ge=0)] = 0.0
+    commits: Count = 0
+    tests_passing: Count = 0
+    tests_total: Count = 0
