@@ -5,7 +5,13 @@ Inputs:
 <data source="spec">{{spec_excerpt}}</data>
 <data source="repo_map">{{repo_map}}</data>
 <data source="gate">{{gate_summary}}</data>
-Use the diff tool to see the change, and read_file for context. Review only this task's change, against the acceptance criteria it covers. Do not ask for work that belongs to other tasks.
+{% if inline_diff | default(None) %}
+<data source="complete_committed_diff">{{inline_diff}}</data>
+The complete committed patch is provided above as a JSON string. Review it directly and call finish. If you cannot establish correctness or enough context from the supplied material, return a blocking issue; never approve by default.
+{% else %}
+Use the diff tool to see the change, and read_file for context. Use repository-relative paths such as src/app.py, not /repo/ paths. Once you have the diff and relevant context, stop searching and call finish.
+{% endif %}
+Review only this task's change, against the acceptance criteria it covers. Do not ask for work that belongs to other tasks.
 
 Check, in this order:
 1. Does the change do what the task and spec say, completely? Missing pieces are blocking.

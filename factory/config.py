@@ -96,13 +96,17 @@ class TesterRoleConfig(RoleConfig):
     compact_batch_size: int = Field(default=4, ge=1, le=4)
 
 
+class ReviewerRoleConfig(RoleConfig):
+    inline_small_diff: bool = False
+
+
 class RolesConfig(_Section):
     mapper: RoleConfig | None = None
     analyst: AnalystRoleConfig | None = None
     tester: TesterRoleConfig | None = None
     planner: RoleConfig | None = None
     builder: RoleConfig | None = None
-    reviewer: RoleConfig | None = None
+    reviewer: ReviewerRoleConfig | None = None
     fixer: RoleConfig | None = None
 
 

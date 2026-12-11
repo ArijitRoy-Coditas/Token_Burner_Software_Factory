@@ -14,10 +14,13 @@ counts against ``task_max_builder_runs``). A required review that cannot run
 caller fails closed: the task is not approved.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
 
+from factory.gates.integrity import run_git
 from factory.models import GateResult, Review, Task, check_dependency_decisions
 from factory.runstore import RunStore, atomic_write_json
 from factory.stations.agents import AgentOutcome, run_role
@@ -60,11 +63,36 @@ def gate_summary(gate: GateResult) -> str:
     return "\n".join(lines)
 
 
+def small_review_diff(worktree: Path, base: str, env: Mapping[str, str]) -> str | None:
+    """Use a complete, bounded committed patch, or keep the existing tools."""
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+    ref = f"{base}..HEAD"
+    try:
+        stat = run_git(worktree, [*args, "--numstat", ref, "--"], env)
+        rows = [row.split("\t", 2) for row in stat.stdout.splitlines()]
+        if (stat.returncode or not rows or len(rows) > 8 or any(
+            len(row) < 3 or not row[0].isdigit() or not row[1].isdigit() for row in rows
+        )):
+            return None
+        if sum(int(row[0]) + int(row[1]) for row in rows) > 240:
+            return None
+        patch = run_git(worktree, [*args, ref, "--"], env)
+    except (OSError, TimeoutExpired):
+        return None
+    if patch.returncode or not patch.stdout.strip() or len(patch.stdout) > 12000:
+        return None
+    if any("Subproject commit " in line for line in patch.stdout.splitlines()):
+        return None
+    return json.dumps(patch.stdout, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+
+
 def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str, repo_map: str,
                gate: GateResult, worktree: Path, base: str, env: Mapping[str, str],
                events, round_no: int) -> ReviewRun:
     """Run one review round; write ``review-<round_no>.json`` when it is valid."""
     installed = [d.name for d in gate.dependencies_installed]
+    opt_in = config.roles.reviewer and config.roles.reviewer.inline_small_diff
+    inline_diff = small_review_diff(worktree, base, env) if opt_in else None
 
     def validate(output) -> list[str]:
         return check_dependency_decisions(output, installed)  # type: ignore[arg-type]
@@ -77,10 +105,12 @@ def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str
             "spec_excerpt": spec_excerpt,
             "repo_map": repo_map,
             "gate_summary": gate_summary(gate),
+            "inline_diff": inline_diff,
         },
         workdir=worktree, write_base=None, env=env,
         transcript_ident=task.id, task_id=task.id, max_steps=config.limits.agent_max_steps,
         diff_base=base, events=events, extra_validate=validate, transcript_start=round_no,
+        finish_only=inline_diff is not None,
     )
     review: Review | None = outcome.output  # type: ignore[assignment]
     if review is not None:

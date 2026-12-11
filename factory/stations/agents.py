@@ -74,6 +74,7 @@ def run_role(
     transcript_start: int = 1,
     after_write: AfterWrite | None = None,
     finish_only_repair: bool = False,
+    finish_only: bool = False,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
@@ -87,7 +88,7 @@ def run_role(
             role=role, run_id=store.run_id, task_id=task_id, model=model,
             system_prompt=system, user_prompt=user,
             workdir=workdir, write_base=write_base,
-            tools=["finish"] if repairs and finish_only_repair else _tools(role, commands, task_check),
+            tools=["finish"] if finish_only or (repairs and finish_only_repair) else _tools(role, commands, task_check),
             max_steps=max_steps, output_model=output_model, output_path=None,
             transcript_path=store.transcript(role, transcript_ident, n),
         )

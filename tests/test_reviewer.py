@@ -140,3 +140,32 @@ def test_exhausted_rounds_with_an_approving_last_review_approve(tmp_path: Path, 
     _write_review(tmp_path, 2, Review(verdict="approve").model_dump_json())
     step = b._review_step(_ctx(tmp_path, max_rounds=2), _TASK, _GATE, tmp_path, "base", {}, 2, None)
     assert step.kind == "approved"
+
+
+def test_inline_review_uses_a_complete_committed_small_patch_or_falls_back(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from factory.stations import reviewer
+
+    patch = "diff --git a/app.py b/app.py\n-added = False\n+added = True\n+# <literal>\n"
+    replies = iter([SimpleNamespace(returncode=0, stdout="2\t1\tapp.py\n"),
+                    SimpleNamespace(returncode=0, stdout=patch),
+                    SimpleNamespace(returncode=0, stdout="500\t0\tapp.py\n"),
+                    SimpleNamespace(returncode=0, stdout="-\t-\tasset.bin\n")])
+    monkeypatch.setattr(reviewer, "run_git", lambda *args: next(replies))
+    encoded = reviewer.small_review_diff(tmp_path, "base", {})
+    assert json.loads(encoded) == patch and "<literal>" not in encoded
+    assert reviewer.small_review_diff(tmp_path, "base", {}) is None
+    assert reviewer.small_review_diff(tmp_path, "base", {}) is None
+
+
+def test_inline_reviewer_keeps_independent_reject_and_repair_before_merge(tmp_path: Path) -> None:
+    outcome, store, _ = run_scenario(tmp_path, "e2e_review", roles={"reviewer": {"inline_small_diff": True}})
+    assert outcome == "done"
+    first = store.transcript("reviewer", "T1", 1).read_text()
+    assert "complete_committed_diff" in first and "+def subtract" in first
+    assert "hidden_tests:" not in first
+    assert [Review.model_validate_json(store.review_json("T1", n).read_text()).verdict
+            for n in (1, 2)] == ["changes", "approve"]
+    assert store.load_state().tasks[0].status == "merged"
