@@ -172,3 +172,18 @@ def test_indexed_sources_resolve_exact_spans_and_reject_unknown_ids():
     assert check_source_quotes(resolved[:1], ticket) == []
     assert check_source_quotes(resolved[1:], ticket)
     assert ticket_source_index("x" * 1601) == {}
+
+
+def test_indexed_adjacent_ids_are_a_verbatim_contiguous_quote_not_a_stitched_quote():
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import resolve_indexed_quotes, ticket_source_index
+
+    ticket = "Use standard Python.\n  Strip trailing hyphens. Keep old tests."
+    idx = ticket_source_index(ticket)
+    first = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "@S1 @S2"})
+    skipped = first.model_copy(update={"source_quote": "@S1 @S3"})
+    switched = first.model_copy(update={"source_quote": "@S2 @S1"})
+    fixed = resolve_indexed_quotes([first, skipped, switched], idx, ticket)
+    assert fixed[0].source_quote == "Use standard Python.\n  Strip trailing hyphens."
+    assert check_source_quotes(fixed[:1], ticket) == []
+    assert fixed[1:] == [skipped, switched]

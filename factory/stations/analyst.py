@@ -47,10 +47,22 @@ def ticket_source_index(ticket: str) -> dict[str, str]:
     return {f"@S{i}": span for i, span in enumerate(spans, 1)}
 
 
-def resolve_indexed_quotes(criteria: list[AcceptanceCriterion], index: Mapping[str, str]) -> list[AcceptanceCriterion]:
-    """Resolve only explicit valid IDs; never infer the closest passage."""
-    return [c.model_copy(update={"source_quote": index[c.source_quote]})
-            if c.source_quote in index else c for c in criteria]
+def resolve_indexed_quotes(criteria: list[AcceptanceCriterion], index: Mapping[str, str],
+                           ticket: str = "") -> list[AcceptanceCriterion]:
+    """Resolve valid IDs or a short consecutive sequence that is a literal span."""
+    resolved = []
+    for c in criteria:
+        quote = c.source_quote or ""
+        source = index.get(quote)
+        ids = quote.split()
+        if (source is None and ticket and 2 <= len(ids) <= 4 and all(ref in index for ref in ids)
+            and all(int(b[2:]) == int(a[2:]) + 1 for a, b in zip(ids, ids[1:]))):
+            pattern = r"\s+".join(re.escape(index[ref]) for ref in ids)
+            match = re.search(pattern, ticket)
+            if match:
+                source = match.group()
+        resolved.append(c.model_copy(update={"source_quote": source}) if source is not None else c)
+    return resolved
 
 
 def restore_unambiguous_ticket_case(criteria: list[AcceptanceCriterion], ticket: str) -> list[AcceptanceCriterion]:
@@ -125,7 +137,7 @@ def run_analyst(
     index_text = json.dumps(index, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e") if index else ""
 
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
-        output.acceptance = resolve_indexed_quotes(list(output.acceptance), index)
+        output.acceptance = resolve_indexed_quotes(list(output.acceptance), index, problem)
         output.acceptance = restore_unambiguous_ticket_case(list(output.acceptance), problem)
         errors = quote_repair_feedback(list(output.acceptance), problem)
         if errors and index:

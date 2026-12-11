@@ -1494,4 +1494,4 @@ Some models send a structured finish field as a JSON-encoded string. `models.dec
 
 ### Opt-in indexed ticket evidence
 
-`roles.analyst.indexed_sources: true` may present bounded, numbered exact excerpts from the ticket. The Analyst can select an ID in `source_quote`; the station resolves known IDs to exact ticket text before applying the existing AC-3.3 check and writing acceptance.json. Unknown IDs fail the existing check. No fuzzy matching of reworded quotes is introduced. The default Analyst protocol remains unchanged.
+`roles.analyst.indexed_sources: true` may present bounded, numbered exact excerpts from the ticket. The Analyst can select an ID in `source_quote`; the station resolves known IDs (or up to four consecutive indexed sentences) to exact ticket text before applying the existing AC-3.3 check and writing acceptance.json. Unknown IDs fail the existing check. No fuzzy matching of reworded quotes is introduced. The default Analyst protocol remains unchanged.
