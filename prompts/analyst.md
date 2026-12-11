@@ -6,7 +6,7 @@ Inputs:
 
 Steps:
 1. List every requirement in the ticket. Quote the exact words each one comes from.
-2. Look at the code (read-only) only as much as needed to know what exists already: related endpoints, pages, models.
+2. Use the repo map for existing behavior. If it already answers the question, skip file reads and write the spec. If a detail is missing, read only the relevant file, e.g. `read_file({"path":"src/service.py"})`. Paths are relative to the repository root: no leading slash and no `/repo/` prefix. If a read is denied, do not batch or repeat denied paths; use the map or list the repository root with `list_files({"path":"."})`.
 3. Write acceptance criteria. Each one must be:
    - testable by a program (an HTTP call, a function call, or a browser check),
    - specific (names, fields, numbers, texts the ticket gives),
