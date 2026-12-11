@@ -71,3 +71,11 @@ def test_compact_tester_fails_closed_on_app_code_broken_and_empty_results(tmp_pa
     assert "a file with this path already exists" in text
     assert "does not compile" in text
     assert "the result is empty" in text
+
+
+def test_compact_schema_requests_required_coverage_before_source():
+    from factory.models import TesterCompactFile
+
+    schema = TesterCompactFile.model_json_schema()
+    assert list(schema["properties"]) == ["target_path", "covers", "source"]
+    assert set(schema["required"]) == {"target_path", "covers", "source"}

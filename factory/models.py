@@ -1058,8 +1058,9 @@ TESTER_COMPACT_FILES_JSON_MAX_CHARS = TESTER_COMPACT_MAX_FILES * TESTER_COMPACT_
 class TesterCompactFile(Contract):
     """One hidden test returned inline by the compact Tester (§23.26)."""
     target_path: RelPath
-    source: Annotated[str, Field(min_length=1, max_length=TESTER_COMPACT_SOURCE_MAX_CHARS)]
+    # Put the short required metadata before the potentially long source field.
     covers: Annotated[list[AcId], Field(min_length=1)]
+    source: Annotated[str, Field(min_length=1, max_length=TESTER_COMPACT_SOURCE_MAX_CHARS)]
 
     @field_validator("source")
     @classmethod
