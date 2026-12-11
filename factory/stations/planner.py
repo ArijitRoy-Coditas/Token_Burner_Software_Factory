@@ -96,11 +96,14 @@ def normalize_plan_checks(plan: Plan, commands: Commands) -> list[str]:
             and 1 <= len(feature.files_hint) <= 2 and 1 <= len(test.files_hint) <= 2
             and all(is_test_file(path, commands.runner) for path in test.files_hint)
             and not any(is_test_file(path, commands.runner) for path in feature.files_hint)
-            and feature.check in ("test",) and (test.check == "test" or test.check.startswith("test_single:"))):
+            and (feature.check == "test" or (feature.check.startswith("test_single:")
+                 and feature.check.split(":", 1)[1].split("::", 1)[0] in test.files_hint))
+            and (test.check == "test" or test.check.startswith("test_single:"))):
             tasks[feature.id] = feature.model_copy(update={
                 "description": feature.description + " Then add its tests: " + test.description,
                 "files_hint": list(dict.fromkeys([*feature.files_hint, *test.files_hint])),
-                "covers": list(dict.fromkeys([*feature.covers, *test.covers])), "parallel_safe": False,
+                "covers": list(dict.fromkeys([*feature.covers, *test.covers])),
+                "check": "test", "parallel_safe": False,
             })
             del tasks[test.id]
             notes.append(f"{test.id}: combined the single feature and its own tests in {feature.id} with the full suite")
