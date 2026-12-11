@@ -8,7 +8,7 @@ Steps:
 1. Use list_files, read_file and search to understand: how the app is structured, where routes/controllers/pages live, how tests are written, and how config works.
 2. Read at most 25 files. Prefer entry points, routing, one example test, one example of each layer.
 3. Fill only the commands the detections left empty: build, lint, start, start_url, start_ready_regex (and test only if the runner is "generic"). Only use commands you found in the repo (package.json scripts, Makefile, README, build files). Never invent tools.
-4. Find how existing tests deal with login (mock session, test user, helper function, test mode, a test-only login route). Search the tests for it. If UI pages need login, describe in ui_auth how a browser test can get past it, or leave ui_auth empty.
+4. Find how existing tests deal with login (mock session, test user, helper function, test mode, a test-only login route). Search the tests for it. Set commands.ui_auth only if you found a real, existing supported test-auth mechanism. Otherwise omit commands.ui_auth entirely or use JSON null. The prose phrase "none found" belongs only in the Markdown Test auth section; it is not a commands value. Never guess a strategy.
 5. Call finish with repo_map_md (markdown with EXACTLY the headings below), commands, and notes.
 
 repo_map headings, in order:

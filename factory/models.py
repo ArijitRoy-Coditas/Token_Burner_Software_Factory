@@ -895,6 +895,14 @@ class MapperCommands(Contract):
     test: str | None = None
     test_single: TestSingleCommand = None
 
+    @field_validator("ui_auth", mode="before")
+    @classmethod
+    def _no_ui_auth(cls, value: Any) -> Any:
+        # The map's prose label is not an authentication strategy.
+        if value in ("none found", "None", "null") or value == {"kind": "none"}:
+            return None
+        return value
+
 
 MAPPER_COMMANDS_JSON_MAX_CHARS = 8192
 ANALYST_ACCEPTANCE_JSON_MAX_CHARS = 65536
