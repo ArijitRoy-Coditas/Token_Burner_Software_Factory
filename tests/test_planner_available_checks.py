@@ -35,3 +35,23 @@ def test_planner_rejects_standalone_run_tests_only_task():
     assert "Omit check-only tasks" in check_known_commands(p, commands)[0]
     p.tasks[0].files_hint = ["test_app.py"]
     assert not check_known_commands(p, commands)
+
+
+def test_normalize_broken_narrow_check_and_fold_terminal_verification_into_full_suite():
+    from factory.models import Task
+    from factory.stations.planner import normalize_plan_checks
+
+    p = _plan("test_single:app.py")
+    p.tasks[0].covers = ["AC-1"]
+    p.tasks.extend([
+        Task(id="T2", title="Add tests", kind="test", description="Write test file", check="test_single:test_app.py",
+             files_hint=["test_app.py"], depends_on=["T1"], covers=["AC-2"]),
+        Task(id="T3", title="Verify old tests", kind="test", description="Run the tests", check="test",
+             depends_on=["T1", "T2"], covers=["AC-3"]),
+    ])
+    commands = Commands(runner="pytest", test="pytest -q", test_single="pytest -q {path}")
+    assert len(normalize_plan_checks(p, commands)) == 2
+    assert [t.id for t in p.tasks] == ["T1", "T2"]
+    assert [t.check for t in p.tasks] == ["test", "test"]
+    assert p.tasks[1].covers == ["AC-2", "AC-3"] and p.tasks[1].depends_on == ["T1"]
+    assert not check_known_commands(p, commands)

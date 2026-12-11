@@ -12,6 +12,7 @@ from factory.config import FactoryConfig
 from factory.gates.integrity import is_test_file
 from factory.llm.client import LLMClient
 from factory.models import Acceptance, Commands, Plan, validate_plan
+from factory.reporting.summary import append_decision
 from factory.runstore import RunStore, atomic_write_json
 from factory.stations.agents import AgentOutcome, run_role
 from factory.tools.context import EventSink
@@ -37,6 +38,58 @@ def check_known_commands(plan: Plan, commands: Commands) -> list[str]:
     return errors
 
 
+def normalize_plan_checks(plan: Plan, commands: Commands) -> list[str]:
+    """Prefer the stronger full test when repairing a narrow class of plan mistakes.
+
+    Never hide missing test tools or change feature intent. A terminal run-only
+    task can be folded into its dependency only when that one dependency already
+    waits for all the others; all criterion IDs are carried to the full check.
+    """
+    if not commands.test or commands.new_project or commands.runner not in ("pytest", "jest", "vitest"):
+        return []
+    tasks = {t.id: t for t in plan.tasks}
+    if len(tasks) != len(plan.tasks):
+        return []
+    notes = []
+
+    def ancestors(task_id: str) -> set[str]:
+        visited = {task_id}
+        fringe = [task_id]
+        while fringe:
+            current = tasks.get(fringe.pop())
+            if current:
+                for dep in current.depends_on:
+                    if dep not in visited:
+                        visited.add(dep)
+                        fringe.append(dep)
+        return visited
+
+    for task in plan.tasks:
+        check, _, arg = task.check.partition(":")
+        if check == "test_single" and not is_test_file(arg.split("::", 1)[0], commands.runner):
+            tasks[task.id] = task.model_copy(update={"check": "test"})
+            notes.append(f"{task.id}: upgraded invalid named test target to the full test suite")
+    referenced = {dep for task in tasks.values() for dep in task.depends_on}
+    for task in plan.tasks:
+        if (task.kind != "test" or task.id in referenced or any(h.strip() for h in task.files_hint)
+            or task.check != "test" or not task.depends_on
+            or not task.title.lower().startswith(("verify ", "run ", "check ", "confirm "))
+            or not set(task.depends_on).issubset(tasks)):
+            continue
+        expected = set(task.depends_on)
+        parent_id = next((d for d in reversed(task.depends_on) if expected <= ancestors(d)), None)
+        parent = tasks.get(parent_id) if parent_id else None
+        if parent is None or not parent.files_hint or parent.kind in ("fix", "merge_fix"):
+            continue
+        tasks[parent.id] = parent.model_copy(update={"check": "test", "parallel_safe": False,
+            "covers": list(dict.fromkeys([*parent.covers, *task.covers])),
+            "description": parent.description + " Run the full suite, including unchanged baseline tests."})
+        del tasks[task.id]
+        notes.append(f"{task.id}: folded its terminal verification and criteria into {parent.id}'s full test suite")
+    plan.tasks = list(tasks.values())
+    return notes
+
+
 def run_planner(
     client: LLMClient,
     store: RunStore,
@@ -53,7 +106,10 @@ def run_planner(
 ) -> AgentOutcome:
     """Run the Planner, validate the plan, write plan.json."""
 
+    notes: list[str] = []
+
     def validate(plan: Plan) -> list[str]:  # type: ignore[override]
+        notes[:] = normalize_plan_checks(plan, commands) if config.roles.planner and config.roles.planner.normalize_test_checks else []
         return validate_plan(plan, acceptance) + check_known_commands(plan, commands)
 
     available_checks = ", ".join(k for k in ("test", "test_single", "build", "lint") if getattr(commands, k))
@@ -71,4 +127,6 @@ def run_planner(
     if outcome.output is None:
         return outcome
     atomic_write_json(Path(store.plan_json), outcome.output)
+    for note in notes:
+        append_decision(store, "planner", note, "full tests and original acceptance criteria retained")
     return outcome
