@@ -44,8 +44,8 @@ def runnable_names(commands: Commands | None, task_check: str | None) -> set[str
     if check:
         names.add(check)
     configured = {"build": commands.build, "lint": commands.lint, "test": commands.test,
-                  "test_single": commands.test_single, "setup": commands.setup}
-    names.add("setup")  # e.g. apply a new database migration before running a test (§23.48)
+                  "test_single": commands.test_single, "setup": commands.setup, "typecheck": commands.typecheck}
+    names.update({"setup", "typecheck"})  # e.g. apply a new database migration before running a test (§23.48)
     out = {n for n in names if configured.get(n)}
     if _install_available(commands):
         out.add("install")  # a new project installs what its manifest declares (§23.49)
@@ -122,7 +122,7 @@ def _resolve(ctx: ToolContext, name: str, arg: object) -> str:
     if name == "test_single":
         return _test_single(ctx, arg)
     command = {"build": commands.build, "lint": commands.lint, "test": commands.test,
-               "setup": commands.setup}.get(name)
+               "setup": commands.setup, "typecheck": commands.typecheck}.get(name)
     if not command:
         raise Denied(f"command {name!r} is not set in commands.json")
     return command

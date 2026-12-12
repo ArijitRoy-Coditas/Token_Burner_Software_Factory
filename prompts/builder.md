@@ -10,6 +10,10 @@ You have worked on this task before. Your earlier changes are saved and still in
 <data source="feedback">{{feedback}}</data>
 {% endif %}
 
+{% if project_notes | default('') %}
+Notes from the people running the factory about this project (its stack and conventions). Follow them:
+<data source="operator_notes">{{project_notes}}</data>
+{% endif %}
 How to work:
 1. Read the files in files_hint and anything they import that you need. Do not read the whole repo.
 2. Make the smallest change that completes the task. Follow the repo's existing patterns and the rules in repo_map. For login, copy how the existing protected route in "Key files" uses Potato. For screens, use Sunset UI components the way the existing screen in "Key files" does.

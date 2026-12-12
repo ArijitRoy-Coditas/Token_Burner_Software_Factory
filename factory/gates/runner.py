@@ -340,23 +340,36 @@ _LINT_COUNT_RES = (
 )
 
 
+_TS_ERROR_LINE = re.compile(r"\berror TS\d+:")
+
+
 def parse_lint_errors(output: str) -> int | None:
-    """Error count from a linter's output, or None when it can't be parsed."""
+    """Error count from a linter's or type checker's output, or None when it can't be
+    parsed. ``tsc`` without a terminal prints no summary: its ``error TSnnnn:`` lines count."""
     for pattern in _LINT_COUNT_RES:
         match = pattern.search(output)
         if match:
             return int(match.group(1))
-    return None
+    ts = len(_TS_ERROR_LINE.findall(output))
+    return ts if ts else None
 
 
 def run_lint(commands: Commands, renv: RunEnv) -> LintOutcome:
-    if not commands.lint:
+    """Lint and the type check together (§23.50): the error counts add up, the worst
+    exit code counts, so neither may get worse than at the baseline."""
+    parts = [c for c in (commands.lint, commands.typecheck) if c]
+    if not parts:
         return LintOutcome(ran=False)
-    base = _run_simple(commands.lint, renv)
+    runs = [_run_simple(c, renv) for c in parts]
+    counts = [parse_lint_errors(r.output_tail) for r in runs]
+    worst = max(runs, key=lambda r: (r.exit_code or 0) if r.exit_code is not None else 99)
     return LintOutcome(
-        ran=True, exit_code=base.exit_code, output_tail=base.output_tail,
-        duration_s=base.duration_s, timed_out=base.timed_out, error=base.error,
-        error_count=parse_lint_errors(base.output_tail),
+        ran=True, exit_code=worst.exit_code,
+        output_tail="\n".join(f"$ {c}\n{r.output_tail}" for c, r in zip(parts, runs)) if len(runs) > 1
+        else runs[0].output_tail,
+        duration_s=sum(r.duration_s for r in runs), timed_out=any(r.timed_out for r in runs),
+        error=next((r.error for r in runs if r.error), None),
+        error_count=None if any(n is None for n in counts) else sum(counts),  # type: ignore[arg-type]
     )
 
 

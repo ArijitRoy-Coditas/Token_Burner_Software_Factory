@@ -109,6 +109,16 @@ ui_checks:
 sandbox:
   mode: local
   docker_image: null
-  pass_env: [DATABASE_URL]          # add the repo's other .env.example names (JWT_SECRET, ...); values in secrets.env
-  env: {}                           # a private npm registry (scoped packages): installs run with their own HOME,
-                                    # so point them at your ~/.npmrc, e.g. {NPM_CONFIG_USERCONFIG: /home/you/.npmrc}
+  pass_env: [DATABASE_URL, JWT_SECRET]   # add the repo's other .env.example names; values in secrets.env
+  env: {}
+  npmrc: ~/.npmrc                   # private registry token for the UI kit: copied into the factory's own HOME
+project:
+  notes: |
+    One pnpm 10 workspace, TypeScript everywhere: one app for the API, one for the web.
+    API: Node.js 22, Fastify 5, Drizzle ORM (schema and migrations), Zod for request validation, JWT sign-in.
+    Web: React 19, Vite 7, React Router 7, TanStack Query 5 for server data, Sunset UI for every screen.
+    Sunset UI components must not be restyled; follow its agent rules (in the repo map under "Package rules").
+    Database: PostgreSQL 17 (Docker Compose); sample data loads with one command; API tests need the database.
+    Tests: Vitest 4 and Testing Library, next to the code they test, following the existing tests.
+    CI runs install, type check, test, build: all four must pass. Use the existing patterns, scripts and folders;
+    add no new framework, ORM, UI kit or test runner.

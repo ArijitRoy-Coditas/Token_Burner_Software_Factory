@@ -1754,3 +1754,11 @@ From the organisers' slides and reporting guide: the last commit on `main` is ju
 - **Test ids are relative** to the workdir (`runner._relative_ids`): Jest's JSON fallback named files by absolute path, so baseline ids (in `repo/`) never matched a task worktree's and every baseline test looked broken (live run 20261212-111604: T1 failed 3× on correct code).
 - **Package rules for agents**: after the install, `baseline.add_package_rules` appends the `agents/llms.txt` / `AGENTS.md` that directly declared packages ship (e.g. a UI kit) to repo_map.md under `## Package rules for agents` (≤ 12 K chars), so Builders and the Reviewer follow them; agents cannot read `node_modules`.
 - Not built: browser (Playwright) checks by QA; the CI-fix loop.
+
+### 23.50 Set up for the contest stack (pnpm workspace, TypeScript, Fastify/Drizzle, React/Vite, Vitest, Postgres)
+- `commands.json.typecheck` (Mapper-filled, e.g. `pnpm typecheck`): run with lint by `runner.run_lint`; error counts add up and may not rise above the baseline (task and final gates); the Builder can `run typecheck`. `tsc` without a terminal prints no summary, so `error TSnnnn:` lines are counted.
+- `project.notes` (config): the operator's brief on the stack and conventions, shown to the Mapper, Analyst, Planner, Builder and Reviewer as `<data source="operator_notes">`.
+- `sandbox.npmrc` (config): the operator's .npmrc (a private registry token) is copied into the factory's own HOME, so installs of scoped packages authenticate; the file never enters a repo.
+- Mapper: pnpm workspace scripts from the root (`pnpm --filter <app> <script>`), typecheck apart from lint, and the repo's migrate or reset-and-seed script for the TEST database as `setup`.
+- Secret scan (§23.49): the keyword rule is not applied to test, seed, fixture and mock files.
+- Checked for real: a pnpm 10 workspace (apps/api, apps/web) installs from the root and both node_modules reach the task worktree.

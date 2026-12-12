@@ -16,6 +16,10 @@ Your previous spec and criteria, written with your recommended defaults:
 Rewrite the spec and the acceptance criteria so they follow every answer exactly; keep everything the answers do not touch. Send questions as an empty list: do not ask again. You already have everything you need: call finish directly.
 {% endif %}
 
+{% if project_notes | default('') %}
+Notes from the people running the factory about this project (its stack and conventions). Follow them:
+<data source="operator_notes">{{project_notes}}</data>
+{% endif %}
 Steps:
 1. List every requirement in the ticket. Use the matching source ID when the index is provided; otherwise quote the exact words each requirement comes from. When one criterion comes from several places in the ticket, copy each part exactly and join the parts with " … ".
 2. Use the repo map for existing behavior. If it already answers the question, skip file reads and write the spec. If a detail is missing, read only the relevant file, e.g. `read_file({"path":"src/service.py"})`. Paths are relative to the repository root: no leading slash and no `/repo/` prefix. If a read is denied, do not batch or repeat denied paths; use the map or list the repository root with `list_files({"path":"."})`.

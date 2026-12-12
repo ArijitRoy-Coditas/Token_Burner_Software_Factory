@@ -50,10 +50,31 @@ def apply_project_env(config: "FactoryConfig") -> dict[str, str]:  # noqa: F821
     from factory import secrets
 
     values = {**secrets.passthrough_env(config.sandbox.pass_env), **config.sandbox.env}
+    global _npmrc
     with _project_lock:
         _project_env.clear()
         _project_env.update(values)
+        _npmrc = Path(config.sandbox.npmrc).expanduser() if config.sandbox.npmrc else None
     return dict(values)
+
+
+_npmrc: Path | None = None
+
+
+def _place_npmrc(sandbox_home: Path) -> None:
+    """Copy the operator's .npmrc (private registry token) into the factory's HOME."""
+    with _project_lock:
+        source = _npmrc
+    if source is None or not source.is_file():
+        return
+    target = Path(sandbox_home) / ".npmrc"
+    try:
+        text = source.read_bytes()
+        if not target.is_file() or target.read_bytes() != text:
+            target.write_bytes(text)
+            target.chmod(0o600)
+    except OSError:
+        pass
 
 
 def project_env() -> dict[str, str]:
@@ -112,6 +133,7 @@ def scrubbed_env(
     Path(sandbox_home).mkdir(parents=True, exist_ok=True)
     env = {name: source[name] for name in PASS_THROUGH + PASS_IF_SET if source.get(name)}
     env.update(project_env())
+    _place_npmrc(Path(sandbox_home))
     env.update({"HOME": str(sandbox_home), **FIXED_VARS})
     if caches is not None:
         env.update(cache_env(caches))

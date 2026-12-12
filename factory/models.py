@@ -179,6 +179,9 @@ class Commands(Contract):
     # QA starts the app (§23.48). Idempotent by convention; Mapper-filled from repo evidence.
     setup: str | None = None
     build: str | None = None
+    # The repo's type check (e.g. `pnpm typecheck`, `tsc --noEmit`): gated like lint, errors
+    # may not increase from the baseline (§23.50).
+    typecheck: str | None = None
     test: str | None = None
     test_single: TestSingleCommand = None
     lint: str | None = None
@@ -1030,6 +1033,7 @@ class MapperCommands(Contract):
 
     setup: str | None = None
     build: str | None = None
+    typecheck: str | None = None
     lint: str | None = None
     start: str | None = None
     start_url: str | None = None

@@ -210,6 +210,13 @@ class FloorConfig(_Section):
     final_wait_seconds: Positive = 30  # at the end, keep retrying `done` this long
 
 
+class ProjectConfig(_Section):
+    """What the operator knows about the project before the run (§23.50): the stack,
+    conventions, where agent rules live. Shown to every agent that plans or writes code."""
+
+    notes: str = ""
+
+
 class CacheConfig(_Section):
     enabled: bool = False
 
@@ -230,6 +237,9 @@ class SandboxConfig(_Section):
     # the terminal (DATABASE_URL, PGPASSWORD …); env: plain, non-secret values (NODE_ENV).
     pass_env: list[EnvName] = []
     env: dict[EnvName, str] = {}
+    # A private npm registry (scoped packages): this .npmrc is copied into the factory's
+    # own HOME so installs can authenticate (§23.50). The file stays out of every repo.
+    npmrc: str | None = None
 
     @model_validator(mode="after")
     def _docker_needs_image(self) -> "SandboxConfig":
@@ -262,6 +272,7 @@ class FactoryConfig(_Section):
     qa: QAConfig = Field(default_factory=QAConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     floor: FloorConfig = Field(default_factory=FloorConfig)
+    project: ProjectConfig = Field(default_factory=ProjectConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 

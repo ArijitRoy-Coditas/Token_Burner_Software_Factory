@@ -67,7 +67,8 @@ def dangerous_reason(command: str) -> str | None:
 def validate_commands(commands: "Commands") -> list[str]:
     """Reject dangerous command strings in a commands.json (§10.2). Returns errors."""
     named = (
-        ("setup", commands.setup), ("build", commands.build), ("test", commands.test),
+        ("setup", commands.setup), ("build", commands.build), ("typecheck", commands.typecheck),
+        ("test", commands.test),
         ("test_single", commands.test_single), ("lint", commands.lint), ("start", commands.start),
     )
     errors: list[str] = []

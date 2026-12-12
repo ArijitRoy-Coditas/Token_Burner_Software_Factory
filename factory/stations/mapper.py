@@ -143,6 +143,7 @@ def _merge_commands(repo: Path, out: MapperOutput) -> Commands:
         setup=None if mc.setup in detected.install else mc.setup,
         build=proposed_build or detected.build,
         lint=mc.lint,
+        typecheck=mc.typecheck,
         start=mc.start,
         start_url=mc.start_url,
         start_ready_regex=mc.start_ready_regex,

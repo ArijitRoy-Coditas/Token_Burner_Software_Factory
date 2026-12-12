@@ -85,7 +85,7 @@ def run_role(
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
-    system = render(load_prompt(role), dict(template_vars))
+    system = render(load_prompt(role), {"project_notes": config.project.notes.strip(), **dict(template_vars)})
     user = kickoff or (FINISH_ONLY_KICKOFF if finish_only else KICKOFF)
     repairs = 0
     last: AgentOutcome | None = None
