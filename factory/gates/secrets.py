@@ -7,6 +7,7 @@ private-key headers, ``api_key|secret|password = "…"``, JWTs, ``sk-…``).
 """
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -87,6 +88,20 @@ def _rel(path: str, tmpdir: Path) -> str:
         return path
 
 
+# The keyword rule (password = "...") has no shape of its own: in tests, seeds, fixtures
+# and mocks it flags the test passwords an app with sign-in must have (live run
+# 20261212-123251, T2). Real secret shapes (cloud keys, tokens, private keys, JWTs)
+# are still checked in every file (§23.49).
+_KEYWORD_RULE = re.compile(r"api\[_-\]\?key\|secret\|password")
+_TEST_DATA = re.compile(r"(?:^|/)(?:tests?|__tests__|spec|specs|e2e|fixtures?|mocks?|__mocks__|seeds?|seeders?)(?:/|$)"
+                        r"|(?:\.|_|-)(?:test|spec|seed|fixture|mock)s?\.[a-z0-9]+$|(?:^|/)seed[^/]*\.[a-z0-9]+$",
+                        re.IGNORECASE)
+
+
+def _test_data_file(rel: str) -> bool:
+    return bool(_TEST_DATA.search(rel.replace("\\", "/")))
+
+
 def _scan_regex(files: list[str], tmpdir: Path) -> list[Finding]:
     findings: list[Finding] = []
     for rel in files:
@@ -94,8 +109,10 @@ def _scan_regex(files: list[str], tmpdir: Path) -> list[Finding]:
             text = (tmpdir / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        patterns = [pt for pt in secrets.SECRET_PATTERNS
+                    if not (_KEYWORD_RULE.search(pt.pattern) and _test_data_file(rel))]
         for lineno, line in enumerate(text.splitlines(), start=1):
-            for pattern in secrets.SECRET_PATTERNS:
+            for pattern in patterns:
                 if pattern.search(line):
                     findings.append(Finding(
                         rule="secret_pattern", file=rel, line=lineno,
