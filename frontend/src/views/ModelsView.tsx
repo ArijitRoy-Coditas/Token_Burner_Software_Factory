@@ -26,7 +26,8 @@ export function ModelsView() {
           ~/.config/factory/secrets.env and are never shown again.
         </p>
         <ErrorText text={err || (view.errors.length ? "factory.yaml problems:\n" + view.errors.join("\n") : "")} />
-        {view.providers.length ? <div className="providers">{view.providers.map((p) => <ProviderCard key={p.name} p={p} />)}</div>
+        {view.providers.length ? <div className="providers">{view.providers.map((p) =>
+          <ProviderCard key={p.name} p={p} presets={view.presets} onSaved={load} />)}</div>
           : <Empty>No providers yet. Add one below.</Empty>}
       </Card>
       <ProviderForm view={view} onSaved={load} />
@@ -35,14 +36,25 @@ export function ModelsView() {
   );
 }
 
-function ProviderCard({ p }: { p: Provider }) {
+function ProviderCard({ p, presets, onSaved }: { p: Provider; presets: View["presets"]; onSaved: () => void }) {
+  const editable = p.type === "openai" && !!p.api_key_env && !!p.base_url; // what /api/models/provider accepts
+  const [editing, setEditing] = useState(false);
   return (
     <div className="provider">
       <div className="provider-head">
         <h3>{p.name}</h3>
-        <span className={`badge tone-${p.key.set ? "ok" : "bad"}`}>key {keyText(p.key)}</span>
+        <div className="provider-actions">
+          <span className={`badge tone-${p.key.set ? "ok" : "bad"}`}>key {keyText(p.key)}</span>
+          {editable && !editing && (
+            <button className="btn btn-sm" title={`Update ${p.api_key_env}`} onClick={() => setEditing(true)}>✎ Edit key</button>
+          )}
+        </div>
       </div>
       <div className="muted small mono">{p.base_url || "(no base URL)"} · {p.api_key_env || "–"}</div>
+      {editable && editing && (
+        <KeyEditor p={p} preset={p.name in presets ? p.name : "custom"}
+                   onClose={() => setEditing(false)} onSaved={() => { setEditing(false); onSaved(); }} />
+      )}
       {p.models.length ? (
         <div className="table-wrap">
           <table>
@@ -52,6 +64,36 @@ function ProviderCard({ p }: { p: Provider }) {
         </div>
       ) : <Empty>No models.</Empty>}
     </div>
+  );
+}
+
+/** Set or replace one provider's API key in place: it goes to the secrets file, never to factory.yaml. */
+function KeyEditor({ p, preset, onClose, onSaved }: { p: Provider; preset: string; onClose: () => void; onSaved: () => void }) {
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!key.trim()) { setErr("paste the API key"); return; }
+    setBusy(true); setErr("");
+    try {
+      await postJSON("/api/models/provider",
+        { preset, name: p.name, base_url: p.base_url, api_key: key.trim(), models: [] });
+      onSaved();
+    } catch (e) { setErr((e as Error).message); setBusy(false); }
+  };
+
+  return (
+    <form className="key-edit" onSubmit={save}>
+      <input type="password" value={key} autoFocus autoComplete="new-password" spellCheck={false}
+             aria-label={`${p.api_key_env} value`}
+             placeholder={p.key.set ? `new ${p.api_key_env} (replaces the saved one)` : `paste ${p.api_key_env}`}
+             onChange={(e) => setKey(e.target.value)} />
+      <button className="btn btn-sm btn-primary" disabled={busy}>{busy ? "saving…" : "Save key"}</button>
+      <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
+      <ErrorText text={err} />
+    </form>
   );
 }
 

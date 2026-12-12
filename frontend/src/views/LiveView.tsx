@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getJSON, getText, postJSON, withRun } from "../api";
 import { usePoll } from "../hooks";
-import { pageUrl } from "../router";
+import { navigate, pageUrl } from "../router";
 import { ENDED, fmtDur, money, n } from "../format";
 import type { BugBook, EventsPage, FactoryEvent, Launch, QAReport, Question, RunState, RunTicket, TaskDetail } from "../types";
 import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat, copyText, useFlash } from "../ui";
@@ -105,11 +105,31 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
       setResuming(false); setResumeError(`re-check: ${(e as Error).message}`);
     }
   };
+  const runAgain = async () => {
+    if (resuming) return;
+    if (!confirm(`Start a new run with the same ticket and repo as ${run}? This run stays as it is.`)) return;
+    setResuming(true); setResumeError("");
+    try {
+      const { launch_id } = await postJSON<{ launch_id: string }>("/api/rerun", { run });
+      while (alive.current) { // until the new `factory run` has its run id, or exited
+        const l = await getJSON<Launch>(`/api/launch/${launch_id}`);
+        if (l.status === "started" && l.run_id) { navigate(pageUrl("live", l.run_id)); return; }
+        if (l.status === "exited") {
+          setResuming(false);
+          setResumeError(`factory run exited (code ${l.returncode}):\n${l.log_tail}`);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    } catch (e) {
+      setResuming(false); setResumeError(`run again: ${(e as Error).message}`);
+    }
+  };
   const recheckable = !state.live && ["failed", "partial"].includes(state.phase) && state.tasks.length > 0
     && state.tasks.every((t) => ["merged", "failed", "skipped"].includes(t.status));
   const ended = ENDED.includes(state.phase);
   const finished = FINISHED.includes(state.phase);
-  const liveMsg = state.live ? "running" : resuming ? "resuming…" : finished ? "" : "not running (stopped or killed)";
+  const liveMsg = state.live ? "running" : resuming ? (finished ? "starting…" : "resuming…") : finished ? "" : "not running (stopped or killed)";
   const elapsed = ((ended ? Date.parse(state.updated_at) : Date.now()) - Date.parse(state.started_at)) / 1000;
   const resume = `factory run --resume ${state.run_id}`;
 
@@ -119,6 +139,10 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
         <>
           {liveMsg && <span className={state.live ? "live-dot muted small" : "muted small"}>{liveMsg}</span>}
           {!state.live && !finished && <button className="btn btn-primary" disabled={resuming} onClick={resumeRun}>Resume</button>}
+          {!state.live && state.phase === "failed" && (
+            <button className="btn btn-primary" disabled={resuming} onClick={runAgain}
+                    title="A failed run cannot be resumed: start a new run with the same ticket and repo">Run again</button>
+          )}
           {recheckable && <button className="btn btn-primary" disabled={resuming} onClick={recheckRun}
                                   title="Run the final checks and QA again on the existing code, with a fresh budget">Re-check</button>}
           {state.live && <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}
@@ -126,7 +150,7 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
       }>
         <PhaseStepper phase={state.phase} />
         <div className="pipeline-foot">
-          <div className="cmd-line"><span className="muted">Resume</span><code>{resume}</code><CopyButton text={resume} /></div>
+          {!finished && <div className="cmd-line"><span className="muted">Resume</span><code>{resume}</code><CopyButton text={resume} /></div>}
           <span className={state.stuck_on ? "warn-text" : "muted"}>stuck on: {state.stuck_on || "nothing"}</span>
           {state.budget_note && <span className="muted small">budget: {state.budget_note}</span>}
           {(state.rechecks ?? 0) > 0 && <span className="muted small">re-checked {state.rechecks}×</span>}
