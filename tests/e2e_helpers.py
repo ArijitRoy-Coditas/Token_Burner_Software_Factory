@@ -62,7 +62,9 @@ def run_scenario(tmp_path: Path, scenario: str, limits: dict[str, int] | None = 
     source = tmp_path / "source"
     base = make_repo(source)
     ticket = make_ticket(tmp_path / "ticket.md")
-    config = make_config(tmp_path, scenario, limits, roles, extra)
+    # Nobody answers the Analyst's questions in these runs (§23.45): they are not asked
+    # and the recommended default holds, instead of waiting 10 real minutes.
+    config = make_config(tmp_path, scenario, {"max_questions": 0, **(limits or {})}, roles, extra)
     with LLMClient(config) as client:
         orch = Orchestrator.start(config, client, ticket_path=ticket, repo_source=source, skip_doctor=True)
         outcome = orch.run()

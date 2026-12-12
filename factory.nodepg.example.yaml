@@ -84,6 +84,8 @@ roles:
   planner:
     normalize_test_checks: true
   reviewer:
+    model: super120                 # the stronger model judges the builder's work (was the default `coder`, which
+                                    # invented a ReferenceError on correct code); fallbacks: super120b, coder
     inline_small_diff: true
   tester:
     compact: true

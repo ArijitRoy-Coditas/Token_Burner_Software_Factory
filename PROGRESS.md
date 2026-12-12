@@ -72,6 +72,18 @@ all 3 attempts pass. 1,177 tests pass.
   via nvm (default still 20: put ~/.nvm/versions/node/v22.24.0/bin first on PATH for runs).
 - Live: Mini HRMS from scratch on the operator's GitHub account (repo mini-hrms) (run 20261212-113629), push to main.
 
+**Later (12 Dec, ~14:45): reviews that judge the code, not invent it (SPEC §23.51–§23.52).** Mini HRMS T2 failed on
+reviews, not code: an invented `ReferenceError`, a demand to remove the ticket's seed passwords (the builder obeyed and
+broke the tests' logins), new complaints each round on unchanged code. The reviewer ran on `coder`. Now: every
+blocking issue must quote a line that code finds in the file, on this task's added lines (from round 2: raised
+before or on code changed since); otherwise it becomes a P2 note. Priorities P0 (blocks) / P1 (suggestion to the
+builder) / P2 (note). Previous round's issues are shown in round 2. Calibration examples in prompts/reviewer.md.
+Contest config: `reviewer: model: super120`. Tests: tests/test_review_grounding.py (15). e2e test helper sets
+`max_questions: 0` (since §23.45 the FakeLLM e2e tests waited 10 real minutes per run).
+Open: a bigger (~550B) model for analyst/planner/reviewer on a third NVIDIA key, pending the contest's model-size
+rule (PROGRESS mentions a ≤120B cap) and the model id. The test database is not reset between gate runs
+(T2's tests passed against stale seed rows).
+
 **Next, in order:**
 0. `sudo apt install gh && gh auth login`; run with `--config factory.nodepg.example.yaml`;
    `factory doctor --repo <setup-repo path>` on the contest repo; add the repo's `.env.example` names to

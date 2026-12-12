@@ -52,14 +52,14 @@ def test_review_changes_send_builder_back_then_approve(tmp_path: Path) -> None:
 # --- unit tests for the seam ------------------------------------------------
 
 
-def _ctx(tmp_path: Path, max_rounds: int = 2, exhausted: bool = False):
+def _ctx(tmp_path: Path, max_rounds: int = 2, exhausted: bool = False, review_exhausted: str = "fail"):
     store = SimpleNamespace(
         decisions_md=tmp_path / "decisions.md",
         task_dir=lambda tid: tmp_path / "tasks" / tid,
         review_json=lambda tid, n: tmp_path / "tasks" / tid / f"review-{n}.json",
     )
     budget = SimpleNamespace(exhausted=lambda: exhausted, add_tokens=lambda i, o: None)
-    config = SimpleNamespace(limits=SimpleNamespace(review_max_rounds=max_rounds))
+    config = SimpleNamespace(limits=SimpleNamespace(review_max_rounds=max_rounds, review_exhausted=review_exhausted))
     return SimpleNamespace(store=store, budget=budget, config=config, client=None, spec_text="",
                            repo_map_text="", events=None)
 
@@ -133,6 +133,17 @@ def test_exhausted_rounds_never_auto_approve_without_an_approving_review(tmp_pat
     assert step.kind == "rounds_exhausted"
     assert "without approval" in step.feedback
     assert "fail closed" in (tmp_path / "decisions.md").read_text()
+
+
+def test_exhausted_rounds_approve_with_notes_when_configured(tmp_path: Path, monkeypatch) -> None:
+    # AC-7.3 default: after the rounds, a passing gate approves; open issues become notes.
+    monkeypatch.setattr(r, "run_review", _never_review)
+    _write_review(tmp_path, 2, Review(verdict="changes", issues=[
+        ReviewIssue(severity="blocking", file="a.py", line=3, message="still wrong")]).model_dump_json())
+    ctx = _ctx(tmp_path, max_rounds=2, review_exhausted="approve_with_notes")
+    step = b._review_step(ctx, _TASK, _GATE, tmp_path, "base", {}, 2, None)
+    assert step.kind == "approved"
+    assert "approved with notes" in (tmp_path / "decisions.md").read_text()
 
 
 def test_exhausted_rounds_with_an_approving_last_review_approve(tmp_path: Path, monkeypatch) -> None:

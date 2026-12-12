@@ -611,11 +611,29 @@ class BuilderReport(BuilderOutput):
 
 
 class ReviewIssue(Contract):
-    severity: Literal["blocking", "minor"]
+    # §23.52: the Reviewer ranks each issue. P0 (must fix: crash, wrong result against an
+    # acceptance criterion, real security hole) is the only blocking kind; P1 (should fix)
+    # and P2 (note) are minor and never block a merge. When priority is given it decides
+    # severity; an issue with only a severity keeps it.
+    severity: Literal["blocking", "minor"] = "minor"
+    priority: Literal["P0", "P1", "P2"] | None = None
     file: str | None = None
     line: Annotated[int, Field(ge=0)] | None = None
     rule: str | None = None
     message: NonEmpty
+    # §23.51: the exact code line the issue is about (checked against the file), and a
+    # concrete failure: the input or action and the wrong result it gives.
+    quote: str | None = None
+    failure: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _severity_from_priority(cls, data: object) -> object:
+        if isinstance(data, dict) and isinstance(data.get("priority"), str):
+            prio = data["priority"].strip().upper()
+            if prio in ("P0", "P1", "P2"):
+                data = {**data, "priority": prio, "severity": "blocking" if prio == "P0" else "minor"}
+        return data
 
     def mentions(self, name: str) -> bool:
         """True if the exact package name appears as a whole word (case-insensitive):

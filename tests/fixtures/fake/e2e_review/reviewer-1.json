@@ -7,7 +7,8 @@
         "verdict": "changes",
         "issues": [
           {"severity": "blocking", "file": "calc.py", "line": 5, "rule": "spec AC-1",
-           "message": "subtract has no unit test; add test_subtract.py asserting subtract(2, 5) == -3"},
+           "message": "subtract has no unit test; add test_subtract.py asserting subtract(2, 5) == -3",
+           "quote": "def subtract(a, b):", "failure": "subtract(2, 5) returning 3 would still pass the suite"},
           {"severity": "minor", "file": "calc.py", "message": "consider a docstring"}
         ],
         "dependency_decisions": []

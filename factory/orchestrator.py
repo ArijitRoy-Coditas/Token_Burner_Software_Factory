@@ -1189,7 +1189,7 @@ class Orchestrator:
             n += 1
         target = folder / f"before-retry-{n}"
         target.mkdir(parents=True)
-        for path in reviews:
+        for path in [*reviews, *sorted(folder.glob("review-*.head"))]:
             path.rename(target / path.name)
 
     def _resume_tasks(self) -> None:
