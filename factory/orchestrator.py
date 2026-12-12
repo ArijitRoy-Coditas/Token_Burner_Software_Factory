@@ -662,7 +662,14 @@ class Orchestrator:
                 return task
         return None
 
+    def _all_built(self) -> bool:
+        return bool(self.state.tasks) and all(t.status == "merged" for t in self.state.tasks)
+
     def _finalize(self) -> None:
+        if self.state.tasks and not any(t.status == "merged" for t in self.state.tasks):
+            failed = ", ".join(f"{t.id} ({t.status})" for t in self.state.tasks if t.status == "failed")
+            raise RunFailed(f"no task was built ({failed}); nothing to check yet. Continue with: "
+                            f"factory run --resume {self.store.run_id} --retry-failed (spec and plan are kept)")
         result = self._final_check()
         if not result.passed:
             self._fix_or_fail(result)  # appends fix tasks (building continues) or raises RunFailed
@@ -727,8 +734,11 @@ class Orchestrator:
                 gate, commands, self._baseline(), gate_env, merged, hidden=hidden,
                 timeout_s=limits.command_timeout_seconds, max_lines=limits.tool_output_max_lines,
             )
-            if self.config.qa.enabled:
+            if self.config.qa.enabled and self._all_built():
                 result = self._with_qa(result, gate, gate_env, commands)
+            elif self.config.qa.enabled:
+                append_decision(self.store, "qa", "QA not run: not every task is built",
+                                "QA tests the finished app; it would only find what is still missing")
         finally:
             tester_station.remove_worktree(repo, gate, self._git_env())
         if mode == "advisory" and hidden is not None:

@@ -132,6 +132,8 @@ def _shell(command: str, workdir: Path, named: dict[str, str | None]) -> tuple[s
         if tool == "head" and lines:
             out.update(start_line=1, end_line=lines)
         return "read_file", out
+    if tool == "pwd":
+        return "list_files", {"path": "."}
     if tool in ("ls", "tree", "dir"):
         return "list_files", {"path": relative_path(files[0], workdir) if files else "."}
     if tool == "find":

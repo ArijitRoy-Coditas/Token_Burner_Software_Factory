@@ -28,6 +28,7 @@ Flow:
 
 import base64
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -168,6 +169,8 @@ _TRANSIENT = re.compile(r"Could not resolve host|Connection (?:reset|refused|tim
                         r"Operation timed out|TLS|SSL|HTTP 5\d\d|The requested URL returned error: 5\d\d|"
                         r"early EOF|RPC failed|Temporary failure", re.IGNORECASE)
 NETWORK_RETRY_WAITS_S = (3, 10, 30)
+_REFUSED = re.compile(r"Permission to .* denied|403|Authentication failed|could not read Username|"
+                      r"Invalid username or password|denied to", re.IGNORECASE)
 
 
 def _git(workdir: Path, args: list[str], env: Mapping[str, str], token: str | None = None,
@@ -422,6 +425,7 @@ class GitHubVCS(LocalVCS):
         self.api_factory = api_factory
         self.web_url = web_url.rstrip("/")
         self.pushed: str | None = None  # the last branch pushed to GitHub
+        self.ssh = False  # switched to SSH after GitHub refused the token for a push (§23.49)
         # Builds the trail folder (factory-logs/, FACTORY.md) to publish with push_branch.
         self.trail: Callable[[], Path | None] | None = None
 
@@ -438,6 +442,22 @@ class GitHubVCS(LocalVCS):
             if origin.returncode == 0 and origin.stdout.strip():
                 return origin.stdout.strip()
         return f"{self.web_url}/{self.github.push_repo}.git"
+
+    def _remote(self, args: list[str], token: str | None) -> tuple[bool, str]:
+        """A git step against GitHub: HTTPS with the token, or SSH (your SSH key) once
+        GitHub refused the token, e.g. a token without write access (§23.49)."""
+        if not self.ssh:
+            ok, message = _git(self.repo_dir, args, self.env, token, self.web_url)
+            if ok or not _REFUSED.search(message) or self.web_url != WEB_URL:
+                return ok, message
+            self.ssh = True
+            _set_remote(self.repo_dir, FORK_REMOTE, f"git@github.com:{self.github.push_repo}.git", self.env)
+            self._log("commit", {"action": "switch_to_ssh", "ok": True,
+                                 "message": f"GitHub refused the token ({message[:160]}); using SSH"})
+        env = {**self.env, "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"}
+        if os.environ.get("SSH_AUTH_SOCK"):
+            env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]  # a socket path, not a secret
+        return _git(self.repo_dir, args, env)
 
     def _api(self, token: str) -> GitHubAPI:
         return (self.api_factory or GitHubAPI)(token)
@@ -466,8 +486,7 @@ class GitHubVCS(LocalVCS):
             self._log("commit", {"action": "backup", "branch": branch, "ok": False, "message": str(exc)})
             return
         ref = f"refs/heads/{branch}"
-        ok, message = _git(self.repo_dir, ["push", "--quiet", "--no-verify", "--force", FORK_REMOTE, f"{ref}:{ref}"],
-                           self.env, token, self.web_url)
+        ok, message = self._remote(["push", "--quiet", "--no-verify", "--force", FORK_REMOTE, f"{ref}:{ref}"], token)
         self._log("commit", {"action": "backup", "branch": branch, "remote": self.github.push_repo, "ok": ok,
                              "message": message if not ok else f"backed up to {self.branch_url(branch)}"})
 
@@ -485,15 +504,13 @@ class GitHubVCS(LocalVCS):
             sha, note = head, f" (trail not added: {exc})"
         else:
             note = ""
-        ok, message = _git(self.repo_dir, ["push", "--quiet", "--no-verify", FORK_REMOTE,
-                                           f"{sha}:refs/heads/{target}"], self.env, token, self.web_url)
+        ok, message = self._remote(["push", "--quiet", "--no-verify", FORK_REMOTE, f"{sha}:refs/heads/{target}"], token)
         return ok, (f"{target} is now {sha[:10]} on {self.github.push_repo}{note}" if ok else message)
 
     def _remote_head(self, target: str, token: str) -> str | None:
         """The remote ``target`` commit, fetched so it can be a parent; None if it has none."""
-        ok, _m = _git(self.repo_dir, ["fetch", "--quiet", "--no-tags", FORK_REMOTE,
-                                      f"+refs/heads/{target}:refs/factory/remote-{target}"], self.env, token,
-                      self.web_url)
+        ok, _m = self._remote(["fetch", "--quiet", "--no-tags", FORK_REMOTE,
+                               f"+refs/heads/{target}:refs/factory/remote-{target}"], token)
         if not ok:
             return None
         proc = run_git(self.repo_dir, ["rev-parse", "--verify", "-q", f"refs/factory/remote-{target}"], self.env)
@@ -538,8 +555,7 @@ class GitHubVCS(LocalVCS):
         except GitHubError as exc:
             return False, str(exc)
         ref = f"refs/heads/{branch}"
-        ok, message = _git(self.repo_dir, ["push", "--quiet", "--no-verify", FORK_REMOTE, f"{ref}:{ref}"],
-                           self.env, token, self.web_url)
+        ok, message = self._remote(["push", "--quiet", "--no-verify", FORK_REMOTE, f"{ref}:{ref}"], token)
         if ok:
             return True, f"pushed to {self.branch_url(branch)}"
         return False, message or "git push failed"
