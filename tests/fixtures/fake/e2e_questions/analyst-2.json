@@ -1,0 +1,34 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "spec_md": "# Spec: Subtract function\n\n## Goal\nAdd a subtract function to the calculator so callers can compute a minus b.\n\n## Users and scenarios\nA developer calls subtract(a, b) and gets a - b.\n\n## Functional behaviour\n1. subtract(a, b) returns a - b (AC-1).\n\n## API / data changes\nnone\n\n## UI changes\nnone\n\n## Rules that apply\nnone\n\n## Out of scope\nMultiplication and division.\n\n## Assumptions\nInputs are integers only (answered by a person).\n",
+        "acceptance": [
+          {
+            "id": "AC-1",
+            "statement": "subtract(a, b) returns a minus b",
+            "type": "logic",
+            "source_quote": "The subtract function returns a minus b",
+            "how_to_verify": "call subtract(5, 3) and check it equals 2"
+          }
+        ],
+        "assumptions": [],
+        "questions": [
+          {
+            "question": "A new question the rewrite must not ask",
+            "options": [
+              "x",
+              "y"
+            ],
+            "default": "x"
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 150,
+    "completion_tokens": 60
+  }
+}

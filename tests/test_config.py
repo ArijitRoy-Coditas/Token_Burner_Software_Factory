@@ -121,15 +121,18 @@ def test_all_errors_are_collected(tmp_path: Path, keys: None) -> None:
         assert any(e.startswith(fragment) for e in errors), (fragment, errors)
 
 
-def test_github_enabled_needs_run_token(tmp_path: Path, keys: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_github_token_env_is_not_a_config_error(tmp_path: Path, keys: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """§23.46: `gh auth login` is enough, so an unset run_token_env is not a config
+    error (doctor reports which token it found); enabled still needs upstream."""
     monkeypatch.delenv("FACTORY_GH_TOKEN", raising=False)
     raw = yaml.safe_load(ONE_MODEL)
     raw["github"] = {"enabled": True, "upstream": "https://github.com/o/r", "run_token_env": "FACTORY_GH_TOKEN"}
-    _, errors = validate_config(raw)
-    assert errors == ["github.run_token_env: environment variable FACTORY_GH_TOKEN is not set"]
-    monkeypatch.setenv("FACTORY_GH_TOKEN", "ghp_" + "a" * 36)
     config, errors = validate_config(raw)
     assert config is not None and errors == []
+    assert "FACTORY_GH_TOKEN" not in config.required_env_vars()
+    assert "FACTORY_GH_TOKEN" in config.env_var_names()  # still redacted
+    raw["github"] = {"enabled": True}
+    assert any("requires upstream" in e for e in validate_config(raw)[1])
 
 
 def test_setup_token_only_checked_when_required(keys: None, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -283,7 +283,9 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
     )
     runs = prior_runs
     installed: list[InstalledDependency] = []
-    requested_names: list[str] = []
+    # Packages the orchestrator installed for this task in earlier runs, also before a
+    # resume: their manifest and lockfile changes stay allowed (§23.49).
+    requested_names: list[str] = _earlier_installs(ctx, task.id)
     max_runs = ctx.config.limits.task_max_builder_runs
     rounds = reviewer_station.prior_rounds(ctx.store, task.id)
     review_kind: str | None = None
@@ -297,7 +299,8 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
         # Rebuilt each run: an install puts the worktree's new .venv on PATH.
         build_env = scrubbed_env(ctx.sandbox_home, extra=None, caches=ctx.caches, workdir=worktree)
         requests: list[DependencyRequest] = []
-        handler = _dependency_handler(ctx, worktree, build_env, installed, requested_names, requests)
+        handler = _dependency_handler(ctx, worktree, build_env, installed, requested_names, requests,
+                                      task_id=task.id)
         outcome = run_role(
             client=ctx.client, store=ctx.store, config=ctx.config, role="builder",
             model=ctx.config.model_for_role("builder"), output_model=BuilderOutput,
@@ -490,9 +493,22 @@ def _run_failed_note(status: str) -> str:
 # --- request_dependency handler (§10.5) ------------------------------------
 
 
+def _earlier_installs(ctx: BuildContext, task_id: str) -> list[str]:
+    """Names installed by ``request_dependency`` for ``task_id`` in earlier builder runs."""
+    from factory.events import read_events
+
+    try:
+        events = read_events(ctx.store.events_jsonl)
+    except Exception:  # noqa: BLE001
+        return []
+    return sorted({str(e.detail.get("name")) for e in events
+                   if e.type == "dependency" and e.task == task_id and e.detail.get("action") == "request"
+                   and e.detail.get("installed") and e.detail.get("name")})
+
+
 def _dependency_handler(ctx: BuildContext, worktree: Path, env: Mapping[str, str],
                         installed: list[InstalledDependency], requested_names: list[str],
-                        requests: list[DependencyRequest]):
+                        requests: list[DependencyRequest], task_id: str | None = None):
     """A conservative ``request_dependency`` handler. It records the request and,
     for JS/Python repos, attempts the ecosystem add command in the worktree. A
     failed or unsupported install is reported back to the Builder as text (the
@@ -501,14 +517,14 @@ def _dependency_handler(ctx: BuildContext, worktree: Path, env: Mapping[str, str
     """
     from factory.stations.dependencies import install_requested
 
-    def handler(name: str, version: str | None, reason: str) -> str:
-        message, ok = install_requested(ctx, worktree, env, name, version)
+    def handler(name: str, version: str | None, reason: str, folder: str | None = None) -> str:
+        message, ok = install_requested(ctx, worktree, env, name, version, folder=folder)
         requests.append(DependencyRequest(name=name, version=version, installed=ok))
         if ok:
             requested_names.append(name)
             installed.append(InstalledDependency(name=name, version=version))
         if ctx.events is not None:
-            ctx.events.emit("dependency", task=None, detail={
+            ctx.events.emit("dependency", task=task_id, detail={
                 "action": "request", "name": name, "version": version,
                 "installed": ok, "reason": reason,
             })

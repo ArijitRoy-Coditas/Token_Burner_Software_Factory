@@ -12,6 +12,7 @@ the matrix and turning any policy :class:`Denied` into ``DENIED: <reason>`` plus
 """
 
 import json
+from pathlib import Path
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -61,8 +62,12 @@ def _request_dependency(ctx: ToolContext, args: dict[str, Any]) -> str:
     version = version if isinstance(version, str) and version.strip() else None
     reason = args.get("reason")
     reason = reason if isinstance(reason, str) else ""
+    folder = args.get("folder")
+    folder = folder.strip().strip("/") if isinstance(folder, str) and folder.strip().strip("/.") else None
     if ctx.dependency_handler is None:
         raise Denied("dependency installation is not available in this run")
+    if folder:  # a sub-package (server/, client/ …), §23.48
+        return ctx.dependency_handler(name, version, reason, folder=folder)  # type: ignore[call-arg]
     return ctx.dependency_handler(name, version, reason)
 
 
@@ -158,7 +163,9 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
         "description": "Ask the orchestrator to install a dependency; it is checked and installed.",
         "parameters": {
             "type": "object",
-            "properties": {"name": _STR, "version": _STR, "reason": _STR},
+            "properties": {"name": _STR, "version": _STR, "reason": _STR,
+                           "folder": {"type": "string", "description": "the folder whose package.json gets it, "
+                                      "e.g. server or client, when the repo has several; omit for the repo root"}},
             "required": ["name", "reason"],
         },
     },
@@ -323,6 +330,8 @@ def tool_schemas(tool_names: list[str], output_model: type[BaseModel] | None, *,
 # names (or ours behind a "functions." prefix). Map them onto our tools; the
 # result tells the model the real name (§23.15). (target tool, argument renames)
 TOOL_ALIASES: dict[str, tuple[str, dict[str, str]]] = {
+    "run_test": ("run", {"test": "name"}),
+    "run_tests": ("run", {"test": "name"}),
     "repo_browser.list_files": ("list_files", {}),
     "repo_browser.print_tree": ("list_files", {}),
     "repo_browser.open_file": ("read_file", {"line_start": "start_line", "line_end": "end_line"}),
@@ -342,7 +351,10 @@ def resolve_alias(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]
         if rest is None or (rest not in HANDLERS and rest != FINISH):
             return None
         target, renames = rest, {}
-    return target, {renames.get(k, k): v for k, v in args.items()}
+    out = {renames.get(k, k): v for k, v in args.items()}
+    if target == "run" and not out.get("name"):
+        out["name"] = "test"  # run_test / run_tests with no name: the test suite
+    return target, out
 
 
 # --- dispatch -------------------------------------------------------------
@@ -366,10 +378,54 @@ QA_DENIAL = (
 )
 
 
+def _manifest_note(ctx: ToolContext, raw: str) -> str:
+    """Registry check of a package.json the agent just wrote (§23.49). Never raises."""
+    try:
+        from factory.tools.manifest_check import check_package_json
+
+        base = Path(ctx.write_base or ctx.workdir)
+        return check_package_json(base / raw, base, ctx.env)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+_PATH_TOOLS = frozenset({"read_file", "write_file", "edit_file", "list_files", "search"})
+
+
+def _our_arg_names(name: str, args: dict[str, Any], workdir: Path) -> dict[str, Any]:
+    """Our own tools called with another harness's argument names (file_path,
+    old_string …) or an absolute /workspace/ path: map them (§23.49)."""
+    if name not in _PATH_TOOLS:
+        return args
+    from factory.tools import foreign
+
+    mapped = foreign.translate(name, args, workdir)
+    if not isinstance(mapped, tuple) or mapped[0] != name:
+        return args
+    merged = {**args, **{k: v for k, v in mapped[1].items() if v is not None and v != ""}}
+    for key in ("file_path", "absolute_path", "filename", "old_string", "new_string", "offset", "limit"):
+        merged.pop(key, None)
+    if isinstance(merged.get("path"), str):
+        merged["path"] = foreign.relative_path(merged["path"], workdir)
+    return merged
+
+
 class Registry:
     """Dispatches tool calls for one engine, enforcing the §8.4 matrix."""
 
     def execute(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
+        if call.name == "run":  # run {"command": "ls -la"}: a shell habit, not a command name (§23.49)
+            args, error = _parse_args(call.arguments)
+            name = args.get("name") if not error else None
+            if isinstance(name, str) and name in HANDLERS and name != "run":  # run {"name": "diff"}
+                return self.execute(ToolCall(call.id, name, json.dumps(
+                    {k: v for k, v in args.items() if k not in ("name", "arg")})), ctx)
+            if not error and isinstance(name, str) and name in ("run", "shell", "bash", "command", "exec") \
+                    and isinstance(args.get("arg"), str):
+                args = {"command": args["arg"]}
+            if not error and isinstance(args.get("command"), str) and not args.get("name"):
+                foreign_call = ToolCall(call.id, "run_shell_command", call.arguments)
+                return self._foreign(foreign_call, args, ctx) or self._deny(ctx, call, "run needs a command 'name'")
         if call.name != FINISH and call.name not in HANDLERS:
             aliased = self._aliased(call, ctx)
             if aliased is not None:
@@ -384,12 +440,17 @@ class Registry:
                 reason += FINISH_ONLY_DENIAL
             elif role == "qa":
                 reason += QA_DENIAL
+            elif call.name == "run":
+                reason += (". Nothing can be run yet (no test or build command is set; in a new project the "
+                           "factory installs dependencies and works out the commands after you finish). Write the "
+                           "code and its tests, then call finish: the gate runs everything. Do not call run again")
             return self._deny(ctx, call, reason)
         if call.name not in HANDLERS:
             return self._deny(ctx, call, f"unknown tool {call.name!r}")
         args, error = _parse_args(call.arguments)
         if error:
             return ToolOutcome(f"error: {error}", parse_error=True)
+        args = _our_arg_names(call.name, args, Path(ctx.workdir))
         try:
             content = HANDLERS[call.name](ctx, args)
         except Denied as exc:
@@ -399,12 +460,17 @@ class Registry:
         self._log(ctx, "tool_call", call, {"tool": call.name, "args": _summary(args)})
         if call.name in WRITE_TOOLS and ctx.after_write is not None:
             _after_write(ctx, call.name, args)
+        if call.name in ("write_file", "edit_file") and str(args.get("path", "")).endswith("package.json") \
+                and not content.startswith("error"):
+            content += _manifest_note(ctx, str(args["path"]))
         return ToolOutcome(content)
 
     def _aliased(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome | None:
         """Run a foreign-named call as our tool, with a note naming the real tool."""
         args, error = _parse_args(call.arguments)
         alias = None if error else resolve_alias(call.name, args)
+        if alias is None and not error:
+            return self._foreign(call, args, ctx)
         if alias is None:
             return None
         target, renamed = alias
@@ -412,6 +478,40 @@ class Registry:
         if outcome.is_finish:
             return outcome
         note = f"(there is no tool {call.name!r}; this ran as {target!r}. Call {target!r} next time.)\n"
+        return ToolOutcome(note + outcome.content, denied=outcome.denied, parse_error=outcome.parse_error)
+
+    def _foreign(self, call: ToolCall, args: dict[str, Any], ctx: ToolContext) -> ToolOutcome | None:
+        """Other harnesses' tool names (glob, run_shell_command, …) as ours (§23.49)."""
+        from factory.sandbox.paths import resolve_read
+        from factory.tools import foreign
+
+        allowed = set(ctx.job.tools) & set(ROLE_TOOLS.get(ctx.job.role, ()))
+        commands = ctx.commands
+        named = ({"test": commands.test, "build": commands.build, "lint": commands.lint, "setup": commands.setup}
+                 if commands is not None and "run" in allowed else {})
+        result = foreign.translate(call.name, args, Path(ctx.workdir), named)
+        if result is None:
+            return None
+        if isinstance(result, str):
+            return self._deny(ctx, call, result)
+        target, renamed = result
+        if target == "glob":
+            if "list_files" not in allowed:
+                return self._deny(ctx, call, f"tool {call.name!r} is not available to role {ctx.job.role!r}")
+            try:
+                base = resolve_read(Path(ctx.workdir), str(renamed.get("path") or "."))
+                content = foreign.glob_files(Path(ctx.workdir), base, str(renamed.get("pattern") or "*"))
+            except Denied as exc:
+                return self._deny(ctx, call, str(exc))
+            except (ValueError, OSError) as exc:
+                return ToolOutcome(f"error: {exc}")
+            self._log(ctx, "tool_call", call, {"tool": "glob", "args": _summary(renamed)})
+            return ToolOutcome(content)
+        outcome = self.execute(ToolCall(call.id, target, json.dumps(renamed, ensure_ascii=False)), ctx)
+        if outcome.is_finish:
+            return outcome
+        note = f"(there is no tool {call.name!r}; this ran as {target!r} {json.dumps(renamed)[:200]}. " \
+               f"Call {target!r} next time.)\n"
         return ToolOutcome(note + outcome.content, denied=outcome.denied, parse_error=outcome.parse_error)
 
     def _finish(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:

@@ -4,6 +4,7 @@ Validation collects ALL problems (AC-1.1) and checks env vars only through
 ``secrets.is_set``: this module never reads a secret value.
 """
 
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Annotated, Any, Literal
@@ -168,12 +169,22 @@ class UiChecksConfig(_Section):
 
 
 class GitHubConfig(_Section):
+    """GitHub (§13, §23.46). ``--repo`` may also be a GitHub URL or ``owner/repo``,
+    with or without ``enabled``. The token: ``run_token_env`` / ``setup_token_env``
+    when set, else ``GH_TOKEN`` / ``GITHUB_TOKEN``, else the GitHub CLI's login
+    (``gh auth login``); ``factory doctor`` reports which one it found."""
+
     enabled: bool = False
-    upstream: str | None = None
-    fork: bool = True
+    upstream: str | None = None  # used when `factory run` / `setup-repo` get no repo
+    fork: bool = True  # fork first (never for a repo you own); false: push to upstream itself
     setup_token_env: str | None = None
     run_token_env: str | None = None
-    pr_base: str = "main"
+    pr_base: str | None = None  # null: the upstream repo's default branch
+    pr_target: Literal["fork", "upstream", "none"] = "fork"  # where the pull request is opened
+    # Push the work to this branch of push_repo after every merged task and at the end,
+    # e.g. "main" when the last commit on main is what counts (§23.49). Fast-forward
+    # only; the factory's trail (factory-logs/, FACTORY.md) rides on top of it.
+    push_branch: str | None = None
     auto_merge: bool = False
     commit_artifacts: bool = False
     wait_for_ci_minutes: Positive = 20
@@ -181,25 +192,56 @@ class GitHubConfig(_Section):
 
     @model_validator(mode="after")
     def _enabled_needs_fields(self) -> "GitHubConfig":
-        if self.enabled:
-            missing = [f for f in ("upstream", "run_token_env") if not getattr(self, f)]
-            if missing:
-                raise ValueError(f"enabled github requires {' and '.join(missing)}")
+        if self.enabled and not self.upstream:
+            raise ValueError("enabled github requires upstream (owner/repo or its URL)")
         return self
+
+
+class FloorConfig(_Section):
+    """Factory Floor, the organisers' live screen (§23.49): pipeline at start, a heartbeat
+    every minute, done at the end. Off until url is set; the token is a secret."""
+
+    url: str | None = None  # e.g. http://SERVER:8787/v1/events
+    token_env: str | None = "FACTORY_FLOOR_TOKEN"
+    every_seconds: Positive = 60
 
 
 class CacheConfig(_Section):
     enabled: bool = False
 
 
+_ENV_NAME = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+EnvName = Annotated[str, Field(pattern=_ENV_NAME)]
+# The factory sets these itself (§10.3); a project setting must not replace them.
+RESERVED_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "CI", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH",
+                "VIRTUAL_ENV", "GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "NODE_OPTIONS"}
+_SECRET_LOOKING = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIALS?)$", re.IGNORECASE)
+
+
 class SandboxConfig(_Section):
     mode: Literal["local", "docker"] = "local"
     docker_image: str | None = None
+    # What the project's tests and app need from the environment (§10.3, §23.47), e.g. a
+    # Postgres test database. pass_env: names whose values come from the secrets file or
+    # the terminal (DATABASE_URL, PGPASSWORD …); env: plain, non-secret values (NODE_ENV).
+    pass_env: list[EnvName] = []
+    env: dict[EnvName, str] = {}
 
     @model_validator(mode="after")
     def _docker_needs_image(self) -> "SandboxConfig":
         if self.mode == "docker" and not self.docker_image:
             raise ValueError("mode 'docker' requires docker_image")
+        return self
+
+    @model_validator(mode="after")
+    def _project_env(self) -> "SandboxConfig":
+        reserved = sorted((set(self.pass_env) | set(self.env)) & RESERVED_ENV)
+        if reserved:
+            raise ValueError(f"the factory sets {', '.join(reserved)} itself; remove it from pass_env/env")
+        secret = sorted(n for n in self.env if _SECRET_LOOKING.search(n))
+        if secret:
+            raise ValueError(f"{', '.join(secret)} looks secret: put its value in ~/.config/factory/secrets.env "
+                             "and list the name under sandbox.pass_env instead of sandbox.env")
         return self
 
 
@@ -215,6 +257,7 @@ class FactoryConfig(_Section):
     ui_checks: UiChecksConfig = Field(default_factory=UiChecksConfig)
     qa: QAConfig = Field(default_factory=QAConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
+    floor: FloorConfig = Field(default_factory=FloorConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
@@ -257,21 +300,29 @@ class FactoryConfig(_Section):
 
     def required_env_vars(self) -> list[str]:
         """Secret env var names a run with this config needs (non-fake providers of
-        used models; the GitHub run token if enabled). Names only, never values."""
+        used models). Names only, never values. A GitHub token is not required here:
+        a `gh auth login` is enough, and doctor reports which token it found."""
         names: list[str] = []
         for model in self.used_models():
             provider = self.providers[self.models[model].provider]
             if provider.type != "fake" and provider.api_key_env and provider.api_key_env not in names:
                 names.append(provider.api_key_env)
-        if self.github.enabled and self.github.run_token_env:
-            names.append(self.github.run_token_env)
         return names
 
     def env_var_names(self) -> list[str]:
         """Every configured ``*_env`` name (for redaction)."""
         names = [p.api_key_env for p in self.providers.values() if p.api_key_env]
-        names += [n for n in (self.github.setup_token_env, self.github.run_token_env) if n]
+        names += [n for n in (self.github.setup_token_env, self.github.run_token_env, self.floor.token_env) if n]
         return names
+
+    @model_validator(mode="after")
+    def _no_factory_keys_in_the_sandbox(self) -> "FactoryConfig":
+        """Model and GitHub keys never reach a project's tests or app (§10.3)."""
+        leaked = sorted(set(self.sandbox.pass_env) & set(self.env_var_names()))
+        if leaked:
+            raise ValueError(f"sandbox.pass_env: {', '.join(leaked)} is a factory key and is never passed "
+                             "to the project's tests or app")
+        return self
 
     @model_validator(mode="after")
     def _nvidia_thinking_only_on_nim(self) -> "FactoryConfig":
@@ -408,8 +459,6 @@ def _check_env(raw: dict[str, Any], require_setup_token: bool) -> list[str]:
         if isinstance(provider, dict) and provider.get("type", "openai") != "fake":
             errors += _missing_env(f"providers.{name}.api_key_env", provider.get("api_key_env"))
     github = _mapping(raw, "github")
-    if github.get("enabled") is True:
-        errors += _missing_env("github.run_token_env", github.get("run_token_env"))
     if require_setup_token:
         name = github.get("setup_token_env")
         if not name:

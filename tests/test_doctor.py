@@ -104,12 +104,18 @@ def test_configured_engine_and_sandbox_make_binaries_required(tmp_path: Path) ->
     assert checks["binary docker"].status == "fail"
 
 
-def test_github_enabled_fails_until_built(tmp_path: Path) -> None:
+def test_github_check_skips_local_and_reports_a_missing_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from factory import secrets
+
+    for name in ("GH", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(secrets.shutil, "which", lambda name: None)  # no gh CLI either
     off = FactoryConfig.model_validate(_fake_raw(tmp_path))
     on = FactoryConfig.model_validate(_fake_raw(
         tmp_path, github={"enabled": True, "upstream": "https://github.com/o/r", "run_token_env": "GH"}))
     assert check_github(off)[0].status == "skip"
-    assert check_github(on)[0].status == "fail"
+    missing = check_github(on)[0]
+    assert missing.status == "fail" and "gh auth login" in missing.detail
 
 
 # --- repo smoke check -------------------------------------------------------

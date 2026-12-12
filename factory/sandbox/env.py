@@ -9,6 +9,7 @@ every run and worktree), and a workdir's installed ``.venv`` and
 """
 
 import os
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -34,6 +35,30 @@ IN_PROJECT_VENVS = {"POETRY_VIRTUALENVS_IN_PROJECT": "true", "PIPENV_VENV_IN_PRO
 # by Python on a whole-second mtime + size check, so a quick same-size edit would
 # be tested as stale code; it would also be committed by commit-before-gate.
 FIXED_VARS = {"TERM": "dumb", "CI": "true", "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+# The project's own variables (config ``sandbox.pass_env`` / ``sandbox.env``, §23.47),
+# e.g. DATABASE_URL for a Postgres test database. Set once per process by
+# ``apply_project_env``; every scrubbed env (agent commands, gates, QA's app) gets them.
+_project_env: dict[str, str] = {}
+_project_lock = threading.Lock()
+
+
+def apply_project_env(config: "FactoryConfig") -> dict[str, str]:  # noqa: F821
+    """Load the configured project variables for every later ``scrubbed_env``.
+    Returns the names and values set (values only for the caller's own use)."""
+    from factory import secrets
+
+    values = {**secrets.passthrough_env(config.sandbox.pass_env), **config.sandbox.env}
+    with _project_lock:
+        _project_env.clear()
+        _project_env.update(values)
+    return dict(values)
+
+
+def project_env() -> dict[str, str]:
+    with _project_lock:
+        return dict(_project_env)
 
 
 def cache_env(caches: Path) -> dict[str, str]:
@@ -86,6 +111,7 @@ def scrubbed_env(
     source = os.environ if source is None else source
     Path(sandbox_home).mkdir(parents=True, exist_ok=True)
     env = {name: source[name] for name in PASS_THROUGH + PASS_IF_SET if source.get(name)}
+    env.update(project_env())
     env.update({"HOME": str(sandbox_home), **FIXED_VARS})
     if caches is not None:
         env.update(cache_env(caches))

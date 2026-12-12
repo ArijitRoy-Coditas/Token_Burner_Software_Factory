@@ -94,7 +94,7 @@ export interface TranscriptPage { records: TranscriptRecord[]; next: number; tot
 
 /** `/api/repo-check`: what the New run path points at. */
 export interface RepoCheck {
-  state: "blank" | "missing" | "empty" | "git" | "not_git" | "not_dir" | "error";
+  state: "blank" | "missing" | "empty" | "git" | "github" | "not_git" | "not_dir" | "error";
   path?: string;
   files?: number | null;
   message: string;

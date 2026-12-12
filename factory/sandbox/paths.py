@@ -23,6 +23,7 @@ Every rejection raises :class:`Denied`; the tool layer turns it into
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 __all__ = [
@@ -47,9 +48,15 @@ _SECRET_BASENAMES = frozenset({
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".pkcs12", ".keystore", ".jks")
 
 
+ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", "example.env",
+                           ".env.defaults"})
+
+
 def is_secret_file(name: str) -> bool:
     """True for ``.env*`` files, private keys and other credential files."""
     lower = name.lower()
+    if lower in ENV_TEMPLATES:
+        return False  # committed templates with placeholder values, not secrets (§23.49)
     if lower.startswith(".env") or lower.endswith(".env"):
         return True
     if name in _SECRET_BASENAMES:
@@ -129,12 +136,18 @@ def resolve_read(workdir: Path, raw: str) -> Path:
     return target
 
 
-def resolve_write(write_base: Path, raw: str) -> Path:
-    """Absolute real path for a write under ``write_base``. Raises :class:`Denied`."""
+TEST_CONFIG_REASON = "test-runner configuration"
+
+
+def resolve_write(write_base: Path, raw: str,
+                  may_create: "Callable[[PurePosixPath, str], bool] | None" = None) -> Path:
+    """Absolute real path for a write under ``write_base``. Raises :class:`Denied`.
+    ``may_create(rel, reason)`` may lift a protection (a new project creating its
+    test-runner config, §23.49); secrets and escapes are never lifted."""
     _reject_absolute(raw)
     target, rel = _resolve_within(write_base, raw)
     _reject_secret(target)
     reason = deny_write_reason(rel)
-    if reason:
+    if reason and not (may_create is not None and may_create(rel, reason)):
         raise Denied(reason)
     return target

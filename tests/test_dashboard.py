@@ -503,3 +503,21 @@ def test_bugs_endpoint_serves_the_bug_book(setup) -> None:
     assert body["bugs"][0]["status"] == "fixed" and body["bugs"][0]["history"][0]["who"] == "qa"
     (Path(store.run_dir) / "bugs.json").write_text("{broken", encoding="utf-8")
     assert client.get("/api/bugs").json() == {"bugs": []}
+
+
+def test_a_github_repo_is_accepted_and_passed_to_factory_run(setup, tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """§23.46: the New run form takes https://github.com/owner/repo (or owner/repo when no such
+    local folder exists); `factory run --repo` forks and clones it."""
+    _, client, _, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    check = _check(client, "https://github.com/acme/shop")
+    assert check["state"] == "github" and "acme/shop" in check["message"]
+    (tmp_path / "acme" / "local").mkdir(parents=True)
+    assert _check(client, "acme/local")["state"] != "github"  # a local folder wins
+    resp = _new_run(client, "https://github.com/acme/shop")
+    assert resp.status_code == 200, resp.text
+    argv = launcher.calls[0][0]
+    assert argv[argv.index("--repo") + 1] == "acme/shop"
+    refused = _new_run(client, "acme/shop", create_project=True)
+    assert refused.status_code == 400 and "GitHub repo" in refused.json()["detail"]

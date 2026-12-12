@@ -110,9 +110,32 @@ def write_file(ctx: ToolContext, args: dict[str, object]) -> str:
     content = args.get("content", "")
     if not isinstance(content, str):
         raise ValueError("write_file 'content' must be a string")
-    target = resolve_write(ctx.write_base, raw)
+    target = resolve_write(ctx.write_base, raw, new_project_may_create(ctx))
     if target.exists():
         return f"error: {raw!r} already exists; use edit_file to change it"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"wrote {raw} ({len(content)} bytes)"
+
+
+def new_project_may_create(ctx: ToolContext):  # noqa: ANN201 - Callable[[PurePosixPath, str], bool] | None
+    """In a new project (§23.17) the Builder creates the test-runner config itself: a
+    config file that did not exist at the task's base commit may be written. One that
+    existed stays protected, so a later task can never loosen it (§23.49)."""
+    if ctx.commands is None or not ctx.commands.new_project:
+        return None
+    from factory.sandbox.paths import TEST_CONFIG_REASON
+
+    def allow(rel, reason: str) -> bool:  # noqa: ANN001
+        if TEST_CONFIG_REASON not in reason:
+            return False
+        if not ctx.diff_base:
+            return True
+        import subprocess
+
+        proc = subprocess.run(["git", "-C", str(ctx.workdir), "cat-file", "-e", f"{ctx.diff_base}:{rel.as_posix()}"],
+                              capture_output=True, env=dict(ctx.env) or None)
+        return proc.returncode != 0  # not in the base commit: the task creates it
+
+    return allow
+

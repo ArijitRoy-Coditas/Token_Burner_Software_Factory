@@ -60,7 +60,7 @@ def test_exclude_is_idempotent(tmp_path: Path) -> None:
     exclude.write_text("# keep me")  # no trailing newline
     exclude_linked_dirs(clone)
     exclude_linked_dirs(clone)
-    assert exclude.read_text().splitlines() == ["# keep me", "/node_modules", "/.venv"]
+    assert exclude.read_text().splitlines() == ["# keep me", "/node_modules", "/.venv", "node_modules"]
 
 
 def test_exclude_needs_a_git_dir(tmp_path: Path) -> None:

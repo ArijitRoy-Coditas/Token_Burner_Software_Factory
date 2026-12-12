@@ -714,6 +714,11 @@ def inspect_repo_path(ctx: DashboardContext, raw: str) -> dict[str, Any]:
     ``state`` is blank | missing | empty | git | not_git | not_dir."""
     if not raw.strip():
         return {"state": "blank", "path": "", "files": None, "message": ""}
+    github = _github_repo(ctx, raw)
+    if github:
+        return {"state": "github", "path": raw.strip(), "files": None,
+                "message": f"GitHub repo {github}: the run forks it (unless it is yours), clones it, pushes its "
+                           "branch and opens a pull request."}
     repo = resolve_repo_path(ctx, raw)
     out: dict[str, Any] = {"path": str(repo), "files": None}
     if _can_create(repo):
@@ -733,8 +738,21 @@ def inspect_repo_path(ctx: DashboardContext, raw: str) -> dict[str, Any]:
     return out
 
 
+def _github_repo(ctx: DashboardContext, raw: str) -> str | None:
+    """``owner/repo`` when ``raw`` names a GitHub repo and no local folder (§23.46)."""
+    from factory.vcs.github import GitHubError, is_github_source, parse_repo
+
+    text = raw.strip()
+    if not is_github_source(text, cwd=ctx.cwd):
+        return None
+    try:
+        return parse_repo(text).full_name
+    except GitHubError:
+        return None
+
+
 def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
-                  create_project: bool = False) -> tuple[Path, FactoryConfig]:
+                  create_project: bool = False) -> tuple[Path | str, FactoryConfig]:
     """Validate a New run request; returns the resolved repo path and the config.
     Raises HTTPException(400).
     Creates nothing: a new project is made by ``init_new_project`` after every check passed."""
@@ -744,6 +762,11 @@ def check_new_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         raise HTTPException(400, f"the ticket is larger than {MAX_TICKET_BYTES} bytes")
     if not repo_path.strip():
         raise HTTPException(400, "the repo path is empty")
+    github = _github_repo(ctx, repo_path)
+    if github:  # `factory run --repo owner/repo` forks and clones it (§23.46)
+        if create_project:
+            raise HTTPException(400, f"{github} is a GitHub repo; \"Create new project\" is for a local folder")
+        return github, config_with_keys(ctx)
     repo = resolve_repo_path(ctx, repo_path)
     if _can_create(repo):
         if not create_project:
@@ -788,7 +811,7 @@ def init_new_project(ctx: DashboardContext, repo: Path) -> None:
         raise HTTPException(500, f"could not create a git project at {repo}: {exc}") from exc
 
 
-def run_argv(ctx: DashboardContext, ticket: Path, repo: Path, run_id_file: Path) -> list[str]:
+def run_argv(ctx: DashboardContext, ticket: Path, repo: Path | str, run_id_file: Path) -> list[str]:
     """``factory run`` with the dashboard's own config; no dashboard of its own."""
     return [
         sys.executable, "-m", "factory.cli", "run",
@@ -801,7 +824,7 @@ def run_argv(ctx: DashboardContext, ticket: Path, repo: Path, run_id_file: Path)
 def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
               create_project: bool = False) -> Launch:
     repo, config = check_new_run(ctx, ticket_text, repo_path, create_project)
-    if create_project:
+    if create_project and isinstance(repo, Path):
         init_new_project(ctx, repo)
     launch = _new_launch(ctx)
     ticket = launch.dir / "ticket.md"

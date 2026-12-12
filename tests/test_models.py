@@ -363,3 +363,25 @@ def test_invalid_questions(q: dict[str, Any]) -> None:
 def test_task_state_counts_builder_runs() -> None:
     state = m.TaskState(id="T1", title="t")
     assert (state.status, state.builder_runs, state.review_rounds) == ("pending", 0, 0)
+
+
+def test_source_quote_may_join_exact_excerpts_with_an_ellipsis() -> None:
+    """§23.44: a criterion from several places quotes each one exactly."""
+    ticket = "The manager can APPROVE or REJECT it, and a comment is required.\nOther text.\nThe balance is deducted only on approval."
+
+    def crit(quote: str) -> m.AcceptanceCriterion:
+        return m.AcceptanceCriterion(id="AC-1", statement="s", type="api", source_quote=quote, how_to_verify="v")
+
+    ok = [
+        "The manager can APPROVE or REJECT it … The balance is deducted only on approval.",
+        "The manager can APPROVE or REJECT it... The balance is deducted",
+        "… is deducted only on approval.",
+    ]
+    bad = [
+        "The manager can APPROVE or REJECT it … The balance is deducted on approval.",  # a word dropped
+        "The manager … balance",  # a one-word part
+        " … ".join(["is deducted"] * 9),  # too many parts
+        "…",
+    ]
+    assert m.check_source_quotes([crit(q) for q in ok], ticket) == []
+    assert len(m.check_source_quotes([crit(q) for q in bad], ticket)) == len(bad)

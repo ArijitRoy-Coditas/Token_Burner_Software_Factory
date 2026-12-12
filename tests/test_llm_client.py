@@ -13,6 +13,7 @@ from factory.llm.cache import ResponseCache
 from factory.llm.client import (
     EMPTY_REMINDER,
     MIN_MAX_TOKENS,
+    PROMPT_ESTIMATE_MARGIN,
     ContextTooLargeForProvider,
     RETRY_AFTER_MAX_S,
     ModelCallFailed,
@@ -687,6 +688,41 @@ def test_grown_max_tokens_respects_tpm(tmp_path: Path) -> None:
     with make_client(_cap_config(tmp_path, tpm=3000, max_tokens=1000), router) as client:
         _chat(client, messages=_prompt(1500))  # doubling wants 2000; only 1500 fits
     assert [b["max_tokens"] for b in router.bodies()] == [1000, 1500]
+
+
+# --- max_tokens cap from the model's context (§9.1) -------------------------
+
+
+def test_large_max_tokens_is_capped_by_context_room(tmp_path: Path) -> None:
+    """max_tokens set to the whole context means "all the room the prompt leaves"."""
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None, max_tokens=128000), router) as client:
+        _chat(client, messages=_prompt(40000))
+    assert router.bodies()[0]["max_tokens"] == 128000 - 40000 - int(40000 * PROMPT_ESTIMATE_MARGIN)
+
+
+def test_context_cap_never_raises_max_tokens(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None, max_tokens=8192), router) as client:
+        _chat(client, messages=_prompt(1000))
+    assert router.bodies()[0]["max_tokens"] == 8192
+
+
+def test_overfull_context_still_sends_the_floor(tmp_path: Path) -> None:
+    """A prompt that fills the context is not refused here: the provider's context-length
+    error drives the trim path."""
+    router = Router(main_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None, max_tokens=128000), router) as client:
+        _chat(client, messages=_prompt(120000))
+    assert router.bodies()[0]["max_tokens"] == MIN_MAX_TOKENS
+
+
+def test_truncated_at_the_full_context_room_falls_back_without_growing(tmp_path: Path) -> None:
+    router = Router(main_test=[ok(content=None, finish_reason="length")], second_test=[ok(content="from other")])
+    with make_client(_cap_config(tmp_path, tpm=None, max_tokens=128000), router) as client:
+        response = _chat(client, messages=_prompt(1000))
+    assert response.content == "from other"  # no room to double: straight to the fallback
+    assert [r.url.host for r in router.requests] == ["main.test", "second.test"]
 
 
 def test_ping_reports_tpm_too_small(tmp_path: Path) -> None:

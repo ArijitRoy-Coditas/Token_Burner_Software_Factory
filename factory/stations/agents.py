@@ -155,6 +155,6 @@ def _tools(role: str, commands: Commands | None, task_check: str | None) -> list
     from factory.tools.run import runnable_names
 
     tools = tools_for_role(role)
-    if "run" in tools and not runnable_names(commands, task_check):
+    if "run" in tools and not runnable_names(commands, task_check):  # install counts (new project)
         tools = [t for t in tools if t != "run"]
     return tools

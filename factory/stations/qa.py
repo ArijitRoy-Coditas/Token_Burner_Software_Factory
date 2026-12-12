@@ -231,7 +231,7 @@ def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir
     required = [c.id for c in criteria if c.type in REQUIRED_TYPES]
     known = [c.id for c in criteria]
     listed = run_git(workdir, ["ls-files"], git_env).stdout.splitlines()
-    session = QASession(workdir=workdir, env=env, configured_start=commands.start,
+    session = QASession(workdir=workdir, env=env, configured_start=commands.start, setup=commands.setup,
                         start_timeout_s=float(config.qa.start_timeout_seconds),
                         request_timeout_s=float(config.qa.request_timeout_seconds),
                         project_files=frozenset(listed))

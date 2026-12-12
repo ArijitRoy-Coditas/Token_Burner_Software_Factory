@@ -3,6 +3,9 @@ or from the secrets file (``~/.config/factory/secrets.env``, §15 Models).
 
 - ``get(name)``: the value. Only ``llm/client.py``, ``vcs/github.py`` and
   ``engines/opencode.py`` may call it.
+- ``github_token(names)``: the GitHub token (configured names, then ``GH_TOKEN`` /
+  ``GITHUB_TOKEN``, then the GitHub CLI's login via ``gh auth token``). Only
+  ``vcs/github.py`` may call it; the value is redacted like any other secret.
 - ``is_set(name)``: a bool. Used by ``config.py``; never exposes the value.
 - ``redaction_values()`` / ``redact()``: used by the event and transcript writers.
 - ``load_file`` / ``save_key`` / ``remove_key`` / ``key_hint`` / ``child_env``: the dashboard's
@@ -13,8 +16,11 @@ or from the secrets file (``~/.config/factory/secrets.env``, §15 Models).
 
 import os
 import re
+import shutil
+import subprocess
 import threading
 import uuid
+from collections.abc import Callable
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -49,6 +55,7 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _registered: set[str] = set()
 _lock = threading.Lock()
 _file_values: dict[str, str] = {}  # loaded from the secrets file (load_file)
+_found_values: set[str] = set()  # secrets read from elsewhere (``gh auth token``): redacted too
 
 DEFAULT_SECRETS_FILE = Path("~/.config/factory/secrets.env")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -80,6 +87,70 @@ def get(name: str) -> str:
 def is_set(name: str) -> bool:
     """True if ``name`` is set and non-empty (secrets file or env). Never returns the value."""
     return bool(_value(name))
+
+
+# --- GitHub token (§13, §23.46) ---------------------------------------------
+
+GITHUB_FALLBACK_ENV = ("GH_TOKEN", "GITHUB_TOKEN")
+GH_CLI_TIMEOUT_S = 15
+
+
+def github_token(
+    names: Iterable[str | None] = (),
+    *,
+    which: Callable[[str], str | None] | None = None,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, str] | None:
+    """``(token, where it came from)`` for GitHub, or None. Looks at ``names`` (the
+    configured env vars, secrets file first), then ``GH_TOKEN`` / ``GITHUB_TOKEN``,
+    then the GitHub CLI's own login (``gh auth token``), so ``gh auth login`` is
+    enough. The source is a name or ``gh auth token``, never the value."""
+    for name in [*(n for n in names if n), *GITHUB_FALLBACK_ENV]:
+        value = _value(name)
+        if value and value.strip():
+            register_names([name])
+            return value.strip(), name
+    gh = (which or shutil.which)("gh")
+    if not gh:
+        return None
+    try:
+        proc = (run or subprocess.run)([gh, "auth", "token"], capture_output=True, text=True, timeout=GH_CLI_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    token = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not token or any(c.isspace() for c in token):
+        return None
+    with _lock:
+        _found_values.add(token)
+    return token, "gh auth token"
+
+
+# --- the project's own environment (§10.3, §23.47) --------------------------
+
+_URL_USERINFO = re.compile(r"://([^/@\s:]+:[^/@\s]+@)")
+# Wider than _SECRET_NAME_RE: PGPASSWORD, MYSQL_PWD … have no underscore before the word.
+PROJECT_SECRET_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIALS?)$", re.IGNORECASE)
+
+
+def passthrough_env(names: Iterable[str]) -> dict[str, str]:
+    """Values of the env vars ``sandbox.pass_env`` lists (secrets file first, then the
+    environment), for the project's tests and app, e.g. ``DATABASE_URL``. Missing names
+    are left out. Secret-looking names, and any ``user:password@`` inside a URL value
+    (plus that whole value), are redacted from logs and transcripts. Called only by
+    ``sandbox/env.py``; config validation keeps model and GitHub keys out."""
+    out: dict[str, str] = {}
+    for name in names:
+        value = _value(name)
+        if not value:
+            continue
+        out[name] = value
+        if PROJECT_SECRET_NAME_RE.search(name):
+            register_names([name])
+        userinfo = _URL_USERINFO.search(value)
+        if userinfo:
+            with _lock:
+                _found_values.update({value, userinfo.group(1)})
+    return out
 
 
 # --- secrets file -----------------------------------------------------------
@@ -233,6 +304,7 @@ def redaction_values() -> list[str]:
     values = {os.environ.get(n, "") for n in names}
     with _lock:
         values.update(_file_values.values())
+        values.update(_found_values)
     return sorted((v for v in values if len(v) >= MIN_REDACT_LENGTH), key=len, reverse=True)
 
 

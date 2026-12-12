@@ -40,7 +40,42 @@ uv run --frozen factory run --config factory.nvidia-qa.example.yaml --repo /tmp/
 Needs `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` (RUNBOOK.md "teammate" section). The dashboard must
 use the same `--config` as the run, or it reads another `home:` and shows no runs.
 
+**Later (12 Dec, uncommitted): SPEC §23.44.** Mini HRMS run `20261212-102841` failed at the Analyst: quotes joined exact
+sentences from different places of the ticket and the substring check rejected them 3×. A `source_quote` may now be exact
+excerpts joined by ` … `; code inserts the gaps itself and the repair message names the part that is wrong. Replay:
+all 3 attempts pass. 1,177 tests pass.
+
+**Later (12 Dec, uncommitted): operator request — ask instead of assume, GitHub, Node/React/Postgres (SPEC §23.45–§23.47).**
+- §23.45 Questions: the Analyst now returns `questions` (a list) when a choice changes behaviour; they are posted
+  together (terminal bell + dashboard cards), answered in any order, and applied: a non-default answer has the
+  Analyst rewrite spec and criteria; spec.md always ends with `## Clarifications`. `clarifications.json` makes it
+  resume-safe. Before this, the single `blocking_question` answer was only written to decisions.md (never applied).
+- §23.46 GitHub (part of M10): `vcs/github.py`, `factory setup-repo`, `run --repo owner/repo|URL`, `run --issue N|URL`,
+  doctor check. Token: configured env → GH_TOKEN/GITHUB_TOKEN → `gh auth token`. Fork + clone into
+  `<home>/sources/`, push the run branch after each merged task, PR at the end (`github.pr_target`). Not built: CI
+  wait/CI-fix loop, auto-merge. **`gh` is not installed on this laptop**: `sudo apt install gh && gh auth login`.
+- §23.47 Node/React/Postgres: per-folder installs (`server/`, `client/` …) and nested `node_modules` links;
+  `sandbox.pass_env` / `sandbox.env` for DATABASE_URL etc.; doctor/preflight `project env` + `postgres` checks;
+  Builder/Mapper prompt hints. Checked for real on a server/client repo with `pg` (npm, local Postgres 16):
+  install, worktree link, `npm test` with DATABASE_URL, doctor all as expected.
+- Tests: tests/test_clarifications.py (6), tests/test_github.py (31), tests/test_node_postgres.py (16); updated
+  test_config (GitHub token no longer a config error), test_doctor, test_install (exclude line).
+- §23.48 (user: "focus on the factory solving the problem", no more test-writing): `commands.json.setup` (the
+  repo's migration; run before every test run and before QA starts the app; Builder can `run` it); `node --test`
+  failure counts; Builder new-project JS layout (one root package.json, PORT, idempotent schema); QA treats a React
+  SPA's UI content as not_testable instead of filing false bugs; package.json: new non-hook scripts allowed;
+  `request_dependency` `folder` for server/ client/; `factory.nodepg.example.yaml` = today's config.
+- §23.49 contest-day requirements (slides + reporting guide): push to `main` with a trail commit (factory-logs/,
+  FACTORY.md), `--create-repo`, Factory Floor reporter (`floor.url` on the day, token FACTORY_FLOOR_TOKEN in
+  secrets.env), `--watch-issues` for new stories, relative test ids (Jest absolute-path bug), package agent rules
+  (e.g. the UI kit's agents/llms.txt) in repo_map. Environment: gh 2.107 in ~/.local/bin, Node 22.24 + pnpm 10.34
+  via nvm (default still 20: put ~/.nvm/versions/node/v22.24.0/bin first on PATH for runs).
+- Live: Mini HRMS from scratch on github.com/ArijitRoy-Coditas/mini-hrms (run 20261212-113629), push to main.
+
 **Next, in order:**
+0. `sudo apt install gh && gh auth login`; run with `--config factory.nodepg.example.yaml`;
+   `factory doctor --repo <setup-repo path>` on the contest repo; add the repo's `.env.example` names to
+   `sandbox.pass_env` and DATABASE_URL to secrets.env.
 1. Rerun sysguard#80 once on this commit to confirm the wording rule passes QA in one cycle (no bug round).
 2. Medium issue next: [akshaysharma1088/dataranger#169](https://github.com/akshaysharma1088/dataranger/issues/169)
    (read `.jsonl` in 3–4 files, DuckDB, 17 MB repo) — tests multi-file changes and bigger context.

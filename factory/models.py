@@ -14,6 +14,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, get_args
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 class Contract(BaseModel):
@@ -173,6 +174,10 @@ class Commands(Contract):
     code owns ``install`` (from lockfiles, run in order once per run, §10.5)."""
 
     install: list[NonEmpty] = []
+    # Prepares what the tests and the app need, e.g. the repo's own database migration
+    # (`npm --prefix server run migrate`). Code runs it before every test run and before
+    # QA starts the app (§23.48). Idempotent by convention; Mapper-filled from repo evidence.
+    setup: str | None = None
     build: str | None = None
     test: str | None = None
     test_single: TestSingleCommand = None
@@ -252,13 +257,42 @@ def normalise_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
+# A criterion may come from several places of the ticket (§23.44): its quote is
+# then exact excerpts joined by an ellipsis. Each excerpt is checked on its own.
+QUOTE_GAP = " … "
+_QUOTE_GAP_RE = re.compile(r"\s*(?:\.{3,}|…)\s*")
+MIN_EXCERPT_WORDS = 2
+MAX_EXCERPTS = 8
+
+
+def quote_excerpts(quote: str) -> list[str]:
+    """The non-empty, whitespace-normalised parts of a quote between ellipses."""
+    return [p for p in (normalise_whitespace(x) for x in _QUOTE_GAP_RE.split(quote)) if p]
+
+
+def excerpt_in_ticket(excerpt: str, haystack: str) -> bool:
+    """One part of a joined quote: at least two words, copied exactly."""
+    return len(excerpt.split()) >= MIN_EXCERPT_WORDS and excerpt in haystack
+
+
+def quote_in_ticket(quote: str, haystack: str) -> bool:
+    """``haystack`` is the whitespace-normalised ticket. The whole quote is a
+    substring, or every ellipsis-separated part of it is (at most 8 parts)."""
+    quote = normalise_whitespace(quote)
+    if quote and quote in haystack:
+        return True
+    parts = quote_excerpts(quote)
+    return 0 < len(parts) <= MAX_EXCERPTS and all(excerpt_in_ticket(p, haystack) for p in parts)
+
+
 def check_source_quotes(criteria: Iterable[AcceptanceCriterion], ticket_text: str) -> list[str]:
     """Each non-null source_quote must be a substring of the ticket after
-    whitespace normalisation (§6.3, AC-3.3). Returns repair messages."""
+    whitespace normalisation, or exact excerpts joined by ' … ' (§6.3, AC-3.3).
+    Returns repair messages."""
     haystack = normalise_whitespace(ticket_text)
     errors: list[str] = []
     for c in criteria:
-        if c.source_quote is not None and normalise_whitespace(c.source_quote) not in haystack:
+        if c.source_quote is not None and not quote_in_ticket(c.source_quote, haystack):
             errors.append(
                 f"{c.id}: source_quote is not copied exactly from the ticket: {c.source_quote!r}"
             )
@@ -950,12 +984,51 @@ class AnswerRecord(Contract):
     at: datetime
 
 
+class Clarification(Contract):
+    """One Analyst question and what became of it (``clarifications.json``, §16)."""
+
+    question: Question
+    id: Annotated[str, Field(pattern=r"^Q\d+$")] | None = None  # None: not posted (yet, or over the cap)
+    answer: str | None = None
+    by: Literal["operator", "timeout", "limit"] | None = None
+
+    @property
+    def changed(self) -> bool:
+        """A person chose something other than the Analyst's recommended default."""
+        return self.answer is not None and self.answer != self.question.default
+
+
+class Clarifications(Contract):
+    """``clarifications.json``: the Analyst's questions for the operator (§16, §23.45).
+    ``reanalysed`` once the Analyst rewrote the spec with the answers; ``applied``
+    once spec.md carries the Clarifications section. Both make resume idempotent."""
+
+    items: list[Clarification]
+    reanalysed: bool = False
+    applied: bool = False
+
+
+GITHUB_FULL_NAME = r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+
+
+class GitHubSource(Contract):
+    """``<source clone>/.git/factory-github.json``, written by ``setup_source``
+    (§13, §23.46): a run on that clone pushes and opens its PR on GitHub."""
+
+    upstream: Annotated[str, Field(pattern=GITHUB_FULL_NAME)]  # owner/repo the work is for
+    push_repo: Annotated[str, Field(pattern=GITHUB_FULL_NAME)]  # where run branches are pushed
+    forked: bool
+    base_branch: NonEmpty  # the run branch starts here; PRs target it
+    login: NonEmpty  # the GitHub account the token belongs to
+
+
 # --- §6.12 agent output models (``finish`` arguments) ---------------------
 
 
 class MapperCommands(Contract):
     """The part of commands.json the Mapper fills. test/test_single: generic runner only."""
 
+    setup: str | None = None
     build: str | None = None
     lint: str | None = None
     start: str | None = None
@@ -1049,11 +1122,55 @@ class MapperOutput(Contract):
         return md
 
 
+def _askable(item: Any) -> "Question | None":
+    """A question the operator can answer, repaired where the intent is clear, else None."""
+    if not isinstance(item, dict):
+        return None
+    options = [o.strip() for o in item.get("options") or [] if isinstance(o, str) and o.strip()]
+    default = item.get("default")
+    default = default.strip() if isinstance(default, str) else ""
+    match = next((o for o in options if o.lower() == default.lower()), None)
+    if match is None and options:
+        match = options[0] if not default else None
+    if match is not None and len(options) > 3:
+        options = [match, *[o for o in options if o != match][:2]]
+    try:
+        return Question.model_validate({**item, "options": list(dict.fromkeys(options)), "default": match})
+    except ValueError:
+        return None
+
+
 class AnalystOutput(Contract):
     spec_md: NonEmpty
     acceptance: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
     assumptions: list[str] = []
-    blocking_question: Question | None = None
+    # Questions for the people running the factory instead of assumptions (§16, §23.45).
+    questions: list[Question] = []
+    # The older single question: still accepted, folded into ``questions``, not offered.
+    blocking_question: SkipJsonSchema[Question | None] = None
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _questions_json_string(cls, value: Any) -> Any:
+        """``None``/"None"/"null" mean no questions; a string must be a JSON array.
+        Questions are optional, so one that cannot be asked never fails the whole
+        output: obvious slips are fixed (default differing only in case, more than
+        3 options) and the rest are dropped (§23.45)."""
+        if value is None or value in ("None", "null", ""):
+            return []
+        if isinstance(value, dict):  # one question sent bare
+            value = [value]
+        value = decode_json_field(value, expected=list, max_chars=ANALYST_QUESTION_JSON_MAX_CHARS * 4,
+                                  field="questions")
+        return [q for q in (_askable(item) for item in value) if q is not None] if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _fold_blocking_question(self) -> "AnalystOutput":
+        q = self.blocking_question
+        if q is not None and all(normalise_whitespace(q.question) != normalise_whitespace(x.question)
+                                 for x in self.questions):
+            self.questions = [*self.questions, q]
+        return self
 
     @model_validator(mode="before")
     @classmethod

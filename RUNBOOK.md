@@ -45,7 +45,56 @@ uv run factory report "$RUN_ID" --config factory.yaml
 
 Wait for a graceful stop to finish before resuming. If a provider fails preflight, inspect the model error, correct the permitted endpoint or local runtime and rerun doctor. For a busy dashboard port, use a different loopback port. For a missing web bundle, rebuild with a supported Node version. If a quality gate fails, retain the failed run and its feedback.
 
-Show the original ticket, status timeline, task commits, independent acceptance and regression results, and an actual user journey. Inspect runs/<id>/ under the configured home for events.jsonl, status.log, summary.md and report.json. Record any missing tests, cost or UI evidence explicitly. Use a local or sandbox demonstration. This revision's setup-repo and eval CLI commands are stubs.
+Show the original ticket, status timeline, task commits, independent acceptance and regression results, and an actual user journey. Inspect runs/<id>/ under the configured home for events.jsonl, status.log, summary.md and report.json. Record any missing tests, cost or UI evidence explicitly. Use a local or sandbox demonstration. The eval CLI command is a stub.
+
+## GitHub repo, Node.js + React + Postgres, and answering questions
+
+**Config for today.** Use `factory.nodepg.example.yaml` (`--config factory.nodepg.example.yaml`, also for the dashboard): the verified NVIDIA + QA setup with questions on, 120 minutes, 3 builder runs per task, 5 minutes per command and `DATABASE_URL` passed to the project. If the repo migrates its database with a script, the Mapper puts it in `commands.json` `setup` and the factory runs it before every test run and before QA starts the app.
+
+**GitHub login (once per laptop).** Install the GitHub CLI and log in; the factory uses that login, so no token file is needed:
+
+```sh
+sudo apt install gh        # or see https://github.com/cli/cli#installation
+gh auth login              # GitHub.com, HTTPS, login with a web browser
+```
+
+Without `gh`, put a token in `~/.config/factory/secrets.env` as `GH_TOKEN=...` (or the name in `github.run_token_env`). `factory doctor` prints which one it found and the account it signs in as, never the value.
+
+**Fork, clone, branch, commit, push, PR.** Give the GitHub repo instead of a local path, and the issue instead of a ticket file if the problem is an issue:
+
+```sh
+uv run factory setup-repo owner/repo --config factory.yaml       # fork (unless it is yours) + clone into <home>/sources/owner__repo
+uv run factory run --config factory.yaml --repo https://github.com/owner/repo --ticket ticket.md
+uv run factory run --config factory.yaml --issue https://github.com/owner/repo/issues/12
+```
+
+Each run commits one commit per task on `factory/<run_id>`, pushes it to your fork after every merged task and at the end, and opens a pull request in the fork (`github.pr_target: upstream` opens it on the original repo; `none` only pushes). In the dashboard's New run, paste `https://github.com/owner/repo` as the repo (or the path `setup-repo` printed). A push or PR problem never stops a run: it is an event on the dashboard and the code stays in the local clone.
+
+**Postgres for the tests and the app.** Start Postgres, make a test database, and give its URL to the factory (the value stays in the secrets file; only the name goes in factory.yaml):
+
+```sh
+sudo systemctl start postgresql
+sudo -u postgres createuser --pwprompt factory && sudo -u postgres createdb -O factory shop_test
+echo 'DATABASE_URL=postgres://factory:<password>@localhost:5432/shop_test' >> ~/.config/factory/secrets.env
+```
+
+```yaml
+sandbox:
+  mode: local
+  docker_image: null
+  pass_env: [DATABASE_URL]          # add every variable the repo's .env.example names (JWT_SECRET, …)
+  env: {NODE_ENV: test}
+```
+
+`factory doctor --repo <path>` then lists any `.env.example` variable that is not passed and checks Postgres answers. A repo with `server/` and `client/` folders gets each folder installed (`npm ci --prefix server`, …) and linked into every task worktree.
+
+**Questions.** The Analyst asks instead of guessing when the ticket leaves open something that changes behaviour. The terminal beeps and prints the questions; the dashboard shows them as cards. Answer with an option or your own words:
+
+```sh
+uv run factory answer "$RUN_ID" Q1 "integers only" --config factory.yaml
+```
+
+Unanswered questions use the Analyst's recommended default after `limits.question_timeout_minutes` (default 10). A different answer makes the Analyst rewrite the spec, and every agent sees the answers in the spec's Clarifications section. To be asked more (escalations count too), raise `limits.max_questions` (default 3).
 
 ## Linux preflight
 

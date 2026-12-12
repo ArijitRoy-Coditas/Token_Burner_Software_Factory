@@ -180,7 +180,8 @@ def run_planner(
         client=client, store=store, config=config, role="planner",
         model=config.model_for_role("planner"), output_model=Plan,
         template_vars={"spec": spec_text, "acceptance": acceptance_text, "repo_map": repo_map_text,
-                       "available_checks": available_checks or "none detected"},
+                       "available_checks": available_checks or "none detected",
+                       "new_project": bool(commands.new_project)},
         workdir=repo, write_base=None, env=env, transcript_ident="planner",
         max_steps=config.limits.agent_max_steps, events=events,
         extra_validate=validate,  # type: ignore[arg-type]

@@ -1,0 +1,112 @@
+# Today's setup (12 Dec 2026): Node.js + React + Postgres, repo on GitHub. Based on the verified
+# NVIDIA + QA setup (factory.nvidia-qa.example.yaml), with:
+#   - questions ON: the Analyst asks instead of assuming (limits.max_questions, 10 min each, then the default)
+#   - more time and builder runs for a full-stack app; 5 min per command (npm installs)
+#   - the project's database: DATABASE_URL from ~/.config/factory/secrets.env reaches its tests and app
+#   - GitHub: `--repo https://github.com/owner/repo` clones it, pushes each merged task to main with the
+#     trail (FACTORY.md, factory-logs/); Factory Floor heartbeats once floor.url is set
+#
+# Before the run (see RUNBOOK.md "GitHub repo, Node.js + React + Postgres"):
+#   sudo apt install gh && gh auth login            # or GH_TOKEN=... in secrets.env
+#   echo 'DATABASE_URL=postgres://user:pw@localhost:5432/app_test' >> ~/.config/factory/secrets.env
+#   uv run factory doctor --config factory.nodepg.example.yaml --repo <path from setup-repo>
+# Add every variable the repo's .env.example names to sandbox.pass_env (doctor lists the missing ones).
+team: token-burner
+home: ./.factory/contest            # run data; relative to the folder you start the factory in
+providers:
+  therix:                           # shared Qwen Coder endpoint (key: FACTORY_THERIX_KEY in secrets.env)
+    type: openai
+    base_url: https://tokens.therixai.com/v1
+    api_key_env: FACTORY_THERIX_KEY
+    requests_per_minute: 30
+    max_concurrent: 1
+  nvidia:
+    type: openai
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: FACTORY_NVIDIA_KEY
+    requests_per_minute: 30
+    max_concurrent: 1
+models:
+  coder:
+    provider: therix
+    id: qwen3-coder-next
+    context: 131072
+    max_tokens: 8192
+    tool_mode: native
+    price_in: 0
+    price_out: 0
+  super120:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    nvidia_enable_thinking: false   # Super thinks by default; on, it burns the reply budget
+    structured_finish_schema: true
+    price_in: 0
+    price_out: 0
+  super120_mapper:
+    provider: nvidia
+    id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 32768
+    max_tokens: 4096
+    tool_mode: native
+    nvidia_enable_thinking: false
+    price_in: 0
+    price_out: 0
+default:
+  model: coder
+  fallbacks: [super120]             # a second provider: a rate limit on one never stalls the run
+  engine: native
+roles:
+  mapper:
+    model: coder
+  analyst:
+    indexed_sources: true
+  planner:
+    normalize_test_checks: true
+  reviewer:
+    inline_small_diff: true
+  tester:
+    compact: true
+    compact_batch_size: 1
+limits:
+  max_parallel_agents: 1
+  run_max_minutes: 120
+  run_max_tokens: 4000000
+  agent_max_steps: 16
+  builder_max_steps: 32
+  task_max_builder_runs: 4          # a first-task project skeleton needs room to fix its manifest
+  max_questions: 4                  # the Analyst's questions (escalation counts too)
+  question_timeout_minutes: 10      # then the recommended default is used
+  command_timeout_seconds: 300      # npm install of a React + test toolchain can take minutes
+qa:
+  enabled: true
+  max_steps: 40
+  start_timeout_seconds: 30
+  request_timeout_seconds: 10
+  hidden_tests: "off"               # QA judges the running app; quoted, since bare off is YAML false
+  max_reopens: 2
+status:
+  every_seconds: 180
+  post_to_github_issue: false
+github:
+  enabled: false                    # a GitHub --repo works without it; true + upstream lets you omit --repo
+  fork: false                       # the repo is yours (or you are a collaborator): work on it directly
+  pr_base: null                     # the upstream's default branch
+  pr_target: none                   # no pull request: the work goes straight to push_branch
+  push_branch: main                 # every merged task (and the trail) is pushed to main
+floor:                              # Factory Floor: set url on the day; token in secrets.env as FACTORY_FLOOR_TOKEN
+  url: null                         # http://SERVER:8787/v1/events
+  token_env: FACTORY_FLOOR_TOKEN
+  every_seconds: 60
+cache:
+  enabled: false
+ui_checks:
+  enabled: false
+sandbox:
+  mode: local
+  docker_image: null
+  pass_env: [DATABASE_URL]          # add the repo's other .env.example names (JWT_SECRET, ...); values in secrets.env
+  env: {}                           # a private npm registry (scoped packages): installs run with their own HOME,
+                                    # so point them at your ~/.npmrc, e.g. {NPM_CONFIG_USERCONFIG: /home/you/.npmrc}

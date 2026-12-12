@@ -236,3 +236,67 @@ def test_restore_markdown_quote_never_changes_words_or_guesses():
     ambiguous = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "keep schema_version at 1"})
     altered = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "Keep schema_version at 2."})
     assert restore_markdown_quote([ambiguous, altered], ticket) == [ambiguous, altered]
+
+
+HRMS_TICKET = (
+    "3. Leave Management\n\n"
+    "An employee applies for leave with type, start date, end date, and reason.\n"
+    "The system rejects the request if:\n"
+    "the end date is before the start date\n"
+    "the dates are in the past\n"
+    "The request goes to the employee's manager with status PENDING.\n"
+    "The manager can APPROVE or REJECT it, and a comment is required when rejecting.\n"
+    "The balance is deducted only on approval.\n\n"
+    "Acceptance Criteria\n\n"
+    "A rejected leave shows the manager's comment to the employee.\n"
+)
+
+
+def test_joined_quote_marks_gaps_between_exact_excerpts():
+    """Mini HRMS (live run 20261212-102841, §23.44): every sentence was copied
+    exactly, but joined from different places; all three attempts were rejected."""
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import restore_joined_quote
+
+    def crit(quote: str) -> AcceptanceCriterion:
+        return AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": quote})
+
+    quotes = {
+        "An employee applies for leave with type, start date, end date, and reason. "
+        "The request goes to the employee's manager with status PENDING.":
+            "An employee applies for leave with type, start date, end date, and reason. … "
+            "The request goes to the employee's manager with status PENDING.",
+        "The manager can APPROVE or REJECT it, and a comment is required when rejecting. "
+        "A rejected leave shows the manager's comment to the employee.":
+            "The manager can APPROVE or REJECT it, and a comment is required when rejecting. … "
+            "A rejected leave shows the manager's comment to the employee.",
+        # adjacent sentences stay one excerpt; a list item under its sentence is a part of its own
+        "The manager can APPROVE or REJECT it, and a comment is required when rejecting. "
+        "The balance is deducted only on approval.":
+            "The manager can APPROVE or REJECT it, and a comment is required when rejecting. "
+            "The balance is deducted only on approval.",
+        "The system rejects the request if: the dates are in the past":
+            "The system rejects the request if: … the dates are in the past",
+        # case repair applies to each part
+        "the request goes to the employee's manager with status PENDING. a rejected leave shows the manager's "
+        "comment to the employee.":
+            "The request goes to the employee's manager with status PENDING. … "
+            "A rejected leave shows the manager's comment to the employee.",
+    }
+    repaired = restore_joined_quote([crit(q) for q in quotes], HRMS_TICKET)
+    assert [c.source_quote for c in repaired] == list(quotes.values())
+    assert check_source_quotes(repaired, HRMS_TICKET) == []
+
+
+def test_joined_quote_never_changes_words_and_names_the_wrong_part():
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import quote_repair_feedback, restore_joined_quote
+
+    altered = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": (
+        "An employee applies for leave with type and reason. "
+        "The request goes to the employee's manager with status PENDING.")})
+    assert restore_joined_quote([altered], HRMS_TICKET) == [altered]
+    errors = quote_repair_feedback([altered], HRMS_TICKET)
+    assert len(errors) == 1 and "not copied exactly" in errors[0]
+    assert "'An employee applies for leave with type and reason.'" in errors[0]
+    assert "PENDING.'" not in errors[0].split("not in the ticket word for word")[1].split("]")[0]

@@ -83,6 +83,7 @@ class QASession:
     workdir: Path
     env: Mapping[str, str]
     configured_start: str | None = None
+    setup: str | None = None  # commands.setup (e.g. a DB migration), run before each start (§23.48)
     start_timeout_s: float = 30.0
     request_timeout_s: float = 10.0
     project_files: frozenset[str] | None = None  # tracked files: call_function may import only these
@@ -123,6 +124,7 @@ class QASession:
                               "data file path), e.g. python app.py --port {port} --db {data_dir}/app.db")
         argv = with_port_placeholder(self._argv(chosen, proposed=bool((command or "").strip())))
         self.stop()
+        setup_note = self._run_setup()
         self._port = _free_port()
         filled = [a.replace("{port}", str(self._port)).replace("{data_dir}", str(self.data_dir)) for a in argv]
         log = self.data_dir / "app.log"
@@ -134,7 +136,15 @@ class QASession:
             except (FileNotFoundError, OSError) as exc:
                 raise QAToolError(f"cannot start {filled[0]}: {exc}") from exc
         self._command = chosen
-        return self._wait_ready(" ".join(shlex.quote(a) for a in filled), log)
+        return setup_note + self._wait_ready(" ".join(shlex.quote(a) for a in filled), log)
+
+    def _run_setup(self) -> str:
+        if not self.setup:
+            return ""
+        from factory.sandbox.commands import execute
+
+        result = execute(self.setup, self.workdir, self.env, max(self.start_timeout_s, 120.0), 40)
+        return "" if result.ok else f"(setup `{self.setup}` failed: {result.error or result.output[-800:]})\n"
 
     def stop(self) -> None:
         if self._proc is None:

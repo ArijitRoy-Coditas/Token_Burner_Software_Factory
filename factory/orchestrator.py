@@ -33,6 +33,8 @@ from factory.llm.client import LLMClient, ModelUnavailable
 from factory.models import (
     Acceptance,
     Baseline,
+    Clarifications,
+    GitHubSource,
     Commands,
     FinalGateResult,
     FixerOutput,
@@ -45,12 +47,13 @@ from factory.models import (
     Task,
     TaskState,
 )
-from factory.questions import STOP_NOW, escalation_question
+from factory.questions import STOP_NOW, announce_questions, escalation_question, find_question, \
+    post_question, wait_for_answers
 from factory.questions import ask as ask_question
 from factory.reporting.report import write_report
 from factory.reporting.summary import append_decision, write_summary
 from factory.runstore import RunStore, atomic_write_json, lock_run, read_model_or_none
-from factory.sandbox.env import scrubbed_env
+from factory.sandbox.env import apply_project_env, scrubbed_env
 from factory.stations import analyst as analyst_station
 from factory.stations import baseline as baseline_station
 from factory.stations import builder as builder_station
@@ -104,6 +107,19 @@ def _recompute(result: "FinalGateResult") -> "FinalGateResult":
                                      "feedback_for_builder": "" if passed else gate_feedback(deciding)})
 
 
+def done_pr_body(state: "RunState", acceptance: "Acceptance") -> str:
+    """The PR body of a finished run: what was built and how it was checked (§13)."""
+    merged = [t for t in state.tasks if t.status == "merged"]
+    lines = [f"Built by the software factory, run `{state.run_id}`. Every task passed its gate and review; "
+             "the merged branch passed the final gate.", "", "Tasks (one commit each):"]
+    lines += [f"- {t.id} {t.title}" for t in merged] or ["- none"]
+    lines += ["", "Acceptance criteria:"]
+    lines += [f"- {c.id}: {c.statement}" for c in acceptance.criteria]
+    tests = state.tests
+    lines += ["", f"Tests: {tests.baseline_passing} passing before, {tests.passing} of {tests.total} after."]
+    return "\n".join(lines) + "\n"
+
+
 def partial_pr_body(state: "RunState", result: "FinalGateResult", rechecks: list, reason: str,
                     bugs: list | None = None) -> str:
     """An honest PR body for a partial run: what passed, what did not, what was disputed."""
@@ -153,6 +169,7 @@ class RunFailed(Exception):
 class _Inputs:
     repo_source: str
     ticket_path: str
+    github: GitHubSource | None = None  # the source clone came from `setup-repo` (§13, §23.46)
 
 
 class Orchestrator:
@@ -168,9 +185,9 @@ class Orchestrator:
         self.budget = self._fresh_budget()
         self.sandbox_home = store.sandbox_home
         self.caches = config.home_path() / "caches"
+        apply_project_env(config)  # DATABASE_URL etc. for the project's tests and app (§23.47)
         self.inputs = self._load_inputs()
-        self.vcs = LocalVCS(store.run_id, store.repo_dir, self._git_env(), events=self.events,
-                            source=self.inputs.repo_source)
+        self.vcs = self._make_vcs()
         self._plan_tasks: dict[str, Task] = {}
         # injectable for tests: the escalation wait (§16 a) and question polling
         self.sleep = time.sleep
@@ -193,8 +210,12 @@ class Orchestrator:
             run_id=store.run_id, team=config.team, phase="preflight",
             started_at=now, updated_at=now,
         ))
+        from factory.vcs.github import read_marker
+
+        github = read_marker(Path(repo_source).resolve())
         (store.run_dir / INPUTS_FILE).write_text(
-            json.dumps({"repo_source": str(Path(repo_source).resolve()), "ticket_path": str(Path(ticket_path).resolve())}),
+            json.dumps({"repo_source": str(Path(repo_source).resolve()), "ticket_path": str(Path(ticket_path).resolve()),
+                        "github": json.loads(github.model_dump_json()) if github else None}),
             encoding="utf-8",
         )
         orch = cls(config, store, client)
@@ -280,13 +301,47 @@ class Orchestrator:
         path = self.store.run_dir / INPUTS_FILE
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
-            return _Inputs(data["repo_source"], data["ticket_path"])
+            github = GitHubSource.model_validate(data["github"]) if data.get("github") else None
+            return _Inputs(data["repo_source"], data["ticket_path"], github)
         # fall back to the clone's origin (git clone --local sets it to the source)
         origin = run_git(self.store.repo_dir, ["remote", "get-url", "origin"], self._git_env())
         return _Inputs(origin.stdout.strip(), str(self.store.ticket_md))
 
     def _git_env(self) -> Mapping[str, str]:
         return scrubbed_env(self.sandbox_home, caches=self.caches)
+
+    def _make_vcs(self) -> LocalVCS:
+        """LocalVCS, or GitHubVCS when the source clone came from `setup-repo` (§13)."""
+        if self.inputs.github is None:
+            return LocalVCS(self.store.run_id, self.store.repo_dir, self._git_env(), events=self.events,
+                            source=self.inputs.repo_source)
+        from factory.vcs.github import GitHubVCS
+
+        vcs = GitHubVCS(self.store.run_id, self.store.repo_dir, self._git_env(), events=self.events,
+                        source=self.inputs.repo_source, github=self.inputs.github, config=self.config.github)
+        vcs.trail = self._build_trail
+        return vcs
+
+    def _build_trail(self) -> Path | None:
+        """factory-logs/ and FACTORY.md for the published branch (§23.49). Never fails a run."""
+        from factory.reporting.trail import build_trail
+        from factory.stations.agents import PROMPTS_DIR
+
+        try:
+            self._write_report()
+            return build_trail(self.store, PROMPTS_DIR)
+        except Exception as exc:  # noqa: BLE001
+            self.events.emit("error", station=self.state.station, detail={"reason": f"trail not built: {exc}"})
+            return None
+
+    def _publish_final(self) -> None:
+        """At the end of a run: push once more, so the published trail has the final summary."""
+        if getattr(self.vcs, "trail", None) is None:
+            return
+        try:
+            self.vcs.push(self.vcs.run_branch)
+        except Exception as exc:  # noqa: BLE001
+            self.events.emit("error", station=self.state.station, detail={"reason": f"final push failed: {exc}"})
 
     # --- main loop ----------------------------------------------------------
 
@@ -344,7 +399,10 @@ class Orchestrator:
 
     def _preflight(self) -> None:
         if not self.skip_doctor:
-            checks = preflight_station.run_doctor(self.config, self.client, repo=None)
+            checks = preflight_station.run_doctor(self.config, self.client, repo=None, github=self.inputs.github)
+            source = Path(self.inputs.repo_source)
+            if source.is_dir():  # fail fast on an unreachable database, before any model call
+                checks += preflight_station.check_project_env(self.config, source)
             failed = [c for c in checks if c.status == "fail"]
             if failed:
                 raise RunFailed("preflight failed: " + "; ".join(f"{c.name}: {c.detail}" for c in failed))
@@ -392,7 +450,7 @@ class Orchestrator:
             self._account(outcome.result)
             if not outcome.ok:
                 raise RunFailed(f"analyst failed: {outcome.result.error}")
-            self._maybe_ask_blocking_question(outcome.output)
+        self._clarify()
         self._advance("planning")
 
     def _planning(self) -> None:
@@ -615,9 +673,17 @@ class Orchestrator:
             return
         self._finish_done()
 
+    def _ticket_title(self) -> str:
+        try:
+            text = ticket_problem(Path(self.store.ticket_md).read_text(encoding="utf-8"))
+        except OSError:
+            return self.store.run_id
+        return intake_station.ticket_title(text, self.store.run_id)[:200]
+
     def _finish_done(self) -> None:
         self.vcs.push(self.vcs.run_branch)
-        pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self.store.run_id}", "")
+        pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory: {self._ticket_title()}",
+                                  done_pr_body(self.state, self._acceptance()))
         self.state.pr_url = pr_url or None
         self.state.current_task = None
         self.state.stuck_on = None
@@ -626,6 +692,7 @@ class Orchestrator:
                       minutes=self.budget.minutes, pr_url=pr_url,
                       code_location=self.vcs.location(self.vcs.run_branch))
         self._write_report()
+        self._publish_final()
 
     def _final_check(self) -> FinalGateResult:
         """Check the merged run branch before ``done`` (§11.7, §23.20, §23.21) in
@@ -896,7 +963,7 @@ class Orchestrator:
         rechecks = recheck_station.load_rechecks(self.store).files
         body = partial_pr_body(self.state, result, rechecks, reason, bugbook.load(self.store).bugs)
         self.vcs.push(self.vcs.run_branch)
-        pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory (partial): {self.store.run_id}", body)
+        pr_url = self.vcs.open_pr(self.vcs.run_branch, f"factory (partial): {self._ticket_title()}", body)
         self.state.pr_url = pr_url or None
         self.state.current_task = None
         self.state.stuck_on = "partial: " + reason[:300]
@@ -906,6 +973,7 @@ class Orchestrator:
         write_summary(self.store, self.state, self._acceptance(), minutes=self.budget.minutes, pr_url=pr_url,
                       open_issues=[reason], code_location=self.vcs.location(self.vcs.run_branch))
         self._write_report()
+        self._publish_final()
 
     def _failed_tasks_text(self) -> str:
         lines = []
@@ -918,28 +986,74 @@ class Orchestrator:
             lines.append(f"{ts.id} {ts.title} ({ts.status}): {feedback}")
         return "\n".join(lines)
 
-    # --- blocking question (§16) -------------------------------------------
+    # --- the Analyst's questions (§16, §23.45) ----------------------------
 
-    def _maybe_ask_blocking_question(self, output) -> None:
-        question = getattr(output, "blocking_question", None)
-        if question is None:
+    def _clarify(self) -> None:
+        """Ask the Analyst's questions together, then make the spec follow the
+        answers: a non-default answer has the Analyst rewrite the spec, and spec.md
+        always ends with the answers (Clarifications). Resume-safe: clarifications.json
+        keeps the question ids, the answers and how far this step got."""
+        data = read_model_or_none(self.store.clarifications_json, Clarifications)
+        if data is None or data.applied:
             return
-        qid = None
+        self._ask_clarifications(data)
+        if not data.reanalysed and any(item.changed for item in data.items):
+            self._reanalyse(data)
+        analyst_station.write_clarifications_section(self.store, data)
+        data.applied = True
+        atomic_write_json(self.store.clarifications_json, data)
 
-        def on_asked(new_id: str) -> None:
-            nonlocal qid
-            qid = new_id
-            self.state.open_questions = [new_id]
-            self.state.stuck_on = "a blocking question from the analyst"
-            self._save()
-
-        ask_question(self.store, "analyst", question,
-                     timeout_minutes=self.config.limits.question_timeout_minutes, on_asked=on_asked,
-                     now=self.now, sleep=self.sleep, events=self.events,
-                     max_questions=self.config.limits.max_questions)
+    def _ask_clarifications(self, data: Clarifications) -> None:
+        limits = self.config.limits
+        records = []
+        for item in data.items:
+            if item.answer is not None:
+                continue
+            record = find_question(self.store, item.id) if item.id else post_question(
+                self.store, "analyst", item.question, timeout_minutes=limits.question_timeout_minutes,
+                now=self.now, events=self.events, max_questions=limits.max_questions)
+            if record is None:  # over the question limit: the default holds
+                item.answer, item.by = item.question.default, "limit"
+                continue
+            item.id = record.id
+            records.append(record)
+            atomic_write_json(self.store.clarifications_json, data)  # never post the same question twice
+        atomic_write_json(self.store.clarifications_json, data)
+        if not records:
+            return
+        ids = [r.id for r in records]
+        self.state.open_questions = ids
+        self.state.stuck_on = (f"waiting for your answer to {', '.join(ids)} (dashboard, or "
+                               f"factory answer {self.store.run_id} {ids[0]} \"<option>\")")
+        self._save()
+        announce_questions(self.store.run_id, records)
+        answers = wait_for_answers(self.store, records, now=self.now, sleep=self.sleep, events=self.events)
+        for item in data.items:
+            if item.id in answers:
+                item.answer, item.by = answers[item.id].answer, answers[item.id].by  # type: ignore[assignment]
+        atomic_write_json(self.store.clarifications_json, data)
         self.state.open_questions = []
         self.state.stuck_on = None
         self._save()
+
+    def _reanalyse(self, data: Clarifications) -> None:
+        """A person chose differently from the Analyst's default: rewrite spec and criteria."""
+        outcome = analyst_station.run_analyst(
+            self.client, self.store, self.config, repo=self.store.repo_dir,
+            ticket_text=Path(self.store.ticket_md).read_text(encoding="utf-8"),
+            repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
+            env=self._git_env(), events=self.events, answered=data,
+        )
+        self._account(outcome.result)
+        changed = ", ".join(i.id or "?" for i in data.items if i.changed)
+        if outcome.ok:
+            data.reanalysed = True
+            append_decision(self.store, "analyst", f"rewrote the spec to follow the answers to {changed}",
+                            "a person chose an option other than the recommended default")
+        else:
+            append_decision(self.store, "analyst", "kept the first spec; the answers are in its Clarifications "
+                            "section, which overrides it", f"the rewrite failed: {outcome.result.error}")
+        atomic_write_json(self.store.clarifications_json, data)
 
     # --- escalation: every model unavailable (§16 a) -----------------------
 
@@ -952,6 +1066,12 @@ class Orchestrator:
                          detail={"reason": "all models unavailable", "error": str(exc)[-1000:]})
         self.state.stuck_on = "all models unavailable"
         self._save()
+        if "HTTP 429" in str(exc) and not any(code in str(exc) for code in ("HTTP 5", "Timeout", "Connect")):
+            # Only rate limits: waiting is the only sensible answer, so do not spend a
+            # question (and its deadline) on it (§23.49).
+            append_decision(self.store, "escalation", "waiting for the rate limit to clear, without asking",
+                            "every model answered HTTP 429 (too many requests)")
+            return self._wait_for_models()
 
         def on_asked(qid: str) -> None:
             self.state.open_questions = [qid]
@@ -965,6 +1085,9 @@ class Orchestrator:
         self.state.open_questions = []
         if answer.answer.strip().lower() == STOP_NOW:
             return self._graceful_stop()
+        return self._wait_for_models()
+
+    def _wait_for_models(self) -> str | None:
         self.state.stuck_on = "waiting for a model (retry every 2 minutes, up to 15 minutes)"
         self._save()
         waited = 0
@@ -1057,6 +1180,7 @@ class Orchestrator:
         write_summary(self.store, self.state, self._acceptance_or_empty(),
                       minutes=self.budget.minutes, open_issues=[reason], code_location=location)
         self._write_report()
+        self._publish_final()  # merged tasks and the trail still reach GitHub
 
     def _graceful_stop(self) -> str:
         """Finish gracefully on a STOP (§15). The working phase is left as-is so

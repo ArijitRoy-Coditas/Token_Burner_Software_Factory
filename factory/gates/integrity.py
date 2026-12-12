@@ -291,6 +291,8 @@ def check_integrity(
         if reason:
             if _is_lockfile_reason(reason) and allowed_pkgs:
                 pass  # orchestrator recorded an install that touched this lockfile
+            elif new_project and change.status == "A" and "test-runner configuration" in reason:
+                pass  # a new project creates its own test config; an existing one stays locked (§23.49)
             else:
                 add("protected_path", path, reason)
 
@@ -332,6 +334,27 @@ def _is_lockfile_reason(reason: str) -> bool:
     return _LOCKFILE_REASON in reason
 
 
+# Scripts a Builder may never add: npm runs lifecycle hooks by itself (install, test,
+# publish …), and test/lint/build scripts decide what the gate checks (§11.3, §23.48).
+_PROTECTED_SCRIPT = re.compile(
+    r"^(?:pre|post)?(?:test|lint|build|install|uninstall|prepare|prepublish|publish|pack|ci|start|restart|stop|"
+    r"version|shrinkwrap|dependencies)(?:$|[:._-])", re.IGNORECASE)
+
+
+def script_changes(before: object, after: object) -> list[str]:
+    """Problems in a package.json ``scripts`` change: any existing script changed or
+    removed, or a protected (lifecycle/test/lint/build) script added. Adding another
+    script (e.g. ``seed``, ``migrate:make``) is allowed."""
+    b = before if isinstance(before, dict) else {}
+    a = after if isinstance(after, dict) else {}
+    if not isinstance(after, (dict, type(None))):
+        return ["the scripts section of package.json is not an object"]
+    problems = [f"script {k!r} changed or removed" for k in b if a.get(k) != b[k]]
+    problems += [f"script {k!r} added (lifecycle, test, lint and build scripts are protected)"
+                 for k in a if k not in b and _PROTECTED_SCRIPT.match(str(k))]
+    return problems
+
+
 def _check_manifests(workdir, base, env, changes, allowed_pkgs, add, new_project: bool = False) -> None:
     """Section-level manifest rules that a path check can't see (§11.3)."""
     present = {c.path for c in changes if c.status in ("A", "M", "R", "C")}
@@ -353,8 +376,8 @@ def _check_manifests(workdir, base, env, changes, allowed_pkgs, add, new_project
 
         if name == "package.json":
             b, a = _load_json(before), _load_json(head)
-            if b.get("scripts") != a.get("scripts"):
-                add("package_scripts", path, "the scripts section of package.json changed")
+            for problem in script_changes(b.get("scripts"), a.get("scripts")):
+                add("package_scripts", path, problem)
             _flag_dep_changes(path, _js_dep_map(b), _js_dep_map(a), allowed_pkgs, add)
         elif re.match(r"requirements.*\.txt$", name):
             _flag_dep_changes(path, _requirements_map(before), _requirements_map(head), allowed_pkgs, add)

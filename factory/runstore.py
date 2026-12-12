@@ -215,6 +215,7 @@ class RunStore:
     status_log = _run_file("status.log")
     questions_jsonl = _run_file("questions.jsonl")
     answers_jsonl = _run_file("answers.jsonl")
+    clarifications_json = _run_file("clarifications.json")
     decisions_md = _run_file("decisions.md")
     summary_md = _run_file("summary.md")
     report_json = _run_file("report.json")

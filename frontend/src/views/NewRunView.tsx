@@ -68,11 +68,11 @@ export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }
         </label>
         <label className="field">
           <span>Repo path <em>local git repo; the factory works on its own clone</em></span>
-          <input value={repo} placeholder="/home/me/code/target-repo"
+          <input value={repo} placeholder="/home/me/code/target-repo or https://github.com/owner/repo"
                  onChange={(e) => setRepo(e.target.value)} />
         </label>
         {check?.message && (
-          <div className={`small ${check.state === "git" ? "ok-text" : ["not_git", "not_dir", "error"].includes(check.state) ? "error-text" : "muted"}`}
+          <div className={`small ${["git", "github"].includes(check.state) ? "ok-text" : ["not_git", "not_dir", "error"].includes(check.state) ? "error-text" : "muted"}`}
                aria-live="polite">{check.message}</div>
         )}
         {canCreate && (

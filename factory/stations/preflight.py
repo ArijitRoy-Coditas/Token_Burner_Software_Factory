@@ -15,6 +15,7 @@ Doctor passes only when no check fails.
 """
 
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -22,7 +23,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from factory import secrets
 from factory.config import FactoryConfig
@@ -34,6 +35,10 @@ from factory.sandbox.env import scrubbed_env
 
 CheckStatus = Literal["ok", "warn", "skip", "fail"]
 Which = Callable[[str], str | None]
+
+if TYPE_CHECKING:
+    from factory.models import GitHubSource
+    from factory.vcs.github import GitHubAPI
 
 REQUIRED_BINARIES = ("git", "rg")
 FAILURE_TAIL_LINES = 15
@@ -120,10 +125,33 @@ def check_binaries(config: FactoryConfig, which: Which | None = None,
 # --- GitHub (AC-1.4) --------------------------------------------------------
 
 
-def check_github(config: FactoryConfig) -> list[Check]:
-    if not config.github.enabled:
-        return [Check("github", "skip", "github.enabled is false")]
-    return [Check("github", "fail", "run token check (AC-1.4) is not built until M10; set github.enabled: false")]
+def check_github(config: FactoryConfig, source: "GitHubSource | None" = None,
+                 api_factory: "Callable[[str], GitHubAPI] | None" = None) -> list[Check]:
+    """AC-1.4: a GitHub token is found (which one), it signs in, and it can read the
+    target repo and push to where run branches go. Network calls, unlike the rest."""
+    from factory.vcs.github import GitHubAPI, GitHubError, find_token, parse_repo
+
+    if source is None and not config.github.enabled:
+        return [Check("github", "skip", "local repo (no GitHub clone from setup-repo, github.enabled is false)")]
+    try:
+        token, where = find_token(config.github)
+    except GitHubError as exc:
+        return [Check("github token", "fail", str(exc))]
+    target = source.upstream if source else str(config.github.upstream)
+    try:
+        with (api_factory or GitHubAPI)(token) as api:
+            login = api.login()
+            upstream = api.repo(parse_repo(target))
+            push = api.repo(parse_repo(source.push_repo)) if source and source.push_repo != target else upstream
+    except GitHubError as exc:
+        return [Check("github token", "fail", f"from {where}: {exc}")]
+    checks = [Check("github token", "ok", f"from {where}: signed in as {login}"),
+              Check("github repo", "ok", f"{target} readable (default branch {upstream.get('default_branch')})")]
+    if source is not None:
+        can_push = bool((push.get("permissions") or {}).get("push"))
+        checks.append(Check("github push", "ok" if can_push else "fail",
+                            f"{login} {'can' if can_push else 'cannot'} push to {source.push_repo}"))
+    return checks
 
 
 # --- repo smoke check (AC-1.5) ----------------------------------------------
@@ -218,14 +246,122 @@ def check_repo(config: FactoryConfig, repo: Path) -> list[Check]:
     return checks
 
 
+# --- the project's environment and database (§23.47) ----------------------
+
+PG_PACKAGES = {"pg", "pg-promise", "postgres", "pg-pool", "@prisma/client", "prisma", "slonik",
+               "@neondatabase/serverless", "@vercel/postgres", "@mikro-orm/postgresql"}
+SQL_PACKAGES = {"knex", "sequelize", "typeorm", "drizzle-orm", "kysely", "objection"}
+_PY_PG = re.compile(r"(?im)^\s*[\"']?(psycopg2?(?:-binary)?|psycopg\[|asyncpg)")
+_ENV_EXAMPLES = (".env.example", ".env.sample", ".env.template", ".env.dist", "example.env")
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def uses_postgres(repo: Path) -> str | None:
+    """Where the repo shows it uses Postgres (a package, a driver, a compose service), or None."""
+    from factory.gates.runner import node_packages, package_deps
+
+    for folder in ["", *node_packages(repo)]:
+        deps = package_deps(repo / folder)
+        hit = sorted(deps & PG_PACKAGES) or sorted(deps & SQL_PACKAGES)
+        if hit:
+            return f"{hit[0]} in {folder or '.'}/package.json"
+    for path in [*sorted(repo.glob("requirements*.txt")), repo / "pyproject.toml"]:
+        if path.is_file() and _PY_PG.search(path.read_text(encoding="utf-8", errors="replace")):
+            return f"a Postgres driver in {path.name}"
+    for path in sorted(repo.glob("*compose*.y*ml")):
+        if "postgres" in path.read_text(encoding="utf-8", errors="replace").lower():
+            return f"a postgres service in {path.name}"
+    return None
+
+
+def env_example_names(repo: Path) -> list[str]:
+    """Variable NAMES an example env file lists (root and sub-packages). Values are never read."""
+    from factory.gates.runner import node_packages
+
+    names: list[str] = []
+    for folder in ["", *node_packages(repo)]:
+        for file in _ENV_EXAMPLES:
+            path = repo / folder / file
+            if path.is_file() and not path.is_symlink():
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[:200]:
+                    match = _ENV_LINE.match(line)
+                    if match and match.group(1) not in names:
+                        names.append(match.group(1))
+    return names
+
+
+def postgres_endpoint(env: dict[str, str]) -> tuple[str, int] | None:
+    from urllib.parse import urlparse
+
+    url = env.get("DATABASE_URL") or env.get("POSTGRES_URL")
+    if url:
+        parsed = urlparse(url)
+        try:
+            return parsed.hostname or "localhost", parsed.port or 5432
+        except ValueError:
+            return parsed.hostname or "localhost", 5432
+    if any(env.get(n) for n in ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER")):
+        port = env.get("PGPORT", "5432")
+        return env.get("PGHOST") or "localhost", int(port) if port.isdigit() else 5432
+    return None
+
+
+def check_project_env(config: FactoryConfig, repo: Path,
+                      connect: Callable[..., object] | None = None) -> list[Check]:
+    """The variables the project expects (from its example env file) are passed,
+    and a Postgres the repo uses is reachable. Names only: never prints a value."""
+    import socket
+
+    from factory.sandbox.env import project_env
+
+    repo = Path(repo)
+    env = project_env()
+    checks: list[Check] = []
+    names = env_example_names(repo)
+    if names:
+        missing = [n for n in names if n not in env]
+        checks.append(Check("project env", "warn" if missing else "ok",
+                            ("not passed to tests and app: " + ", ".join(missing) + ". Add them to "
+                             "sandbox.pass_env (values in ~/.config/factory/secrets.env) or sandbox.env")
+                            if missing else f"all {len(names)} variables of the example env file are set"))
+    evidence = uses_postgres(repo)
+    if evidence is None:
+        return checks
+    endpoint = postgres_endpoint(env)
+    if endpoint is None:
+        checks.append(Check("postgres", "warn",
+                            f"the repo uses Postgres ({evidence}) but no DATABASE_URL or PG* variable is passed: "
+                            "add DATABASE_URL to sandbox.pass_env (value in ~/.config/factory/secrets.env)"))
+        return checks
+    host, port = endpoint
+    if host.startswith("/"):  # a unix socket directory
+        ok = Path(host).exists()
+        checks.append(Check("postgres", "ok" if ok else "fail", f"socket dir {host} {'exists' if ok else 'missing'}"))
+        return checks
+    try:
+        conn = (connect or socket.create_connection)((host, port), timeout=3)
+        close = getattr(conn, "close", None)
+        if close:
+            close()
+    except OSError as exc:
+        checks.append(Check("postgres", "fail", f"{host}:{port} is not reachable ({type(exc).__name__}); start "
+                            "Postgres first (e.g. sudo systemctl start postgresql)"))
+        return checks
+    checks.append(Check("postgres", "ok", f"{host}:{port} reachable ({evidence})"))
+    return checks
+
+
 # --- all --------------------------------------------------------------------
 
 
 def run_doctor(config: FactoryConfig, client: LLMClient, repo: Path | None = None,
-               which: Which | None = None) -> list[Check]:
+               which: Which | None = None, github: "GitHubSource | None" = None) -> list[Check]:
+    from factory.vcs.github import read_marker
+
     checks = check_models(config, client)
     checks += check_binaries(config, which)
-    checks += check_github(config)
+    checks += check_github(config, github or (read_marker(repo) if repo is not None else None))
     if repo is not None:
+        checks += check_project_env(config, repo)
         checks += check_repo(config, repo)
     return checks

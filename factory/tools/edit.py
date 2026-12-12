@@ -7,6 +7,7 @@ lines so the model can fix its ``search`` string.
 
 import difflib
 
+from factory.tools.fs import new_project_may_create
 from factory.sandbox.paths import Denied, resolve_write
 from factory.tools.context import ToolContext
 
@@ -25,7 +26,7 @@ def edit_file(ctx: ToolContext, args: dict[str, object]) -> str:
         raise ValueError("edit_file needs a non-empty 'search'")
     if not isinstance(replace, str):
         raise ValueError("edit_file 'replace' must be a string")
-    target = resolve_write(ctx.write_base, raw)
+    target = resolve_write(ctx.write_base, raw, new_project_may_create(ctx))
     if not target.exists():
         return f"error: {raw!r} does not exist; use write_file to create it"
     text = target.read_text(encoding="utf-8", errors="replace")

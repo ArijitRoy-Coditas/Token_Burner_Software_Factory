@@ -86,7 +86,11 @@ def _add_command(worktree: Path, ecosystem: str, name: str, version: str | None)
             return f"pnpm add {shlex.quote(spec)}", "node_modules"
         if (worktree / "yarn.lock").is_file():
             return f"yarn add {shlex.quote(spec)}", "node_modules"
-        return f"npm install {shlex.quote(spec)}", "node_modules"
+        if not any((worktree / n).is_file() for n in ("package-lock.json", "npm-shrinkwrap.json")):
+            # No lockfile yet: never create one (a lockfile is protected, and the Builder
+            # could not remove it again; live run 20261212-113629, §23.49).
+            return f"npm install --no-package-lock --no-audit --no-fund {shlex.quote(spec)}", "node_modules"
+        return f"npm install --no-audit --no-fund {shlex.quote(spec)}", "node_modules"
     if not (worktree / ".venv").exists():
         raise RejectedRequest(
             "this Python project has no .venv, and the factory never installs into the system Python"
@@ -95,10 +99,35 @@ def _add_command(worktree: Path, ecosystem: str, name: str, version: str | None)
     return f".venv/bin/python -m pip install {shlex.quote(pip_spec)}", ".venv"
 
 
+def _package_folder(worktree: Path, folder: str | None) -> tuple[Path | None, str]:
+    """Where a JS package goes: the repo root, or one of its sub-packages (``node_packages``,
+    names already restricted to safe characters). (None, why) when it cannot be decided."""
+    from factory.gates.runner import node_packages
+
+    packages = node_packages(worktree)
+    if folder:
+        if folder not in packages:
+            return None, (f"folder {folder!r} is not a package of this repo"
+                          + (f"; its packages are: {', '.join(packages)}" if packages else ""))
+        return worktree / folder, ""
+    if (worktree / "package.json").is_file() or not packages:
+        return worktree, ""
+    if len(packages) == 1:
+        return worktree / packages[0], ""
+    return None, f"this repo has several packages ({', '.join(packages)}): call again with folder"
+
+
 def install_requested(
-    ctx: "BuildContext", worktree: Path, env: Mapping[str, str], name: str, version: str | None
+    ctx: "BuildContext", worktree: Path, env: Mapping[str, str], name: str, version: str | None,
+    folder: str | None = None,
 ) -> tuple[str, bool]:
-    """Try to install ``name`` in ``worktree``. Returns (message for the model, installed?)."""
+    """Try to install ``name`` in ``worktree`` (or its sub-package ``folder``, §23.48).
+    Returns (message for the model, installed?)."""
+    if folder or _ecosystem(worktree) is None:  # never reroute a Python repo's request to a JS folder
+        target, why = _package_folder(worktree, folder)
+        if target is None:
+            return f"request_dependency: {why}.", False
+        worktree = target
     ecosystem = _ecosystem(worktree)
     if ecosystem is None:
         return (f"request_dependency: could not determine how to install {name!r} for this stack; "

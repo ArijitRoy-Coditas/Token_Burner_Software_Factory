@@ -96,6 +96,11 @@ def _js_deps(package: dict[str, Any]) -> set[str]:
     return deps
 
 
+def package_deps(directory: Path) -> set[str]:
+    """Dependency names (dependencies + devDependencies) of ``directory/package.json``."""
+    return _js_deps(_package_json(Path(directory)))
+
+
 def _uses_pytest(repo: Path) -> bool:
     if (repo / "conftest.py").is_file() or (repo / "tests" / "conftest.py").is_file():
         return True
@@ -183,12 +188,48 @@ def _py_install(repo: Path) -> list[str]:
     return [VENV_CREATE, f".venv/bin/python -m pip install --disable-pip-version-check -q {files}"]
 
 
+# A web app often keeps its parts in folders with their own package.json
+# (server/ + client/, backend/ + frontend/, apps/web …). Each such folder is
+# installed in place, unless the root declares workspaces (its install covers them).
+_JS_IN_DIR = {
+    "pnpm install --frozen-lockfile": "pnpm --dir {d} install --frozen-lockfile",
+    "yarn install --frozen-lockfile": "yarn --cwd {d} install --frozen-lockfile",
+    "bun install --frozen-lockfile": "bun install --cwd {d} --frozen-lockfile",
+    "npm ci --no-audit --no-fund": "npm ci --prefix {d} --no-audit --no-fund",
+    _JS_NO_LOCKFILE: "npm install --prefix {d} --no-package-lock --no-audit --no-fund",
+}
+_SKIP_DIRS = {"node_modules", "dist", "build", "coverage", "vendor", "target"}
+_SAFE_DIR = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
+MAX_JS_PACKAGES = 8
+
+
+def node_packages(repo: Path) -> list[str]:
+    """Repo-relative folders (depth 1, or 2 under apps/ packages/ services/) with
+    their own package.json, sorted; empty when the root uses workspaces."""
+    repo = Path(repo)
+    root = _package_json(repo)
+    if root.get("workspaces") or (repo / "pnpm-workspace.yaml").is_file():
+        return []
+    found: list[str] = []
+    for child in sorted(repo.iterdir()) if repo.is_dir() else []:
+        if not child.is_dir() or child.is_symlink() or child.name.startswith(".") or child.name in _SKIP_DIRS:
+            continue
+        if (child / "package.json").is_file():
+            found.append(child.name)
+        elif child.name in ("apps", "packages", "services"):
+            found += [f"{child.name}/{g.name}" for g in sorted(child.iterdir())
+                      if g.is_dir() and not g.is_symlink() and (g / "package.json").is_file()]
+    return [d for d in found if _SAFE_DIR.match(d)][:MAX_JS_PACKAGES]
+
+
 def detect_install(repo: Path) -> list[str]:
     """Commands that install a fresh clone's dependencies into ``node_modules``
-    and ``.venv``, run in order. Empty when nothing needs installing (Maven,
+    and ``.venv``, run in order: the root, then each folder with its own
+    package.json (``node_packages``). Empty when nothing needs installing (Maven,
     Gradle and Go fetch dependencies during the build)."""
     repo = Path(repo)
-    return _js_install(repo) + _py_install(repo)
+    nested = [_JS_IN_DIR[cmd].format(d=d) for d in node_packages(repo) for cmd in _js_install(repo / d)]
+    return _js_install(repo) + nested + _py_install(repo)
 
 
 def detect(repo: Path) -> Detected:
@@ -405,6 +446,7 @@ _FAILURE_COUNT_RES = (
     re.compile(r"(\d+)\s+failing\b"),
     re.compile(r"(\d+)\s+failures?\b"),
     re.compile(r"Tests?:.*?(\d+)\s+failed", re.IGNORECASE),
+    re.compile(r"(?m)^#\s*fail\s+(\d+)\s*$"),  # node --test / TAP
 )
 
 
@@ -432,6 +474,19 @@ def _merge_results(parts: list[tuple[set[str], set[str], set[str], dict[str, str
     return passing, failing, skipped, rerun
 
 
+def run_setup(commands: Commands, renv: RunEnv) -> str:
+    """Run ``commands.setup`` (e.g. the repo's database migration) before tests or the
+    app (§23.48). Returns "" when it is unset or worked, else a note with its output
+    tail, which goes in front of the test output so the Builder sees why."""
+    if not commands.setup:
+        return ""
+    result = execute(commands.setup, renv.workdir, renv.env, renv.timeout_s, renv.max_lines)
+    if result.ok:
+        return ""
+    why = result.error or ("timed out" if result.timed_out else f"exit {result.exit_code}")
+    return f"setup `{commands.setup}` failed ({why}) before the tests:\n{tail(result.output, 40)}\n---\n"
+
+
 def run_tests(commands: Commands, renv: RunEnv) -> TestOutcome:
     """Run the full suite and parse it to per-test ids (or counts for generic)."""
 
@@ -439,13 +494,14 @@ def run_tests(commands: Commands, renv: RunEnv) -> TestOutcome:
     command = commands.test
     if not command:
         return TestOutcome(ran=False)
+    setup_note = run_setup(commands, renv)
     _clean_junit(renv.workdir, adapter)
     run_env = dict(renv.env)
     run_env.update(adapter.env)
     start = time.monotonic()
     result = execute(command, renv.workdir, run_env, renv.timeout_s, _FULL_OUTPUT_LINES)
     duration = _elapsed(start, time.monotonic())
-    display_tail = tail(result.output, renv.max_lines)
+    display_tail = setup_note + tail(result.output, renv.max_lines)
     base = dict(
         ran=True, exit_code=result.exit_code, output_tail=display_tail,
         duration_s=duration, timed_out=result.timed_out,
@@ -471,8 +527,26 @@ def run_tests(commands: Commands, renv: RunEnv) -> TestOutcome:
         )
     if not parts:  # the runner produced no results we can read: fall back to counts
         return TestOutcome(parsed=False, failure_count=parse_failure_count(result.output), **base)
-    p, f, s, r = _merge_results(parts)
+    p, f, s, r = _relative_ids(_merge_results(parts), renv.workdir)
     return TestOutcome(parsed=True, passing=p, failing=f, skipped=s, rerun_args=r, **base)
+
+
+def _relative_ids(results, workdir: Path):  # noqa: ANN001, ANN202
+    """Test ids and re-run args relative to the workdir. Jest's JSON (and some JUnit
+    ``file`` attributes) name test files by absolute path, so the same test in the
+    baseline clone and in a task worktree would get different ids and every baseline
+    test would look "now failing" (live run 20261212-111604, §23.49)."""
+    prefixes = sorted({str(Path(workdir)) + "/", str(Path(workdir).resolve()) + "/"}, key=len, reverse=True)
+
+    def rel(text: str) -> str:
+        for prefix in prefixes:
+            if text.startswith(prefix):
+                return text[len(prefix):]
+        return text
+
+    passing, failing, skipped, rerun = results
+    return ({rel(t) for t in passing}, {rel(t) for t in failing}, {rel(t) for t in skipped},
+            {rel(k): rel(v) for k, v in rerun.items()})
 
 
 def _jest_json_fallback(commands: Commands, renv: RunEnv, run_env: dict[str, str]) -> list[Path]:
@@ -515,6 +589,7 @@ def run_test_single(commands: Commands, renv: RunEnv, arg: str) -> bool:
     if not template:
         return False
     command = template.replace("{path}", arg)
+    run_setup(commands, renv)
     result = execute(command, renv.workdir, {**renv.env, **RUNNERS[commands.runner].env},
                      renv.timeout_s, renv.max_lines)
     return result.exit_code == 0

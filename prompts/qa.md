@@ -23,7 +23,7 @@ Work through the acceptance criteria one by one. For each api, logic or ui crite
    For an optional field that may be null, also check that it can be set and then cleared again with null.
 3. Compare what happened with what you expected. A different status code, value, type or exception is a fail, even if close. A crash, 500, timeout or an app that will not start is a fail.
 
-For ui criteria, request the page with http_request (GET /) and judge what the HTML provides (forms, buttons, a viewport meta tag for responsive layout). Say not_testable only when something truly cannot be checked this way, and say why.
+For ui criteria, request the page with http_request (GET /) and judge what the HTML provides (forms, buttons, a viewport meta tag for responsive layout). Say not_testable only when something truly cannot be checked this way, and say why. A React (or other JavaScript) single-page app sends an almost empty HTML page (a root element and a script bundle): its content is drawn in the browser, so do not fail a ui criterion because the HTML lacks that content. Mark it not_testable with the reason "rendered by JavaScript", and check the API requests that page relies on under the matching api criteria instead.
 
 Some criteria are about how the change was made, not what the software does: which files or lines changed, that a test was written first or fails on the old code, coverage numbers, that the test suite passes. You cannot see code, diffs or tests, so mark these not_testable with the reason "about the change, not behaviour"; the factory's test gates and code review check them. Still check every criterion about behaviour by using the software.
 

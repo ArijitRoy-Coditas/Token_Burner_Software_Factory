@@ -75,10 +75,12 @@ qa:
 github:
   enabled: false
   upstream: https://github.com/org/repo
-  fork: true
-  setup_token_env: FACTORY_GH_SETUP_TOKEN   # used only by setup-repo, for forking
-  run_token_env: FACTORY_GH_TOKEN           # scoped to the fork: contents RW, pull requests RW, actions R
-  pr_base: main
+  fork: true                                # fork first (never a repo you own); false: push to upstream itself
+  # Token: these two names if set, else GH_TOKEN / GITHUB_TOKEN, else `gh auth token` (after `gh auth login`).
+  setup_token_env: FACTORY_GH_SETUP_TOKEN   # optional; used by setup-repo, for forking
+  run_token_env: FACTORY_GH_TOKEN           # optional; scoped to the fork: contents RW, pull requests RW, actions R
+  pr_base: null                             # null: the upstream repo's default branch
+  pr_target: fork                           # fork | upstream | none: where the pull request is opened
   auto_merge: false
   commit_artifacts: false                   # commit screenshots under docs/factory/<run_id>/ for the PR body
   wait_for_ci_minutes: 20
@@ -90,3 +92,5 @@ cache:
 sandbox:
   mode: local                    # local | docker
   docker_image: null
+  pass_env: []                   # names the project's tests and app need, e.g. [DATABASE_URL, PGPASSWORD]; values from secrets.env or the terminal
+  env: {}                        # plain, non-secret values, e.g. {NODE_ENV: test}

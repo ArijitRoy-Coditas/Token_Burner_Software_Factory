@@ -7,6 +7,9 @@ Inputs:
 
 Before splitting tasks, think through data flow and edge cases. Verified check names: {{available_checks}}. Do not invent a check. The factory runs the existing and hidden suites after changes; do not create a standalone task that only runs a command.
 
+{% if new_project | default(false) %}
+This is a NEW, empty project: nothing can be built or tested until a task creates the project. So T1 (kind "contract") creates the skeleton AND the contract: the package manifest with the test runner and the libraries the spec needs (for JavaScript/TypeScript: one package.json at the repository root with a "test" script using jest or vitest, and a "start" script), the folder layout, the shared types / API shapes / database schema, and one small passing test of those types. T1's check is "test". Every later task adds its code together with its own tests, so "test" checks it.
+{% endif %}
 Rules:
 1. Each task changes a small number of files (ideally 1-4) and can be checked by one command.
 2. If the work touches more than one part (for example backend and frontend, or two services), the FIRST task is kind "contract": it defines the API shapes, shared types or schema in code. Every other task depends on it.

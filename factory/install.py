@@ -19,7 +19,9 @@ from typing import Any
 from factory.sandbox.commands import CommandResult, execute
 
 LINKED_DIRS = ("node_modules", ".venv")
-EXCLUDE_PATTERNS = tuple(f"/{name}" for name in LINKED_DIRS)  # no trailing slash: matches links too
+# No trailing slash: matches links too. The bare ``node_modules`` covers the links
+# into sub-packages (server/node_modules …).
+EXCLUDE_PATTERNS = (*(f"/{name}" for name in LINKED_DIRS), "node_modules")
 
 
 @dataclass
@@ -82,14 +84,34 @@ def install_dependencies(
 
 
 def link_dependency_dirs(clone: Path, worktree: Path) -> list[str]:
-    """Symlink the clone's installed dirs into ``worktree``; returns the names linked.
-    A name the worktree already has (e.g. a committed ``node_modules``) is left alone."""
+    """Symlink the clone's installed dirs into ``worktree``; returns the paths linked.
+    Besides the root ``node_modules``/``.venv``, each installed ``node_modules`` of a
+    sub-package (``server/``, ``client/``, ``apps/web`` …, see ``node_packages``) is
+    linked when the worktree has that folder. A path the worktree already has (e.g. a
+    committed ``node_modules``) is left alone."""
+    from factory.gates.runner import node_packages
+
     linked: list[str] = []
-    for name in LINKED_DIRS:
+    names = [*LINKED_DIRS, *(f"{d}/node_modules" for d in nested_package_dirs(clone, node_packages))]
+    for name in names:
         source = Path(clone) / name
         target = Path(worktree) / name
         if not source.is_dir() or source.is_symlink() or target.exists() or target.is_symlink():
             continue
+        if not target.parent.is_dir():
+            continue
         target.symlink_to(source.resolve(), target_is_directory=True)
         linked.append(name)
     return linked
+
+
+def nested_package_dirs(clone: Path, finder) -> list[str]:  # noqa: ANN001 - node_packages
+    """Folders whose ``node_modules`` to link: the install folders, plus workspace
+    packages with their own (non-hoisted) ``node_modules`` (depth ≤ 2)."""
+    clone = Path(clone)
+    dirs = list(finder(clone))
+    for modules in sorted(clone.glob("*/node_modules")) + sorted(clone.glob("*/*/node_modules")):
+        rel = modules.parent.relative_to(clone).as_posix()
+        if rel.split("/")[0] != "node_modules" and not rel.startswith(".") and rel not in dirs:
+            dirs.append(rel)
+    return dirs

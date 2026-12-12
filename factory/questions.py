@@ -7,14 +7,17 @@ job* until an operator writes an answer to ``answers.jsonl`` (polled every
 the only writer of ``state.open_questions`` — it reflects open questions by
 reading the two files; this module never touches ``state.json``.
 
-Used for the Analyst's ``blocking_question`` and the orchestrator's escalation
-when every model is unavailable (§16 a: ``escalation_question``). At most
+Used for the Analyst's questions (posted together with ``post_question`` and
+answered in any order through ``wait_for_answers``, §23.45) and the
+orchestrator's escalation when every model is unavailable (§16 a:
+``escalation_question``). At most
 ``limits.max_questions`` are asked per run (AC-12.1); past that the default is
 used without asking. Each question and answer is also an event. Unattended,
 every question resolves to its default at the deadline.
 """
 
 import json
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -79,6 +82,30 @@ def ask(
     (or the default with ``by: timeout``). Appends the outcome to ``decisions.md``.
     Over ``max_questions`` the default is returned at once with ``by: limit``."""
     now = now or (lambda: datetime.now(timezone.utc))
+    record = post_question(store, station, question, timeout_minutes=timeout_minutes, now=now,
+                           events=events, max_questions=max_questions)
+    if record is None:
+        return Answer("", question.default, "limit")
+    if on_asked is not None:
+        on_asked(record.id)
+    return wait_for_answers(store, [record], now=now, sleep=sleep, poll_seconds=poll_seconds,
+                            events=events)[record.id]
+
+
+def post_question(
+    store: RunStore,
+    station: str,
+    question: Question,
+    *,
+    timeout_minutes: int,
+    now: Callable[[], datetime] | None = None,
+    events: EventWriter | None = None,
+    max_questions: int | None = None,
+) -> QuestionRecord | None:
+    """Append one question to ``questions.jsonl`` (and a ``question`` event) without
+    waiting. Over ``max_questions`` nothing is posted: the default is logged as a
+    ``limit`` decision and None is returned."""
+    now = now or (lambda: datetime.now(timezone.utc))
     if max_questions is not None and asked_count(store) >= max_questions:
         from factory.reporting.summary import append_decision
 
@@ -87,46 +114,86 @@ def ask(
         if events is not None:
             events.emit("decision", station=station, detail={
                 "question": question.question, "answer": question.default, "by": "limit"})
-        return Answer("", question.default, "limit")
-    qid = next_question_id(store)
+        return None
     asked_at = now()
-    deadline = asked_at + timedelta(minutes=timeout_minutes)
     record = QuestionRecord(
-        id=qid, asked_at=asked_at, station=station, question=question.question,
-        options=question.options, default=question.default, deadline=deadline,
+        id=next_question_id(store), asked_at=asked_at, station=station, question=question.question,
+        options=question.options, default=question.default,
+        deadline=asked_at + timedelta(minutes=timeout_minutes),
     )
     _append(store.questions_jsonl, record)
     if events is not None:
         events.emit("question", station=station, detail={
-            "id": qid, "question": question.question, "options": question.options,
-            "default": question.default, "deadline": deadline.isoformat()})
-    if on_asked is not None:
-        on_asked(qid)
-
-    answer = _poll(store, qid, deadline, now, sleep, poll_seconds)
-    if answer is None:
-        answer = Answer(qid, question.default, "timeout")
-        _append(store.answers_jsonl, AnswerRecord(id=qid, answer=answer.answer, by="timeout", at=now()))
-    if events is not None:
-        events.emit("answer", station=station, detail={"id": qid, "answer": answer.answer, "by": answer.by})
-    _append_decision(store, station, question.question, answer)
-    return answer
+            "id": record.id, "question": record.question, "options": record.options,
+            "default": record.default, "deadline": record.deadline.isoformat()})
+    return record
 
 
-def _poll(
-    store: RunStore, qid: str, deadline: datetime, now: Callable[[], datetime],
-    sleep: Callable[[float], None], poll_seconds: float,
-) -> Answer | None:
-    while now() < deadline:
-        for record in _read(store.answers_jsonl, AnswerRecord):
-            if record.id == qid:
-                return Answer(qid, record.answer, record.by)
+def find_question(store: RunStore, qid: str) -> QuestionRecord | None:
+    return next((q for q in _read(store.questions_jsonl, QuestionRecord) if q.id == qid), None)
+
+
+def wait_for_answers(
+    store: RunStore,
+    records: list[QuestionRecord],
+    *,
+    now: Callable[[], datetime] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    poll_seconds: float = POLL_SECONDS,
+    events: EventWriter | None = None,
+) -> dict[str, Answer]:
+    """Poll ``answers.jsonl`` until every question is answered or past its own
+    deadline (then its default is recorded with ``by: timeout``). Questions asked
+    together are answered in any order; each outcome is an ``answer`` event and a
+    ``decisions.md`` line. Returns answers by question id."""
+    now = now or (lambda: datetime.now(timezone.utc))
+    waiting = {r.id: r for r in records}
+    answers: dict[str, Answer] = {}
+    while True:
+        found = _answers_by_id(store)
+        for qid in list(waiting):
+            record = waiting[qid]
+            if qid in found:
+                answers[qid] = found[qid]
+            elif now() >= record.deadline:
+                answers[qid] = Answer(qid, record.default, "timeout")
+                _append(store.answers_jsonl, AnswerRecord(id=qid, answer=record.default, by="timeout", at=now()))
+            else:
+                continue
+            del waiting[qid]
+            if events is not None:
+                events.emit("answer", station=record.station,
+                            detail={"id": qid, "answer": answers[qid].answer, "by": answers[qid].by})
+            _append_decision(store, record.station, record.question, answers[qid])
+        if not waiting:
+            return answers
         sleep(poll_seconds)
-    # one last read, in case an answer arrived right at the deadline
+
+
+def _answers_by_id(store: RunStore) -> dict[str, Answer]:
+    out: dict[str, Answer] = {}
     for record in _read(store.answers_jsonl, AnswerRecord):
-        if record.id == qid:
-            return Answer(qid, record.answer, record.by)
-    return None
+        out.setdefault(record.id, Answer(record.id, record.answer, record.by))
+    return out
+
+
+def announce_questions(run_id: str, records: list[QuestionRecord], stream=None) -> None:  # noqa: ANN001
+    """Tell the person at the terminal that the run is waiting for them (with a bell).
+    The dashboard shows the same questions as cards."""
+    out = stream if stream is not None else sys.stderr
+    if not records:
+        return
+    until = min(r.deadline for r in records).astimezone().strftime("%H:%M")
+    lines = [f"\a\n=== The factory has {len(records)} question(s) for you (run {run_id}). "
+             f"Unanswered by {until}, the default is used. ==="]
+    for r in records:
+        lines.append(f"{r.id}: {r.question}")
+        lines.append(f"    options: {' | '.join(r.options)}   (default: {r.default})")
+    lines.append(f"Answer on the dashboard, or: factory answer {run_id} {records[0].id} \"<option or your own words>\"")
+    try:
+        print("\n".join(lines) + "\n", file=out, flush=True)
+    except (OSError, ValueError):  # no terminal (closed stream): the dashboard still shows them
+        pass
 
 
 class QuestionError(ValueError):

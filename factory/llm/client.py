@@ -73,7 +73,12 @@ Tools = list[dict[str, Any]] | None
 
 DEFAULT_MAX_TOKENS = 4096
 MIN_MAX_TOKENS = 512  # smallest max_tokens the tokens_per_minute cap leaves a request
-RATE_LIMIT_BACKOFF_S = (2, 4, 8, 16, 32)
+# The prompt estimate (4 chars ≈ 1 token) runs low on code and JSON: the context cap
+# counts the prompt as this much larger, so prompt + max_tokens stays under the context.
+PROMPT_ESTIMATE_MARGIN = 0.25
+# A free endpoint's 429 is a speed limit, not an outage: about 6 minutes of patient
+# retries before "every model is unavailable" (live run 20261212-113629, §23.49).
+RATE_LIMIT_BACKOFF_S = (2, 4, 8, 16, 30, 45, 60, 60, 60, 60)
 SERVER_BACKOFF_S = (2, 4, 8)
 JITTER_MAX_S = 1.0
 RETRY_AFTER_MAX_S = 120.0
@@ -252,6 +257,11 @@ class _Reply:
 
 
 # --- helpers ----------------------------------------------------------------
+
+
+def _context_room(cfg: ModelConfig, prompt_tokens: int) -> int:
+    """Tokens left for the reply in the model's context after the (margined) prompt."""
+    return cfg.context - prompt_tokens - int(prompt_tokens * PROMPT_ESTIMATE_MARGIN)
 
 
 def temperature_for(role: str) -> float:
@@ -653,7 +663,7 @@ class LLMClient:
         """Double ``limit``, capped by the context (and tokens_per_minute) left after the
         prompt; None if it cannot grow."""
         prompt = estimate_prompt_tokens(sent, tools)
-        room = cfg.context - prompt
+        room = _context_room(cfg, prompt)
         tpm = self.config.providers[cfg.provider].tokens_per_minute
         if tpm is not None:
             room = min(room, tpm - prompt)
@@ -662,14 +672,17 @@ class LLMClient:
 
     def _capped_max_tokens(self, name: str, cfg: ModelConfig, messages: list[Message], tools: Tools,
                            limit: int) -> int:
-        """``limit`` capped so prompt + max_tokens fits the provider's tokens_per_minute.
-        Raises ContextTooLargeForProvider when the room left is below MIN_MAX_TOKENS
-        (or below ``limit``, if a request asks for less than that)."""
+        """``limit`` capped so prompt + max_tokens fits the model's context (with a margin)
+        and the provider's tokens_per_minute. The context cap never goes below
+        min(MIN_MAX_TOKENS, limit): a prompt that overfills the context is the provider's
+        context-length error to report (the trim path). Raises ContextTooLargeForProvider
+        when the tokens_per_minute room is below that floor."""
+        prompt = estimate_prompt_tokens(messages, tools)
+        needed = min(MIN_MAX_TOKENS, limit)
+        limit = min(limit, max(_context_room(cfg, prompt), needed))
         tpm = self.config.providers[cfg.provider].tokens_per_minute
         if tpm is None:
             return limit
-        prompt = estimate_prompt_tokens(messages, tools)
-        needed = min(MIN_MAX_TOKENS, limit)
         if tpm - prompt < needed:
             raise ContextTooLargeForProvider(name, cfg.provider, prompt, tpm, needed)
         return min(limit, tpm - prompt)
