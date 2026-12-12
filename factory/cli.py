@@ -466,6 +466,44 @@ def _report_run(orch: "object", outcome: str) -> None:
 
 
 @app.command()
+def floor(
+    run_id: Annotated[str, typer.Argument(help="The run to report (it may already be running).")],
+    config: ConfigOption = DEFAULT_CONFIG,
+) -> None:
+    """Report a run to Factory Floor from its own process (§23.49): the reporter only
+    reads the run's files, so it can join a run that is already going. Stops when the
+    run ends (sending done for a delivered run), or on Ctrl+C."""
+    import time
+
+    from factory.reporting.floor import FloorReporter
+    from factory.runstore import run_is_live
+
+    cfg = _load_no_env(config)
+    secrets.load_file()
+    if not cfg.floor.url or not secrets.is_set(cfg.floor.token_env or ""):
+        console.print("[red]set floor.url in the config and the token in secrets.env first[/red]")
+        raise typer.Exit(EXIT_CONFIG)
+    store = _open_run(cfg, run_id)
+    source = None
+    try:
+        import json as _json
+
+        source = (_json.loads((store.run_dir / "inputs.json").read_text()).get("github") or {}).get("push_repo")
+    except (OSError, ValueError):
+        pass
+    reporter = FloorReporter(store, cfg.floor, repo_url=f"https://github.com/{source}" if source else None)
+    reporter.start()
+    console.print(f"reporting run {escape(run_id)} to {escape(cfg.floor.url)} (Ctrl+C to stop)")
+    try:
+        while store.load_state().phase not in ("done", "partial", "failed") or run_is_live(store):
+            time.sleep(15)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reporter.stop()
+
+
+@app.command()
 def answer(
     run_id: Annotated[str, typer.Argument()],
     qid: Annotated[str, typer.Argument()],
