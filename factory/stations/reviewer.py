@@ -24,6 +24,7 @@ from factory.gates.integrity import run_git
 from factory.models import GateResult, Review, Task, check_dependency_decisions
 from factory.runstore import RunStore, atomic_write_json, atomic_write_text
 from factory.stations.agents import AgentOutcome, run_role
+from factory.tools.diff import GENERATED_EXCLUDES
 
 FEEDBACK_MAX_ISSUES = 8
 P1_FEEDBACK_MAX = 3
@@ -69,7 +70,7 @@ def small_review_diff(worktree: Path, base: str, env: Mapping[str, str]) -> str 
     args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
     ref = f"{base}..HEAD"
     try:
-        stat = run_git(worktree, [*args, "--numstat", ref, "--"], env)
+        stat = run_git(worktree, [*args, "--numstat", ref, "--", ".", *GENERATED_EXCLUDES], env)
         rows = [row.split("\t", 2) for row in stat.stdout.splitlines()]
         if (stat.returncode or not rows or len(rows) > 8 or any(
             len(row) < 3 or not row[0].isdigit() or not row[1].isdigit() for row in rows
@@ -77,7 +78,7 @@ def small_review_diff(worktree: Path, base: str, env: Mapping[str, str]) -> str 
             return None
         if sum(int(row[0]) + int(row[1]) for row in rows) > 240:
             return None
-        patch = run_git(worktree, [*args, ref, "--"], env)
+        patch = run_git(worktree, [*args, ref, "--", ".", *GENERATED_EXCLUDES], env)
     except (OSError, TimeoutExpired):
         return None
     if patch.returncode or not patch.stdout.strip() or len(patch.stdout) > 12000:

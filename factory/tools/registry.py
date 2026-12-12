@@ -156,8 +156,9 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
         },
     },
     "diff": {
-        "description": "Show git diff of the worktree against the task's base commit.",
-        "parameters": {"type": "object", "properties": {}},
+        "description": "Show git diff of the worktree against the task's base commit (test reports such "
+                       "as junit.xml are left out). Give path to see one file's diff.",
+        "parameters": {"type": "object", "properties": {"path": _STR}},
     },
     "request_dependency": {
         "description": "Ask the orchestrator to install a dependency; it is checked and installed.",

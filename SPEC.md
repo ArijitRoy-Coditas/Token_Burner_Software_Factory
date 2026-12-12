@@ -1791,3 +1791,9 @@ Killing a run (or a command timeout) during `npm install` left `node_modules/@je
 NVIDIA returned 429 on the first key at 8 calls a minute (configured 30) while the third key had no calls: every call started on the first key, and two short retries per 429 cost about 12% of the run's time.
 - `LLMClient._spread`: when the chain starts with a model that also appears in the chain on another provider (same `id`, `context` and `max_tokens`), those models are rotated per call (round-robin); the rest of the chain keeps its order. `fallback_chain` itself is unchanged (preflight reads it). The 429 cool-down (`_cooled`) still applies on top.
 - Tests: tests/test_key_spread.py.
+
+### 23.55 Review diffs leave out test reports; `diff` honours `path` (live run 20261212-123251, 12 Dec)
+T6 failed with "the reviewer returned no valid review": the task diff opened with `junit.xml` (jest-junit's report, committed with the task), which filled the whole truncated tool output, so the reviewer never saw the source. It then called `diff` with `path` for each file; the tool ignored `path`, returned the same full diff each time, and four identical results ended the job (MAX_REPEATS) before it could call finish.
+- `tools/diff.py`: the whole-change diff leaves out `GENERATED_EXCLUDES` (`**/junit.xml`, `**/coverage/**`, `**/*.lcov`); an optional `path` (repo-relative; no leading `-`, `/`, `:`, no `..`) limits the diff to that file, after `--`. Runs with `--no-ext-diff --no-textconv --no-color`.
+- `reviewer.small_review_diff` (the inline patch) uses the same excludes, so a report no longer pushes a small change over the inline limit.
+- Tests: tests/test_diff_tool.py.
