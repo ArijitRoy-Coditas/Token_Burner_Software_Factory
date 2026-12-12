@@ -83,7 +83,9 @@ SERVER_BACKOFF_S = (2, 4, 8)
 JITTER_MAX_S = 1.0
 RETRY_AFTER_MAX_S = 120.0
 REQUEST_TIMEOUT_S = 300.0
-SLOW_MODEL_COOLDOWN_S = 300.0  # a model that timed out is tried after its fallbacks for this long
+SLOW_MODEL_COOLDOWN_S = 300.0
+QUICK_FALLBACK_429_RETRIES = 2  # with a fallback model: two short retries on 429, then switch
+RATE_LIMIT_COOLDOWN_S = 60.0  # a rate-limited model is tried after its fallbacks for this long  # a model that timed out is tried after its fallbacks for this long
 PING_TIMEOUT_S = 60.0
 PING_MAX_TOKENS = 256  # room for reasoning models to think before answering
 PING_PROMPT = "Reply with the word OK"
@@ -521,6 +523,8 @@ class LLMClient:
                 all_outages = all_outages and exc.outage
                 if "timeout" in str(exc).lower() and i + 1 < len(chain):
                     self._slow_until[name] = time.monotonic() + SLOW_MODEL_COOLDOWN_S
+                elif "429" in str(exc) and i + 1 < len(chain):
+                    self._slow_until[name] = time.monotonic() + RATE_LIMIT_COOLDOWN_S
                 if i + 1 < len(chain):
                     self._emit("fallback", call, name, {"from": name, "to": chain[i + 1], "reason": str(exc)})
         if all_outages:
@@ -707,6 +711,9 @@ class LLMClient:
         if failure.kind == "server" and str(failure).lower().startswith("timeout") \
                 and len(self.config.default.fallbacks) > 0:
             return None
+        if failure.kind == "rate_limit" and self.config.default.fallbacks \
+                and retries.get("rate_limit", 0) >= QUICK_FALLBACK_429_RETRIES:
+            return None  # another provider is waiting: use it instead of a long backoff (§23.49)
         schedule = {"rate_limit": RATE_LIMIT_BACKOFF_S, "server": SERVER_BACKOFF_S}.get(failure.kind)
         if schedule is None:
             return None
