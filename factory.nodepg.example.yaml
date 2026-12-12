@@ -152,8 +152,8 @@ ui_checks:
 sandbox:
   mode: local
   docker_image: null
-  pass_env: [DATABASE_URL, JWT_SECRET]   # add the repo's other .env.example names; values in secrets.env
-  env: {}
+  pass_env: [DATABASE_URL, TEST_DATABASE_URL, JWT_SECRET]   # Tankwise API + tests; values in secrets.env (tankwise-db on 55433)
+  env: {API_PORT: "4000", VITE_API_TARGET: "http://localhost:4000"}   # Tankwise .env.example (not secrets)
   npmrc: ~/.npmrc                   # private registry token for the UI kit: copied into the factory's own HOME
 project:
   notes: |
