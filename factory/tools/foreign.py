@@ -34,7 +34,7 @@ _ROOT_PREFIXES = ("/workspace/", "/repo/", "/app/", "/project/", "/code/", "/src
 _SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".factory", "dist", "build", "coverage"}
 GLOB_MAX = 200
 NO_SHELL = ("There is no shell. Use read_file to look at a file, list_files or glob to find files, search to "
-            "find text{run}. The factory builds and tests your work at the gate after you call finish; do not "
+            "find text{run}; write_file creates missing folders itself. The factory builds and tests your work at the gate after you call finish; do not "
             "repeat this call.")
 
 

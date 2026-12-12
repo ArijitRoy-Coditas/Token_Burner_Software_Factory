@@ -65,7 +65,8 @@ def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
     allowed = _allowed_names(ctx)
     if name not in allowed:
         listed = ", ".join(sorted(allowed)) or "none (no commands are set for this repo yet)"
-        raise Denied(f"command {name!r} is not available; you can run: {listed}. "
+        hint = " write_file creates any missing folders itself." if name in ("mkdir", "touch", "md") else ""
+        raise Denied(f"command {name!r} is not available; you can run: {listed}.{hint} "
                      "The full test suite runs at the gate after you call finish.")
     if name == "install":
         return _install(ctx)
