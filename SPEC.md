@@ -1797,3 +1797,8 @@ T6 failed with "the reviewer returned no valid review": the task diff opened wit
 - `tools/diff.py`: the whole-change diff leaves out `GENERATED_EXCLUDES` (`**/junit.xml`, `**/coverage/**`, `**/*.lcov`); an optional `path` (repo-relative; no leading `-`, `/`, `:`, no `..`) limits the diff to that file, after `--`. Runs with `--no-ext-diff --no-textconv --no-color`.
 - `reviewer.small_review_diff` (the inline patch) uses the same excludes, so a report no longer pushes a small change over the inline limit.
 - Tests: tests/test_diff_tool.py.
+
+### 23.56 A retried task's saved branch catches up with the run branch (live run 20261212-123251, 12 Dec)
+T6's retry continued on its saved branch, made when T5 was the latest merged task; T9 (seeder) merged meanwhile, so the gate's baseline expected seeder tests the branch did not have ("passed at baseline but now fail"), which no builder can fix.
+- `builder._catch_up` (called by `open_task_worktree` for an existing task branch): when the run-branch HEAD is not an ancestor of the task branch, merge it into the task worktree (factory identity, no hooks). The task's base becomes the new merge-base, so its review diff stays the task's own change. On a conflict: abort, remove the worktree, rename the branch to `<branch>-stale-<n>` (kept) and start the task fresh from the run branch. Events: `commit` with `action: catch_up`.
+- Tests: tests/test_checkpoints.py (catch-up, conflict set aside).

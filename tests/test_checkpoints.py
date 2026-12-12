@@ -285,3 +285,44 @@ def test_failed_task_keeps_its_branch(tmp_path: Path) -> None:
     checkpoints = [e for e in read_events(store.events_jsonl)
                    if e.type == "commit" and e.detail.get("checkpoint")]
     assert checkpoints
+
+
+# --- §23.56 a saved branch behind the run branch catches up ------------------
+
+
+def _advance_run_branch(repo: Path, name: str, text: str) -> None:
+    (repo / name).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", f"merge {name}")
+
+
+def test_resumed_branch_behind_run_branch_gets_its_code(tmp_path: Path) -> None:
+    repo, _ = _repo(tmp_path)
+    path = tmp_path / "wt" / "T1"
+    wt, _, _ = open_task_worktree(repo, path, BRANCH, ENV, task_id="T1")
+    (wt / "dashboard.ts").write_text("task work\n")
+    checkpoint(wt, "T1", "write_file dashboard.ts", ENV)
+    git(repo, "worktree", "remove", "--force", str(path))
+    _advance_run_branch(repo, "seeder.ts", "merged by a later task\n")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    wt2, base2, continued = open_task_worktree(repo, path, BRANCH, ENV, task_id="T1")
+    assert continued and base2 == head  # the review diff is the task's own change only
+    assert (wt2 / "seeder.ts").exists() and (wt2 / "dashboard.ts").read_text() == "task work\n"
+
+
+def test_conflicting_branch_is_set_aside_and_task_starts_fresh(tmp_path: Path) -> None:
+    repo, _ = _repo(tmp_path)
+    path = tmp_path / "wt" / "T1"
+    wt, _, _ = open_task_worktree(repo, path, BRANCH, ENV, task_id="T1")
+    (wt / "shared.ts").write_text("task version\n")
+    checkpoint(wt, "T1", "write_file shared.ts", ENV)
+    git(repo, "worktree", "remove", "--force", str(path))
+    _advance_run_branch(repo, "shared.ts", "run branch version\n")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    wt2, base2, continued = open_task_worktree(repo, path, BRANCH, ENV, task_id="T1")
+    assert (continued, base2) == (False, head)
+    assert (wt2 / "shared.ts").read_text() == "run branch version\n"
+    kept = git(repo, "show", f"{BRANCH}-stale-1:shared.ts").stdout
+    assert kept == "task version\n"

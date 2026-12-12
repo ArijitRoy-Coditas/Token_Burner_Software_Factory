@@ -28,7 +28,7 @@ from factory.budgets import Budget
 from factory.config import FactoryConfig
 from factory.events import EventWriter
 from factory.gates.integrity import GitError, run_git
-from factory.gates.task_gate import GateContext, commit_worktree, run_task_gate
+from factory.gates.task_gate import GIT_USER, GateContext, commit_worktree, run_task_gate
 from factory.llm.client import LLMClient
 from factory.models import (
     Baseline,
@@ -169,9 +169,10 @@ def open_task_worktree(repo: Path, worktree: Path, branch: str, env: Mapping[str
                 run_git(repo, ["worktree", "prune"], env)
             worktree.parent.mkdir(parents=True, exist_ok=True)
             run_git(repo, ["worktree", "add", "-q", str(worktree), branch], env)
-        base = run_git(repo, ["merge-base", "HEAD", branch], env).stdout.strip()
-        link_worktree_deps(repo, worktree)
-        return worktree, base, True
+        if _catch_up(repo, worktree, branch, env, task_id, events):
+            base = run_git(repo, ["merge-base", "HEAD", branch], env).stdout.strip()
+            link_worktree_deps(repo, worktree)
+            return worktree, base, True
     if worktree.exists():
         _set_aside(worktree)
         run_git(repo, ["worktree", "prune"], env)
@@ -180,6 +181,34 @@ def open_task_worktree(repo: Path, worktree: Path, branch: str, env: Mapping[str
     run_git(repo, ["worktree", "add", "-q", "-b", branch, str(worktree), base], env)
     link_worktree_deps(repo, worktree)
     return worktree, base, False
+
+
+def _catch_up(repo: Path, worktree: Path, branch: str, env: Mapping[str, str], task_id: str,
+              events: EventWriter | None) -> bool:
+    """§23.56 A saved task branch made before later tasks merged lacks their code, so
+    the gate's baseline (taken after them) fails on it and no builder can fix that.
+    Merge the run branch in; on a conflict set the old branch aside (kept) and
+    return False so the task starts fresh from the run branch."""
+    head = run_git(repo, ["rev-parse", "HEAD"], env).stdout.strip()
+    if run_git(repo, ["merge-base", "--is-ancestor", head, branch], env).returncode == 0:
+        return True
+    merged = run_git(worktree, [*GIT_USER, "merge", "--no-edit", "-q", "--no-verify", "-m",
+                                f"checkpoint({task_id}): bring in the run branch", head], env)
+    if merged.returncode == 0:
+        if events is not None:
+            events.emit("commit", task=task_id, detail={"action": "catch_up", "merged": head, "ok": True})
+        return True
+    run_git(worktree, ["merge", "--abort"], env)
+    close_task_worktree(repo, worktree, env)
+    n = 1
+    while _branch_exists(repo, aside := f"{branch}-stale-{n}", env):
+        n += 1
+    run_git(repo, ["branch", "-m", branch, aside], env)
+    if events is not None:
+        events.emit("commit", task=task_id, detail={
+            "action": "catch_up", "merged": head, "ok": False, "set_aside": aside,
+            "error": " ".join((merged.stdout + merged.stderr).split())[-300:]})
+    return False
 
 
 def has_factory_commits(worktree: Path, base: str, env: Mapping[str, str]) -> bool:
