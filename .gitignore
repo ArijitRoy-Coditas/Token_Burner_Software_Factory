@@ -1,6 +1,7 @@
 .env
 .env.*
 factory.yaml
+factory.yaml.bak
 /runs/
 /workspace/
 .factory/
