@@ -99,7 +99,7 @@ github:
   pr_target: none                   # no pull request: the work goes straight to push_branch
   push_branch: main                 # every merged task (and the trail) is pushed to main
 floor:                              # Factory Floor: set url on the day; token in secrets.env as FACTORY_FLOOR_TOKEN
-  url: null                         # http://SERVER:8787/v1/events
+  url: https://factory-floor.therixai.com/v1/events
   token_env: FACTORY_FLOOR_TOKEN
   every_seconds: 60
 cache:

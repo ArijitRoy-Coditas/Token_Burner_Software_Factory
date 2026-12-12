@@ -201,9 +201,13 @@ class FloorConfig(_Section):
     """Factory Floor, the organisers' live screen (§23.49): pipeline at start, a heartbeat
     every minute, done at the end. Off until url is set; the token is a secret."""
 
-    url: str | None = None  # e.g. http://SERVER:8787/v1/events
+    url: str | None = None  # e.g. https://factory-floor.example/v1/events
     token_env: str | None = "FACTORY_FLOOR_TOKEN"
-    every_seconds: Positive = 60
+    every_seconds: Positive = 60  # heartbeat when nothing changed (the screen marks 3 minutes of silence STALLED)
+    poll_seconds: Positive = 5  # how often the run files are checked for a change
+    timeout_seconds: Positive = 5  # per request ("use a short timeout, about 5 seconds")
+    max_per_minute: Positive = 25  # the server allows 30 a minute
+    final_wait_seconds: Positive = 30  # at the end, keep retrying `done` this long
 
 
 class CacheConfig(_Section):
