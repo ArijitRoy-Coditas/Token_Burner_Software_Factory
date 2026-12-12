@@ -9,6 +9,7 @@ the read path policy.
 
 import re
 
+from factory.install import run_install
 from factory.models import Commands
 from factory.sandbox.commands import execute
 from factory.sandbox.paths import Denied, resolve_read
@@ -101,7 +102,7 @@ def _install(ctx: ToolContext) -> str:
     for command in detected.install:
         if reason := dangerous_reason(command):
             return f"install refused: {reason}"
-        result = execute(command, ctx.workdir, ctx.env, ctx.command_timeout_s, ctx.tool_output_max_lines)
+        result = run_install(command, ctx.workdir, ctx.env, ctx.command_timeout_s, ctx.tool_output_max_lines)
         outputs.append(_format(command, result))
         if not result.ok:
             return "\n".join(outputs) + "\ninstall failed: fix the manifest (names and versions) and run install again"

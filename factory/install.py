@@ -11,6 +11,9 @@ worktrees): a ``node_modules/`` ignore pattern does not match a symlink, so
 without this the commit before each gate (§11.1) would commit the link.
 """
 
+import json
+import shlex
+import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +67,74 @@ def exclude_linked_dirs(clone: Path) -> None:
         exclude.write_text(text + sep + "\n".join(missing) + "\n", encoding="utf-8")
 
 
+# §23.53 A JS install cut off half-way (timeout kill, Ctrl-C, run restarted) leaves
+# ``node_modules`` with empty package.json files and missing files; from then on every
+# ``npm install`` fails ("Invalid Version:") and no agent can repair it (no shell, no rm).
+_JS_INSTALLERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_FOLDER_FLAGS = frozenset({"--prefix", "--dir", "--cwd"})
+_CORRUPT_SIGNS = (
+    "Invalid Version", "Unexpected end of JSON", "EJSONPARSE", "ENOTEMPTY", "EEXIST",
+    "Cannot find module", "ENOENT", "ERR_PNPM_", "Tarball", "integrity checksum failed",
+)
+
+
+def js_install_folder(command: str, cwd: Path) -> Path | None:
+    """The folder whose ``node_modules`` a JS install command fills; None for other commands."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if not argv or Path(argv[0]).name not in _JS_INSTALLERS:
+        return None
+    for flag, value in zip(argv, argv[1:]):
+        if flag in _FOLDER_FLAGS:
+            return Path(cwd) / value
+    return Path(cwd)
+
+
+def broken_node_modules(folder: Path) -> str | None:
+    """Name of an installed package whose package.json is empty or not JSON, else None."""
+    modules = Path(folder) / "node_modules"
+    if not modules.is_dir():
+        return None
+    for manifest in [*modules.glob("*/package.json"), *modules.glob("@*/*/package.json")]:
+        try:
+            json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return manifest.parent.relative_to(modules).as_posix()
+    return None
+
+
+def reset_node_modules(folder: Path) -> bool:
+    """Remove ``folder/node_modules`` (a link is only unlinked: the clone keeps its copy)."""
+    modules = Path(folder) / "node_modules"
+    if modules.is_symlink():
+        modules.unlink()
+        return True
+    if not modules.is_dir():
+        return False
+    shutil.rmtree(modules, ignore_errors=True)
+    return not modules.exists()
+
+
+def run_install(
+    command: str, cwd: Path, env: Mapping[str, str], timeout: float, max_lines: int = 200,
+) -> CommandResult:
+    """``execute`` for an install command, healing a broken ``node_modules`` (§23.53):
+    cleared before the install when a package manifest is broken, and cleared and
+    retried once when the install fails with a sign of a half-written tree."""
+    folder = js_install_folder(command, cwd)
+    if folder is not None and broken_node_modules(folder):
+        reset_node_modules(folder)
+    result = execute(command, Path(cwd), env, timeout, max_lines)
+    if (folder is None or result.ok or result.timed_out
+            or not any(sign in result.output for sign in _CORRUPT_SIGNS)):
+        return result
+    if not reset_node_modules(folder):
+        return result
+    return execute(command, Path(cwd), env, timeout, max_lines)
+
+
 def install_dependencies(
     clone: Path, commands: list[str], env: Mapping[str, str], timeout: float, max_lines: int = 200,
     *, exclude: bool = True,
@@ -76,7 +147,7 @@ def install_dependencies(
         exclude_linked_dirs(clone)
     result = InstallResult()
     for command in commands:
-        outcome = execute(command, Path(clone), env, timeout, max_lines)
+        outcome = run_install(command, Path(clone), env, timeout, max_lines)
         result.results.append(outcome)
         if not outcome.ok:
             break

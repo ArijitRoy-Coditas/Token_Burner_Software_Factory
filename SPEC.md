@@ -1780,3 +1780,9 @@ An AI reviewer always finds something, so only must-fix problems may block a mer
 - `ReviewIssue.priority`: `P0` (must fix: crash, wrong result against the task/spec/criteria, real security hole) maps to severity `blocking`; `P1` (should fix) and `P2` (note) map to `minor`. When a priority is given it decides the severity; `severity` now defaults to `minor`, so an issue with only a priority is valid. Issues with only a severity (older reviews) keep it.
 - The prompt asks for a priority on every issue and says "when unsure between P0 and P1, choose P1".
 - `feedback_for_builder` lists P1 issues (at most 3) under "Also fix these if it is quick (P1, they do not block the merge)". Unverified issues (P2) never reach the builder; issues demoted for being on files outside the task or over the 5-blocking cap become P1.
+
+### 23.53 Heal a half-written node_modules (live run 20261212-123251, 12 Dec)
+Killing a run (or a command timeout) during `npm install` left `node_modules/@jest/expect/package.json` empty and package files missing. On resume every `npm install` failed with `Invalid Version:` and tests failed with `Module ts-jest … was not found`. The builder has no shell, so it spent its run reading npm logs and rewriting files inside `node_modules`.
+- `install.run_install` replaces `execute` for every install command (`install_dependencies`, the builder's `run install`, `request_dependency`). For a JS installer (npm/pnpm/yarn/bun, folder from `--prefix/--dir/--cwd`): when an installed package's `package.json` is empty or not JSON, `node_modules` is cleared before the install; when the install fails (not a timeout) with a corruption sign (`Invalid Version`, `ENOTEMPTY`, `EJSONPARSE`, `Cannot find module` …), it is cleared and the command runs once more.
+- A symlinked `node_modules` (linked from the clone) is only unlinked, never deleted through the link.
+- Tests: tests/test_install_heal.py.

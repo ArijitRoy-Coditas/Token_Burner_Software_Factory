@@ -72,6 +72,8 @@ def no_execute(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return SimpleNamespace(ok=True, output="")
 
     monkeypatch.setattr(dependencies, "execute", fake_execute)
+    import factory.install
+    monkeypatch.setattr(factory.install, "execute", fake_execute)  # installs go through run_install (§23.53)
     return ran
 
 

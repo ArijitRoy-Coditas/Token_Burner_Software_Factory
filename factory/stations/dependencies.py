@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from factory.install import run_install
 from factory.sandbox.commands import execute, tail
 
 if TYPE_CHECKING:
@@ -141,7 +142,7 @@ def install_requested(
         _copy_before_add(worktree, share_dir)
     except OSError as exc:
         return (f"request_dependency: could not prepare the worktree for {name!r}: {exc}", False)
-    result = execute(command, worktree, env, ctx.config.limits.command_timeout_seconds,
+    result = run_install(command, worktree, env, ctx.config.limits.command_timeout_seconds,
                      ctx.config.limits.tool_output_max_lines)
     if result.ok:
         return (f"installed {name}{'@' + version if version else ''}; you can import it now.", True)
