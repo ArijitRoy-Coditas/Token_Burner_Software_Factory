@@ -1,5 +1,5 @@
 """First real run fixes (SPEC §23.9): provider rejections are not outages, rejected
-tool calls are retried once, schemas carry no server-enforced limits, repeated tool
+tool calls are retried (with the real tool names after a made-up one), schemas carry no server-enforced limits, repeated tool
 calls are cut short, and an empty repo skips the Mapper model."""
 
 import json
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from factory.engines.native import MAX_REPEATS, REPEAT_MESSAGE, _signature
+from factory.engines.native import MAX_REJECTED_IN_A_ROW, MAX_REPEATS, REPEAT_MESSAGE, _signature
 from factory.events import EventWriter, read_events
 from factory.llm.client import LLMClient, ModelCallFailed, ToolCall, ToolCallRejected
 from factory.models import ROLE_OUTPUT_MODELS, Commands, check_repo_map_headings
@@ -63,15 +63,35 @@ def test_rejected_tool_call_is_retried_once_with_the_providers_message(tmp_path:
     assert len(notes) == 1 and "maximum: got 5, want 3" in notes[0]["content"]
 
 
-def test_rejected_twice_in_a_row_ends_the_job(tmp_path: Path) -> None:
+def test_rejected_three_times_in_a_row_ends_the_job(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     client = make_client(tmp_path, tmp_path / "fx")
-    _raise_first(client, ToolCallRejected("m", GROQ_DETAIL), ToolCallRejected("m", GROQ_DETAIL))
+    _raise_first(client, *[ToolCallRejected("m", GROQ_DETAIL) for _ in range(MAX_REJECTED_IN_A_ROW)])
     result = engine_for(client).run(builder_job(repo))
-    assert result.status == "error" and result.steps == 2
-    assert "rejected the model's tool call twice" in (result.error or "")
+    assert result.status == "error" and result.steps == MAX_REJECTED_IN_A_ROW
+    assert f"rejected the model's tool call {MAX_REJECTED_IN_A_ROW} times in a row" in (result.error or "")
     assert "got 5, want 3" in (result.error or "")
+
+
+def test_made_up_tool_name_gets_the_real_tool_names(tmp_path: Path) -> None:
+    """gpt-oss on Groq leaks channel names as tools ('commentary', 'json')."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fixtures = tmp_path / "fx"
+    write_fixture(fixtures, "builder", 1, {"tool_calls": [tool("finish", status="done", summary="ok")]})
+    client = make_client(tmp_path, fixtures)
+    detail = ("Tool call validation failed: tool call validation failed: "
+              "attempted to call tool '{}' which was not in request.tools")
+    _raise_first(client, ToolCallRejected("m", detail.format("commentary")),
+                 ToolCallRejected("m", detail.format("json")))
+    result = engine_for(client).run(builder_job(repo))
+    assert result.status == "done" and result.steps == 3
+    notes = [m["content"] for m in _transcript(tmp_path)
+             if m.get("role") == "user" and "rejected" in (m.get("content") or "")]
+    assert len(notes) == 2
+    assert "no tool named 'commentary'" in notes[0] and "no tool named 'json'" in notes[1]
+    assert "read_file" in notes[1] and "finish" in notes[1]
 
 
 def test_other_rejected_request_ends_the_job_without_escalating(tmp_path: Path) -> None:
@@ -211,7 +231,7 @@ def test_identical_result_is_flagged(tmp_path: Path) -> None:
     write_fixture(fixtures, "builder", 3, {"tool_calls": [tool("finish", status="done", summary="ok")]})
     result = engine_for(make_client(tmp_path, fixtures)).run(builder_job(repo))
     assert result.status == "done"
-    assert _tool_results(tmp_path)[:2] == ["(empty)", REPEAT_MESSAGE]
+    assert _tool_results(tmp_path)[:2] == ["(empty: no files here yet)", REPEAT_MESSAGE]
 
 
 def test_same_result_of_two_different_edits_is_not_flagged(tmp_path: Path) -> None:

@@ -112,7 +112,51 @@
   `bind_socket` (SO_REUSEADDR) is used by `port_free` and is the socket uvicorn serves on. Tests:
   tests/test_dashboard_port.py (4). 788 → 792 passed.
 
-- Dashboard UI rewritten in React (user request, not a BUILD_PLAN milestone) — NOT yet committed
+- gpt-oss made-up tool names + copy events (SPEC §23.12) — branch `fix/gptoss-commentary-and-copy-events`, NOT yet committed
+  - Run 20261211-125716 failed in the Analyst: Groq rejected calls to 'commentary'/'json' (not real tools) twice in a row.
+    The rejection note now names the real tools and says to use finish; the job ends on the 3rd rejection in a row.
+  - Dashboard Events card: "Copy shown" / "Copy all" (full detail, clipboard fallback). Checked in the browser pane.
+  - Tests: test_provider_errors.py (+1, 1 updated), test_dashboard.py (+1). 792 → 794 passed.
+
+- Analyst never finished on gpt-oss (SPEC §23.13) — same branch, NOT yet committed
+  - Run 20261211-140029 failed after 7 rejections: Groq checked finish's `required` fields itself, then "Parsing failed".
+  - finish schema sent without `required` (our pydantic check names missing fields); missing AC ids filled by code;
+    Groq `failed_generation` is checked by our code as a finish call; `output_parse_failed` is a rejected tool call.
+  - Tests: tests/test_finish_salvage.py (18), test_llm_client.py (+1 assert). 794 → 812 passed.
+
+- Resume from the dashboard + run lock + CLI keys (SPEC §23.14) — same branch, NOT yet committed
+  - Resume button on the live view (stopped/killed runs; not done/failed); POST /api/resume; /api/state has `live`.
+  - runs/<id>/run.lock (flock): never two processes on one run; resume of a live run is refused.
+  - `factory run` etc. read ~/.config/factory/secrets.env themselves (no `source` needed).
+  - Checked live: interrupted run 20261211-140908 and resumed it with the button; CLI resume then refused (live).
+  - Tests: tests/test_run_lock.py (12), page-script syntax check (2). 812 → 826 passed.
+
+- Builder unstuck + Agent activity view (SPEC §23.15) — same branch, NOT yet committed
+  - T1 never finished: `.git` listed, `run` offered with no commands set, gpt-oss `repo_browser.*` names denied.
+  - No `run` tool/prompt step without runnable commands; `.git` hidden; `repo_browser.*`/`functions.*` mapped.
+  - Transcripts carry ts, model and the model's reasoning; dashboard "Agent activity" shows the live agent.
+  - Run 20261211-140908 interrupted again (T1 at 3 of 5 builder runs) so it stays resumable with the fixes.
+  - Tests: tests/test_agent_activity.py (25). 826 → 851 passed.
+  - For the human: factory.yaml uses gptoss for every role (no `roles:`, no fallbacks); nv-kimi and gptoss20 answer.
+
+- Never lose uncommitted work; hand code back (SPEC §23.16, §12, §13) — same branch, NOT yet committed
+  - Checkpoint commit on the task branch after every write_file/edit_file/request_dependency and each builder run.
+  - Resume continues the task branch (leftover files committed first) instead of deleting it; failed tasks keep
+    their branch; retries are told which files are already saved; builder prompt feedback header reworded.
+  - LocalVCS.push fetches factory/<run_id> into the source repo after each merge and at the end; summary names it.
+  - Tests: tests/test_checkpoints.py (15). 851 → 866 passed.
+
+- Empty project: test command and dependencies (SPEC §23.17, §6.2, §11.3) — same branch
+  - commands.json `new_project`; before each gate: re-detect commands in the worktree, install (plain specs only),
+    gate with them; before each later task: refresh commands.json + install + baseline at the run-branch HEAD.
+  - Integrity: new projects may declare plain dependencies; option lines in requirements flagged in every run.
+  - Builder prompt: new project declares deps in requirements.txt (with pytest) / package.json.
+  - Checked for real: empty repo → pytest installed, gate ran 1/1, broken code failed the gate.
+  - Run 20261211-140908 commands.json marked new_project (backup .bak).
+  - Tests: tests/test_new_project.py (17). 866 → 883 passed.
+  - NEXT: M5 (Tester, final gate, UI checks, fixer) in a new session.
+
+- Dashboard UI rewritten in React (user request, not a BUILD_PLAN milestone) — branch feature/react-dashboard, merged into main
   - frontend/ (React 19 + TypeScript + Vite, hand-written CSS, light/dark from the OS): Live view, New run, Models,
     Run report; same endpoints, URLs and polling as before. Sidebar always shown ≥ 1024 px, drawer below.
   - Build output factory/dashboard/static/ is gitignored: `npm --prefix frontend ci && npm --prefix frontend run build`.
@@ -121,8 +165,12 @@
   - SPEC §3, §15 (Layout), §23.9; CLAUDE.md commands. Test: test_dashboard.py page test rewritten. 723 tests; on this
     Windows machine 695 pass and 28 fail, the same 28 that fail on a clean HEAD checkout (symlinks, POSIX file modes,
     no ripgrep: the suite targets POSIX).
+  - Merge with main (SPEC §23.18): main's plain-HTML additions ported to React — Resume button + live state,
+    Agent activity (views/AgentActivity.tsx), Copy shown / Copy all events, clipboard fallback; New run checks the
+    repo path as you type again (lost in the rewrite). SPEC section renumbered 23.12 → 23.18.
+  - Old-page tests now read frontend/src; `test_ui_type_checks` runs tsc. 884 passed on Linux.
 
-- Small context windows + New run form (SPEC §8.2, §9.1, §23.13) — NOT yet committed
+- Small context windows + New run form (SPEC §8.2, §9.1, §23.19) — NOT yet committed
   - engines/native.py: prompt budget = 70% of min(context, tokens_per_minute) over the fallback chain; old
     write_file/edit_file payloads trimmed with tool results; tool result cap = a quarter of the budget (≤ 16000 chars);
     trimmed results keep their args summary. llm/client.py: max_tokens capped by context too; `prompt_window`,
@@ -132,13 +180,13 @@
   - Tests: 4 new (engine 2, client 2), stale path-check dashboard test updated. Windows: 29 fail, all also failing on a
     clean HEAD (symlinks, POSIX modes, no ripgrep).
 
-- Model agnostic tool calling (SPEC §8.2, §23.14) — NOT yet committed
+- Model agnostic tool calling (SPEC §8.2, §23.20) — NOT yet committed
   - llm/tool_text.py: json tool mode (tools in the prompt, call parsed from text, history rewritten per request),
     `<think>` stripping. llm/client.py: per-model mode, auto-switch to json when a server rejects `tools`, native
     replies with the call in `content` accepted; engine nudges with the parse error. Doctor no longer fails json models.
   - Tests: tests/test_tool_text.py (14); obsolete "json not built" tests in test_llm_client/test_doctor replaced.
 
-- Buildathon brief alignment (SPEC §5.3, §14, §23.15; REQUIREMENTS FR-22, AC-12.5, AC-15.3) — NOT yet committed
+- Buildathon brief alignment (SPEC §5.3, §14, §23.21; REQUIREMENTS FR-22, AC-12.5, AC-15.3) — NOT yet committed
   - The final brief added: a change request midway, progress posted to a central URL, every human input reported.
   - factory/changes.py + `factory change <run_id> FILE`; orchestrator absorbs the next CR before its next step
     (ticket amended, spec/plan archived to change_requests/before-CR-<n>/, unmerged tasks dropped, back to analysing;
@@ -148,7 +196,7 @@
   - Tests: test_change_request.py (4), test_status.py (+3), test_plan_validation.py (+1). Windows: same failure set
     as HEAD (28 + test_status CLI run, all pre-existing).
 
-- Windows end-to-end run + fixes (SPEC §23.16) — NOT yet committed
+- Windows end-to-end run + fixes (SPEC §23.22) — NOT yet committed
   - Ran a 2-task practice ticket (textkit: reverse_words, is_palindrome) end to end on Windows with Claude answering
     as the model through a local OpenAI-compatible relay (json tool mode): mapper → analyst → planner → builder ×2 →
     gate → merge, run `done`, 9/9 tests, one commit per task.
@@ -344,8 +392,7 @@ attack-case test is present and green. Fixed two safety holes in `gates/integrit
 
 ## Environment
 - Ubuntu laptop. IPv4 preferred via /etc/gai.conf (IPv6 TLS was being reset).
-- Keys in ~/.config/factory/secrets.env (FACTORY_GROQ_KEY). Load per terminal:
-  set -a; source ~/.config/factory/secrets.env; set +a
+- Keys in ~/.config/factory/secrets.env (FACTORY_GROQ_KEY). The CLI and dashboard read it themselves (§23.14).
 - factory.yaml is local and gitignored: one Groq provider, model gptoss = openai/gpt-oss-120b, no roles block.
 - Groq free limits for gpt-oss-120b: 30 req/min, 1K req/day, 8K tokens/min, 200K tokens/day.
 - Use `uv sync --extra dev`; run tests with `uv run pytest -q`.

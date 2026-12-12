@@ -64,16 +64,18 @@ def write_summary(
     *,
     minutes: float,
     pr_url: str | None = None,
+    code_location: str | None = None,
     open_issues: Sequence[str] = (),
 ) -> None:
     """Write ``summary.md`` (§6.13)."""
     if isinstance(criteria, Acceptance):
         criteria = criteria.criteria
-    text = _render(store, state, criteria, minutes=minutes, pr_url=pr_url, open_issues=open_issues)
+    text = _render(store, state, criteria, minutes=minutes, pr_url=pr_url, open_issues=open_issues,
+                   code_location=code_location)
     Path(store.summary_md).write_text(text, encoding="utf-8")
 
 
-def _render(store, state, criteria, *, minutes, pr_url, open_issues) -> str:
+def _render(store, state, criteria, *, minutes, pr_url, open_issues, code_location=None) -> str:
     merged = [t for t in state.tasks if t.status == "merged"]
     failed = [t for t in state.tasks if t.status == "failed"]
     skipped = [t for t in state.tasks if t.status == "skipped"]
@@ -103,6 +105,8 @@ def _render(store, state, criteria, *, minutes, pr_url, open_issues) -> str:
     lines.append(f"- commits on the run branch: {state.commits}")
     lines.append(f"- one commit per completed task: {', '.join(t.id for t in merged) or 'none'}")
     lines.append(f"- PR: {pr_url or PR_PLACEHOLDER}")
+    if code_location:
+        lines.append(f"- code: {code_location}")
     lines.append("")
 
     lines += ["## Tokens, cost, minutes (per role)"]

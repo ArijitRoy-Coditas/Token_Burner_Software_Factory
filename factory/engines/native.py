@@ -5,11 +5,17 @@ One job = one conversation. Each step calls the model with the role's tools
 the model calls ``finish`` with arguments that validate against the role's output
 model. Up to 2 finish repairs are allowed; a ``ContextTooLargeForProvider`` is
 caught and the context trimmed before retrying; a step with no tool call gets a
-reminder. The whole conversation is written to a redacted JSONL transcript.
+reminder. The whole conversation is written to a redacted JSONL transcript
+(assistant records also carry ``model`` and the model's ``reasoning``, for the
+dashboard's Agent activity view; neither is sent back to the model).
 
 Provider rejections (§9.2): a ``ToolCallRejected`` (the provider refused the
-model's tool call) costs a step and is retried once with the provider's message
-as a user turn; twice in a row ends the job. Any other ``ModelCallFailed`` ends
+model's tool call) costs a step and is retried with the provider's message as a
+user turn (a made-up tool name gets the list of real tool names instead); the
+MAX_REJECTED_IN_A_ROW-th rejection in a row ends the job. When the provider sends
+the rejected output (Groq's ``failed_generation``) and it holds finish arguments
+(a rejected finish, or a made-up name such as 'json'), it is handled as a finish
+call instead: our own validation accepts it or tells the model what is wrong. Any other ``ModelCallFailed`` ends
 the job with that error. ``ModelUnavailable`` (an outage) propagates to the
 orchestrator, which escalates (§16 a).
 
@@ -20,11 +26,13 @@ in a job ends it.
 """
 
 import posixpath
+import re
 
 import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +57,7 @@ from factory.llm.client import (
 from factory.llm.pricing import CHARS_PER_TOKEN, estimate_prompt_tokens
 from factory.runstore import atomic_write_json
 from factory.tools.context import ToolContext
-from factory.tools.registry import Registry, tool_schemas
+from factory.tools.registry import Registry, resolve_alias, tool_schemas
 
 MAX_REPAIRS = 2  # finish-argument repairs before giving up (§8.2)
 MAX_DENIALS = 5  # denied tool calls in one job before the job errors (§8.4)
@@ -67,6 +75,17 @@ WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 REJECTED_TOOL_CALL = ("The provider rejected your last tool call before it ran:\n{detail}\n"
                       "Your only tools are: {tools}. Call one of them with arguments that match its "
                       "schema exactly; to return your answer, call finish.")
+UNKNOWN_TOOL_CALL = ("The provider rejected your last tool call before it ran: there is no tool named {name!r}.\n"
+                     "Call one of these tools by its exact name: {names}.\n"
+                     "When you have your result, call finish with the result as its arguments; "
+                     "do not write it as text or as a tool named 'json' or 'commentary'.")
+UNPARSED_REPLY = ("The provider could not read your last reply as a tool call.\n"
+                  "Reply with exactly one tool call: a tool name from this list and JSON arguments: {names}.\n"
+                  "To return your result, call finish with it as the arguments.")
+MAX_REJECTED_IN_A_ROW = 3  # the 3rd rejected tool call in a row ends the job
+_UNKNOWN_TOOL_RE = re.compile(r"attempted to call tool '([^']+)' which was not in request\.tools")
+_UNPARSED_RE = re.compile(r"could not be parsed|output_parse_failed", re.I)
+_SCHEMA_TOOL_RE = re.compile(r"parameters for tool (\S+) did not match schema")
 
 ContextFactory = Callable[[AgentJob], ToolContext]
 
@@ -97,6 +116,7 @@ class _Transcript:
     def write(self, record: dict[str, Any]) -> None:
         if self.path is None:
             return
+        record = {**record, "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         line = json.dumps(secrets.redact_obj(record), ensure_ascii=False)
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -150,12 +170,22 @@ class NativeEngine:
                 raise
             except ToolCallRejected as exc:
                 steps += 1  # a rejected tool call is a normal step
+                salvaged = _salvaged_finish(exc, schemas, job.output_model, steps)
+                if salvaged is not None:  # check the rejected finish ourselves (§23.13)
+                    state.rejected_in_a_row = 0
+                    message = _call_message(salvaged)
+                    state.messages.append(message)
+                    transcript.write(message)
+                    result = self._handle_calls(job, ctx, state, [salvaged], transcript, steps, start)
+                    if result is not None:
+                        return result
+                    continue
                 state.rejected_in_a_row += 1
-                if state.rejected_in_a_row > 1:
+                if state.rejected_in_a_row >= MAX_REJECTED_IN_A_ROW:
                     return self._result(job, "error", None, steps, state, start,
-                                        f"the provider rejected the model's tool call twice in a row: {exc.detail}")
-                note: Message = {"role": "user", "content": REJECTED_TOOL_CALL.format(
-                    detail=exc.detail, tools=", ".join(s["function"]["name"] for s in schemas))}
+                                        f"the provider rejected the model's tool call {state.rejected_in_a_row} "
+                                        f"times in a row: {exc.detail}")
+                note: Message = {"role": "user", "content": _rejection_note(exc.detail, schemas)}
                 state.messages.append(note)
                 transcript.write(note)
                 continue
@@ -165,7 +195,7 @@ class NativeEngine:
             steps += 1
             self._account(state, resp)
             state.messages.append(resp.message)
-            transcript.write(resp.message)
+            transcript.write(_with_extras(resp))
 
             if resp.tool_calls:
                 result = self._handle_calls(job, ctx, state, resp.tool_calls, transcript, steps, start,
@@ -314,6 +344,83 @@ class NativeEngine:
 
 FINISH_NAME = "finish"
 _PATH_KEYS = frozenset({"path", "glob"})
+
+
+def _salvaged_finish(
+    exc: ToolCallRejected, schemas: list[dict[str, Any]], output_model: type[BaseModel] | None, step: int
+) -> ToolCall | None:
+    """A call rebuilt from the provider's ``failed_generation``, or None: a made-up
+    name that maps onto one of the job's tools (``repo_browser.print_tree`` →
+    ``list_files``, run by the registry under its own name), or a finish call
+    for a rejected ``finish`` or made-up name whose arguments name at least one
+    field of the role's output model."""
+    if not exc.failed_generation:
+        return None
+    tools = {s.get("function", {}).get("name") for s in schemas} - {FINISH_NAME}
+    named = _SCHEMA_TOOL_RE.search(exc.detail) or _UNKNOWN_TOOL_RE.search(exc.detail)
+    if named is not None and named.group(1) in tools:
+        return None  # a real tool called badly: the provider's message is the right answer
+    obj = _json_in(exc.failed_generation)
+    if isinstance(obj, list) and len(obj) == 1:
+        obj = obj[0]
+    name = named.group(1) if named is not None else None
+    if isinstance(obj, dict) and isinstance(obj.get("name"), str) and ("arguments" in obj or "parameters" in obj):
+        name = obj["name"]
+        if name in tools:
+            return None
+        args = obj.get("arguments", obj.get("parameters"))
+        args = _json_in(args) if isinstance(args, str) else args
+    else:
+        args = obj
+    if not isinstance(args, dict):
+        return None
+    alias = resolve_alias(name, args) if name and name != FINISH_NAME else None
+    if alias is not None and alias[0] in tools:
+        return ToolCall(id=f"salvaged-{step}", name=name, arguments=json.dumps(args, ensure_ascii=False))
+    if output_model is None or not set(args) & set(output_model.model_fields):
+        return None
+    return ToolCall(id=f"salvaged-{step}", name=FINISH_NAME, arguments=json.dumps(args, ensure_ascii=False))
+
+
+def _json_in(text: str) -> Any:
+    """The JSON value in ``text``, or the outermost {...} inside it; None if neither parses."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+
+
+def _with_extras(resp: ChatResponse) -> dict[str, Any]:
+    """The transcript record of a reply: the message plus, for people only, the
+    model that answered and its reasoning (never sent back to the model)."""
+    record: dict[str, Any] = {**resp.message, "model": resp.model}
+    if resp.reasoning:
+        record["reasoning"] = resp.reasoning
+    return record
+
+
+def _call_message(call: ToolCall) -> Message:
+    return {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}]}
+
+
+def _rejection_note(detail: str, schemas: list[dict[str, Any]]) -> str:
+    """The user turn after a rejected tool call. A made-up tool name (gpt-oss leaks
+    its channel names, e.g. 'commentary' or 'json') gets the exact tool names."""
+    names = ", ".join(n for n in (s.get("function", {}).get("name") for s in schemas) if n)
+    if _UNPARSED_RE.search(detail):
+        return UNPARSED_REPLY.format(names=names)
+    unknown = _UNKNOWN_TOOL_RE.search(detail)
+    if unknown is None:
+        return REJECTED_TOOL_CALL.format(detail=detail, tools=names)
+    return UNKNOWN_TOOL_CALL.format(name=unknown.group(1), names=names)
 
 
 def _signature(call: ToolCall) -> str | None:

@@ -182,6 +182,9 @@ class Commands(Contract):
     runner: Runner
     standards: list[Annotated[str, Field(pattern=STANDARD_ENTRY_PATTERN)]] = []
     ui_auth: UiAuth | None = None
+    # The run started from an empty project (§23.17): commands are re-detected as
+    # the Builder adds files, and the Builder declares dependencies in manifests.
+    new_project: bool = False
 
 
 # --- §6.3 spec.md and acceptance.json -------------------------------------
@@ -702,6 +705,7 @@ class Baseline(Contract):
     test_parsed: bool = False  # per-test ids were available (not the generic runner)
     test_failure_count: int | None = None
     test_exit_code: int | None = None
+    head: str | None = None  # run-branch commit it was recorded at (new-project runs re-record, §23.17)
 
 
 class HiddenTestResult(Contract):
@@ -920,6 +924,26 @@ class AnalystOutput(Contract):
     acceptance: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
     assumptions: list[str] = []
     blocking_question: Question | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing_ids(cls, data: Any) -> Any:
+        """Criteria without an ``id`` get the next free ``AC-<n>`` in list order:
+        weak models drop ids, and inventing them is not the model's job (§23.13)."""
+        if not isinstance(data, dict) or not isinstance(data.get("acceptance"), list):
+            return data
+        items = data["acceptance"]
+        used = {i.get("id") for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)}
+        n, filled = 0, []
+        for item in items:
+            if isinstance(item, dict) and not item.get("id"):
+                n += 1
+                while f"AC-{n}" in used:
+                    n += 1
+                item = {**item, "id": f"AC-{n}"}
+                used.add(item["id"])
+            filled.append(item)
+        return {**data, "acceptance": filled}
 
     @field_validator("spec_md")
     @classmethod

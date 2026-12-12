@@ -3,15 +3,21 @@
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from factory.models import RUN_ID_PATTERN, RunState
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -218,6 +224,7 @@ class RunStore:
     report_json = _run_file("report.json")
     stop_file = _run_file("STOP")
     change_requests_dir = _run_file("change_requests")
+    lock_file = _run_file("run.lock")
     hidden_tests_dir = _run_file("hidden_tests")
     tasks_dir = _run_file("tasks")
     transcripts_dir = _run_file("transcripts")
@@ -264,3 +271,73 @@ class RunStore:
 
     def load_state(self) -> RunState:
         return read_model(self.state_json, RunState)
+
+
+# --- run lock -------------------------------------------------------------
+
+LOCK_WAIT_SECONDS = 1.0  # rides out a dashboard's liveness probe (it holds the lock for microseconds)
+
+
+# Windows locks are mandatory: lock one byte far past the pid so the file stays readable.
+_WIN_LOCK_OFFSET = 1 << 30
+
+
+def _try_lock(handle: IO[str]) -> bool:
+    """Exclusive, non-blocking lock on ``handle``; False if another handle holds it.
+    Released by ``_unlock``, by closing the handle, or when the process exits."""
+    if os.name == "nt":
+        os.lseek(handle.fileno(), _WIN_LOCK_OFFSET, os.SEEK_SET)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _unlock(handle: IO[str]) -> None:
+    if os.name == "nt":
+        os.lseek(handle.fileno(), _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class RunBusy(Exception):
+    """Another process is working on this run (it holds ``run.lock``)."""
+
+
+def lock_run(store: RunStore, wait: float = LOCK_WAIT_SECONDS) -> IO[str]:
+    """Take the run's exclusive lock (``flock``, or ``msvcrt.locking`` on Windows, on ``run.lock``) and return the open
+    file: keep it open while working on the run, close it to release. The OS
+    releases it when the process exits, so a killed run is never left locked.
+    Raises ``RunBusy`` if another process still holds it after ``wait`` seconds."""
+    handle = open(store.lock_file, "a+", encoding="utf-8")
+    deadline = time.monotonic() + wait
+    while not _try_lock(handle):
+        if time.monotonic() >= deadline:
+            handle.close()
+            raise RunBusy(f"run {store.run_id} is already running in another process")
+        time.sleep(0.05)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    return handle
+
+
+def run_is_live(store: RunStore) -> bool:
+    """True while a process holds the run's lock (a ``factory run`` is working on it)."""
+    try:
+        handle = open(store.lock_file, encoding="utf-8")  # read-only probe: never creates or writes
+    except FileNotFoundError:
+        return False
+    with handle:
+        if not _try_lock(handle):
+            return True
+        _unlock(handle)
+    return False

@@ -1,6 +1,8 @@
 """Control screen (SPEC §15, AC-16.1–16.6): endpoints, loopback-only rules, New run."""
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,13 @@ from tests.report_helpers import at, finished_run
 
 PORT = 8765
 BASE = f"http://127.0.0.1:{PORT}"
+FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
+
+
+def ui_source(*names: str) -> str:
+    """The React dashboard's source under frontend/src (the page is built from it, §23.18)."""
+    paths = [FRONTEND / "src" / n for n in names] or sorted((FRONTEND / "src").rglob("*.ts*"))
+    return "\n".join(p.read_text(encoding="utf-8") for p in paths)
 CONFIG = """team: agent-grid
 home: {home}
 providers:
@@ -405,7 +414,25 @@ def test_repo_check_never_runs_the_repos_fsmonitor(setup, tmp_path: Path) -> Non
 
 
 def test_new_run_page_checks_the_path_as_you_type() -> None:
-    # the page is a React shell; the debounced check lives in the New run view's source
-    view = (Path(__file__).resolve().parents[1] / "frontend/src/views/NewRunView.tsx").read_text(encoding="utf-8")
-    assert "/api/repo-check" in view and "}, 400);" in view
-    assert "disabled=" not in view  # problems are shown as messages; the Start button stays enabled
+    src = ui_source("views/NewRunView.tsx")
+    assert "/api/repo-check?" in src and "}, 400);" in src
+    assert 'new Set(["missing", "empty"])' in src  # offers "Create new project here"
+    assert "disabled=" not in src  # problems are shown as messages; the Start button stays enabled
+
+
+def test_events_can_be_copied_shown_or_all() -> None:
+    src = ui_source("views/LiveView.tsx")
+    assert ">Copy shown<" in src and ">Copy all<" in src
+    assert "eventLine(e, true)" in src and "allEvents(run)" in src
+    ui = ui_source("ui.tsx")  # Clipboard API, and a fallback where the browser denies it
+    assert "navigator.clipboard.writeText" in ui and 'execCommand("copy")' in ui
+
+
+@pytest.mark.skipif(shutil.which("node") is None or not (FRONTEND / "node_modules" / ".bin" / "tsc").exists(),
+                    reason="node or frontend/node_modules missing (npm --prefix frontend ci)")
+def test_ui_type_checks() -> None:
+    """The dashboard UI compiles (tsc --noEmit, as `npm run build` does first)."""
+    tsc = FRONTEND / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")  # .bin/tsc is a sh script
+    result = subprocess.run([str(tsc), "--noEmit", "-p", str(FRONTEND)],
+                            capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr

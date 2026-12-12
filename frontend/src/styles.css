@@ -238,3 +238,22 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
   .model-row, .field-row { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* --- agent activity (SPEC §23.15) and live state ------------------------- */
+.live-dot::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+                    background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); animation: pulse 2s infinite; vertical-align: middle; }
+.card-actions { flex-wrap: wrap; justify-content: flex-end; }
+.tx-select { max-width: min(360px, 100%); padding: 4px 8px; font-size: 12.5px; }
+.tx-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 0 0 10px; }
+.tx-bar .check { color: var(--muted); white-space: nowrap; }
+.tx { max-height: 560px; overflow: auto; display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line);
+      border-radius: 10px; background: var(--surface-2); padding: 10px 12px; }
+.tx-rec { border-left: 3px solid var(--line); padding: 4px 10px; font-size: 13px; overflow-wrap: anywhere; }
+.tx-rec pre { margin: 4px 0 0; max-height: 320px; overflow: auto; white-space: pre-wrap; font: 12px/1.5 var(--mono); }
+.tx-rec summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.tx-who { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
+.tx-assistant { border-left-color: var(--accent); } .tx-tool { border-left-color: var(--ok); }
+.tx-user { border-left-color: var(--warn); } .tx-denied { border-left-color: var(--bad); }
+.tx-think pre { color: var(--muted); font-style: italic; }
+.tx-call { display: inline-block; font: 12px/1.4 var(--mono); background: var(--accent-soft); color: var(--accent); border-radius: 6px;
+           padding: 2px 8px; margin-top: 6px; }

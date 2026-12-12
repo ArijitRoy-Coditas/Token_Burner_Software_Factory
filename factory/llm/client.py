@@ -35,7 +35,9 @@ on an outage, ``ModelUnavailable`` (the orchestrator escalates); when any ended
 otherwise (an empty reply cut off by length), ``ModelCallFailed``.
 
 A separate reasoning field in the reply (``reasoning``, ``reasoning_content``,
-``thinking``) is ignored: it is never content, never sent back in the history.
+``thinking``) is never content and never sent back in the history; it is kept
+on ``ChatResponse.reasoning`` (capped) so the agent loop can write it to the
+transcript for people to read (§23.15).
 ``<think>…</think>`` blocks inside ``content`` are removed too.
 
 Model agnostic tool calling (§8.2): a model's ``tool_mode`` is ``native`` (OpenAI
@@ -110,7 +112,13 @@ _CONTEXT_RE = re.compile(
     r"context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long", re.I
 )
 
-_TOOL_CALL_RE = re.compile(r"tool[ _]call validation failed|tool_use_failed", re.I)
+MAX_FAILED_GENERATION_CHARS = 64000
+MAX_REASONING_CHARS = 20000
+REASONING_KEYS = ("reasoning", "reasoning_content", "thinking")
+_TOOL_CALL_RE = re.compile(
+    r"tool[ _]call validation failed|tool_use_failed|output_parse_failed|model generated output that could not be parsed",
+    re.I,
+)
 _NO_TOOLS_RE = re.compile(  # the server cannot take OpenAI ``tools`` for this model
     r"does not support tools|tools? (?:are|is) not supported|not support(?:ed)? (?:for )?"
     r"(?:tools|tool calling|function calling)|auto\W{0,2} tool choice requires|"
@@ -142,11 +150,14 @@ class ModelCallFailed(Exception):
 
 class ToolCallRejected(ModelCallFailed):
     """The provider rejected the model's own tool call (e.g. Groq HTTP 400
-    ``tool_use_failed``). ``detail`` is the provider's message, for the model."""
+    ``tool_use_failed``). ``detail`` is the provider's message, for the model;
+    ``failed_generation`` is the model's rejected output when the provider sends
+    it (Groq does), so the agent loop can check it itself."""
 
-    def __init__(self, model: str, detail: str):
+    def __init__(self, model: str, detail: str, failed_generation: str | None = None):
         super().__init__(model, f"provider rejected the tool call: {detail}")
         self.detail = detail
+        self.failed_generation = failed_generation
 
 
 class ContextTooLargeForProvider(Exception):
@@ -191,6 +202,7 @@ class ChatResponse:
     cost_usd: float
     duration_ms: int
     cached: bool = False
+    reasoning: str | None = None  # the model's thinking, for the transcript only
     tool_error: str | None = None  # json mode: why no tool call could be read from the reply
 
     @property
@@ -214,11 +226,11 @@ class _Failure(Exception):
     """One failed request, classified for the §9.2 table."""
 
     def __init__(self, kind: FailureKind, reason: str, retry_after: float | None = None,
-                 generation: str = ""):
+                 failed_generation: str | None = None):
         super().__init__(reason)
         self.kind = kind
         self.retry_after = retry_after
-        self.generation = generation  # the rejected tool call as the model wrote it (tool_call only)
+        self.failed_generation = failed_generation
 
 
 class _ModelFailed(Exception):
@@ -261,6 +273,7 @@ class _Reply:
     duration_ms: int
     rate_wait_ms: int = 0
     finish_reason: str | None = None
+    reasoning: str | None = None
     tool_error: str | None = None
 
     @property
@@ -398,20 +411,11 @@ def _salvaged(failure: _Failure, tools: Tools) -> _Reply | None:
     """A reply carrying the rejected call under the offered tool's name, or None."""
     if failure.kind != "tool_call":
         return None
-    found = salvage_tool_call(failure.generation, _tool_names(tools))
+    found = salvage_tool_call(failure.failed_generation or "", _tool_names(tools))
     if found is None:
         return None
     found["id"] = f"call_{uuid.uuid4().hex[:12]}"
     return _Reply(_assistant_message(None, [found]), None, 0)
-
-
-def _failed_generation(text: str) -> str:
-    try:
-        error = json.loads(text).get("error")
-    except (ValueError, AttributeError):
-        return ""
-    generation = error.get("failed_generation") if isinstance(error, dict) else None
-    return generation if isinstance(generation, str) else ""
 
 
 def _classify_status(status: int, text: str, retry_after: float | None) -> _Failure:
@@ -421,12 +425,23 @@ def _classify_status(status: int, text: str, retry_after: float | None) -> _Fail
     if status >= 500:
         return _Failure("server", f"HTTP {status} {snippet}".strip())
     if status == 400 and _TOOL_CALL_RE.search(text):
-        return _Failure("tool_call", _provider_message(text), generation=_failed_generation(text))
+        return _Failure("tool_call", _provider_message(text), failed_generation=_failed_generation(text))
     if status == 400 and _NO_TOOLS_RE.search(text):
         return _Failure("no_tools", f"HTTP 400 tools not supported: {snippet}")
     if status == 400 and _CONTEXT_RE.search(text):
         return _Failure("context", f"HTTP 400 context length: {snippet}")
     return _Failure("client", f"HTTP {status} {snippet}".strip())
+
+
+def _failed_generation(text: str, limit: int = MAX_FAILED_GENERATION_CHARS) -> str | None:
+    """Groq's ``error.failed_generation`` (the model's rejected output), capped."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    error = body.get("error", body) if isinstance(body, dict) else None
+    value = error.get("failed_generation") if isinstance(error, dict) else None
+    return value[:limit] if isinstance(value, str) and value.strip() else None
 
 
 def _provider_message(text: str, limit: int = 500) -> str:
@@ -443,11 +458,21 @@ def _provider_message(text: str, limit: int = 500) -> str:
     return " ".join(message.split())[:limit]
 
 
+def _reasoning(raw: dict[str, Any]) -> str | None:
+    """The reply's separate thinking text, if any (capped)."""
+    for key in REASONING_KEYS:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value[:MAX_REASONING_CHARS]
+    return None
+
+
 def _parse_body(
     response: httpx.Response, retry_after: float | None
 ) -> tuple[Message, dict[str, Any] | None, str | None]:
     """The assistant message, usage and finish_reason of a 2xx response. Only
-    ``content`` and ``tool_calls`` are kept: a reasoning field is dropped."""
+    ``content`` and ``tool_calls`` are in the message; a reasoning field is left
+    out (``_reply_reasoning`` reads it separately)."""
     try:
         body = response.json()
     except ValueError as exc:
@@ -459,7 +484,7 @@ def _parse_body(
         error = body.get("error")
         if isinstance(error, dict):  # some gateways send errors with HTTP 200
             code = error.get("code")
-            status = code if isinstance(code, int) else 400 if code == "tool_use_failed" else 500
+            status = code if isinstance(code, int) else 400 if code in ("tool_use_failed", "output_parse_failed") else 500
             raise _classify_status(status, json.dumps(error, ensure_ascii=False), retry_after)
         raise _Failure("server", "response has no choices")
     choice = choices[0] if isinstance(choices[0], dict) else {}
@@ -469,6 +494,15 @@ def _parse_body(
     finish_reason = choice.get("finish_reason")
     return (message, usage if isinstance(usage, dict) else None,
             finish_reason if isinstance(finish_reason, str) else None)
+
+
+def _reply_reasoning(response: httpx.Response) -> str | None:
+    try:
+        choice = (response.json().get("choices") or [{}])[0]
+    except (ValueError, AttributeError, IndexError):
+        return None
+    raw = choice.get("message") if isinstance(choice, dict) else None
+    return _reasoning(raw) if isinstance(raw, dict) else None
 
 
 # --- client -----------------------------------------------------------------
@@ -680,7 +714,7 @@ class LLMClient:
         if failure.kind == "tool_call":
             self._rejections[name] = self._rejections.get(name, 0) + 1
             if self._rejections[name] < 2 or self.tool_mode(name) == "json":
-                raise ToolCallRejected(name, str(failure)) from failure
+                raise ToolCallRejected(name, str(failure), failure.failed_generation) from failure
             self._text_tools.add(name)  # the provider keeps refusing its calls: read them as text
             self._emit_retry(call, name, "tool_calls_rejected", 0.0, {"error": str(failure), "tool_mode": "json"})
             return
@@ -773,7 +807,10 @@ class LLMClient:
         if provider.type == "fake":
             start = self._clock()
             message, usage = self._fakes[cfg.provider].reply(role, sent, tools)
-            return _read_tool_text(_Reply(message, usage, self._ms_since(start)), mode, tools)
+            reasoning = _reasoning(message)
+            for key in REASONING_KEYS:
+                message.pop(key, None)
+            return _read_tool_text(_Reply(message, usage, self._ms_since(start), reasoning=reasoning), mode, tools)
         payload: dict[str, Any] = {
             "model": cfg.id,
             "messages": sent,
@@ -820,10 +857,11 @@ class LLMClient:
                 if not response.is_success:
                     raise _classify_status(response.status_code, response.text, retry_after)
                 message, usage, finish_reason = _parse_body(response, retry_after)
+                reasoning = _reply_reasoning(response)
                 used = sum(_tokens_used(usage, prompt_tokens, message)[:2])
             finally:
                 permit.record(used)
-        return _Reply(message, usage, duration_ms, int(permit.waited * 1000), finish_reason)
+        return _Reply(message, usage, duration_ms, int(permit.waited * 1000), finish_reason, reasoning)
 
     # -- accounting, cache, events ----------------------------------------------
 
@@ -844,12 +882,12 @@ class LLMClient:
              "rate_wait_ms": reply.rate_wait_ms},
             tokens_in=tokens_in, tokens_out=tokens_out, cost_usd=cost, duration_ms=reply.duration_ms,
         )
-        response = self._response(name, cfg, reply.message, call, reply.duration_ms)
+        response = self._response(name, cfg, reply.message, call, reply.duration_ms, reasoning=reply.reasoning)
         response.tool_error = reply.tool_error
         return response
 
     def _response(self, name: str, cfg: ModelConfig, message: Message, call: _Call,
-                  duration_ms: int, cached: bool = False) -> ChatResponse:
+                  duration_ms: int, cached: bool = False, reasoning: str | None = None) -> ChatResponse:
         tool_calls = [
             ToolCall(c["id"], c["function"]["name"], c["function"]["arguments"])
             for c in message.get("tool_calls") or []
@@ -858,6 +896,7 @@ class LLMClient:
             model=name, model_id=cfg.id, content=message.get("content"), tool_calls=tool_calls,
             message=message, tokens_in=call.spent_in, tokens_out=call.spent_out,
             estimated=call.estimated, cost_usd=call.spent_cost, duration_ms=duration_ms, cached=cached,
+            reasoning=reasoning,
         )
 
     def _from_cache(self, name: str, cfg: ModelConfig, messages: list[Message], tools: Tools,

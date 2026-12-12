@@ -296,6 +296,7 @@ def test_groq_tool_validation_400_is_a_rejected_tool_call(tmp_path: Path) -> Non
             _chat(client)
     assert "maximum: got 5, want 3" in info.value.detail
     assert info.value.detail.startswith("Tool call validation failed")
+    assert info.value.failed_generation == '{"name": "list_files", "arguments": {"depth": 5}}'
     assert router.hosts() == ["main.test"] and sleeps == []  # no retry, no fallback
     [error] = _events(tmp_path, "error")
     assert error.detail["reason"] == "tool_call_rejected"

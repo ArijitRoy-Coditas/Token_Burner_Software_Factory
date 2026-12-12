@@ -29,6 +29,7 @@ export interface RunState {
   stuck_on: string | null;
   started_at: string;
   updated_at: string;
+  live: boolean; // a `factory run` process holds the run lock now (SPEC §23.14)
 }
 
 export interface FactoryEvent {
@@ -55,6 +56,31 @@ export interface Question {
   deadline: string;
 }
 
+/** One agent transcript file, `<role>-<ident>-<n>.jsonl` (SPEC §23.15). */
+export interface TranscriptInfo { name: string; role: string; ident: string; n: number; size: number; mtime: number }
+
+export interface ToolCall { id?: string; function?: { name?: string; arguments?: string } }
+
+/** One transcript record: a chat message, redacted when written. */
+export interface TranscriptRecord {
+  role: string; // system | user | assistant | tool | unreadable
+  content?: string | null;
+  ts?: string;
+  model?: string;
+  reasoning?: string;
+  tool_calls?: ToolCall[];
+}
+
+export interface TranscriptPage { records: TranscriptRecord[]; next: number; total: number }
+
+/** `/api/repo-check`: what the New run path points at. */
+export interface RepoCheck {
+  state: "blank" | "missing" | "empty" | "git" | "not_git" | "not_dir" | "error";
+  path?: string;
+  files?: number | null;
+  message: string;
+}
+
 export interface RunSummary { run_id: string; phase: string; started_at: string; updated_at: string }
 export interface RunsResponse { runs: RunSummary[]; default: string | null }
 
@@ -67,13 +93,6 @@ export interface Launch {
 }
 
 /** GET /api/repo-check; "error" is the form's own state when the check itself failed. */
-export interface RepoCheck {
-  state: "blank" | "missing" | "empty" | "git" | "not_git" | "not_dir" | "error";
-  path: string;
-  files: number | null;
-  message: string;
-}
-
 export interface ModelRow { name: string; id: string | null; context: number | null }
 export interface Provider {
   name: string;

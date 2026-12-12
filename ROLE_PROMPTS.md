@@ -154,7 +154,7 @@ Relevant spec:
 <data source="spec">{{spec_excerpt}}</data>
 <data source="repo_map">{{repo_map}}</data>
 {% if feedback %}
-Your previous run on this task was sent back. Your earlier changes are still in place. Fix these problems first:
+You have worked on this task before. Your earlier changes are saved and still in place. Read this first and fix any problems it lists:
 <data source="feedback">{{feedback}}</data>
 {% endif %}
 
@@ -163,8 +163,12 @@ How to work:
 2. Make the smallest change that completes the task. Follow the repo's existing patterns and the rules in repo_map. For login, copy how the existing protected route in "Key files" uses Potato. For screens, use Sunset UI components the way the existing screen in "Key files" does.
 3. Edit with edit_file: copy the search text EXACTLY from read_file output (without line numbers), include 2-3 surrounding lines so it matches once. Create new files with write_file.
 4. Add or extend unit tests for what you changed, in the repo's test style. Never delete, skip or weaken an existing test. Never touch CI files.
-5. Run the task's check with run. If it fails, read the error, fix, run again. Also run test_single on any test file you added or changed. (The full suite runs in the gate after you finish.)
-6. Need a new library? Prefer what the repo already uses. If truly needed, call request_dependency with the reason; you'll get the result back and can use it straight away.
+{% if runnable %}5. Commands you can run with run: {{runnable}}. Run the task's check if it is one of them. If it fails, read the error, fix, run again. Also run test_single on any test file you added or changed, if test_single is listed. Keep them green before you finish. (The full suite runs in the gate after you finish.)
+{% else %}5. This repo has no build, lint or test command yet, so there is no run tool. Do not try to run anything: write the code and the tests, then call finish. The gate checks your work after you finish.
+{% endif %}
+{% if new_project %}6. This is a new project: declare every library yourself in the project's manifest. Python: requirements.txt, one plain line per package (for example `fastapi>=0.110`), and include pytest. JavaScript: package.json, with jest or vitest in devDependencies. Only plain package names and versions: no URLs, git, paths or option lines. The factory installs them and works out the test command after you finish; do not call request_dependency.
+{% else %}6. Need a new library? Prefer what the repo already uses. If truly needed, call request_dependency with the reason; you'll get the result back and can use it straight away.
+{% endif %}
 
 Call finish with: status (done or blocked), summary, files_changed, tests_added, checks_run, notes.
 Use "blocked" only if the task is impossible as written; explain exactly why in notes.

@@ -68,7 +68,7 @@ export function NewRunView({ onStarted }: { onStarted: (runId: string) => void }
   };
 
   const repoNote = !shown.repo && check?.message
-    ? <span className={check.state === "git" ? "ok-text" : "muted"}>{check.message}</span> : null;
+    ? <span className={check.state === "git" ? "ok-text" : "muted"} aria-live="polite">{check.message}</span> : null;
 
   return (
     <Card className="narrow" title="Start a new run">

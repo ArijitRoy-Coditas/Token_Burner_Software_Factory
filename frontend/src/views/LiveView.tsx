@@ -1,14 +1,16 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getJSON, getText, postJSON, waitForLaunch, withRun } from "../api";
 import { usePoll } from "../hooks";
 import { pageUrl } from "../router";
 import { ENDED, fmtDur, money, n } from "../format";
-import type { EventsPage, FactoryEvent, Question, RunState } from "../types";
-import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat } from "../ui";
+import type { EventsPage, FactoryEvent, Launch, Question, RunState } from "../types";
+import { Badge, Card, CopyButton, Empty, ErrorText, Link, Stat, copyText, useFlash } from "../ui";
+import { AgentActivity } from "./AgentActivity";
 
 const PHASES = ["preflight", "intake", "mapping", "analysing", "planning", "building", "final_gate", "shipping", "ci_wait", "done"];
 const POLL_MS = 3000;
 const KEEP_EVENTS = 50;
+const FINISHED = ["done", "failed"]; // a run in these phases cannot be resumed (SPEC §23.14)
 
 export function LiveView({ run, hasRuns, onTitle, onStarted }:
   { run: string | null; hasRuns: boolean; onTitle: (t: string) => void; onStarted: (runId: string) => void }) {
@@ -19,7 +21,11 @@ export function LiveView({ run, hasRuns, onTitle, onStarted }:
   const [shots, setShots] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [rerunning, setRerunning] = useState(false);
+  const [resuming, setResuming] = useState(false); // a Resume launch is starting; the run is not live yet
+  const [resumeError, setResumeError] = useState("");
   const after = useRef(0);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
 
   const poll = async () => {
     if (!run) return;
@@ -34,6 +40,7 @@ export function LiveView({ run, hasRuns, onTitle, onStarted }:
       }
       after.current = ev.next;
       setState(s); setStatus(st); setQuestions(qs); setShots(sh); setError("");
+      if (s.live) setResuming(false);
       if (ev.events.length) setEvents((old) => old.concat(ev.events).slice(-KEEP_EVENTS));
       onTitle(`${s.run_id} · ${s.phase.replace(/_/g, " ")}`);
     } catch (e) {
@@ -62,25 +69,53 @@ export function LiveView({ run, hasRuns, onTitle, onStarted }:
     setRerunning(true);
     try {
       const { launch_id } = await postJSON<{ launch_id: string }>("/api/rerun", { run });
-      const runId = await waitForLaunch(launch_id, () => true);
+      const runId = await waitForLaunch(launch_id, () => alive.current);
       if (runId) onStarted(runId);
     } catch (e) { alert((e as Error).message); }
     setRerunning(false);
   };
+  const resumeRun = async () => {
+    if (resuming) return;
+    setResuming(true); setResumeError("");
+    try {
+      const { launch_id } = await postJSON<{ launch_id: string }>("/api/resume", { run });
+      while (alive.current) { // until `factory run --resume` has taken the run, or exited
+        const l = await getJSON<Launch>(`/api/launch/${launch_id}`);
+        if (l.status === "started") break;
+        if (l.status === "exited") {
+          setResuming(false);
+          setResumeError(`factory run --resume exited (code ${l.returncode}):\n${l.log_tail}`);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      void poll();
+    } catch (e) {
+      setResuming(false); setResumeError(`resume: ${(e as Error).message}`);
+    }
+  };
   const ended = ENDED.includes(state.phase);
+  const finished = FINISHED.includes(state.phase);
+  const liveMsg = state.live ? "running" : resuming ? "resuming…" : finished ? "" : "not running (stopped or killed)";
   const elapsed = ((ended ? Date.parse(state.updated_at) : Date.now()) - Date.parse(state.started_at)) / 1000;
   const resume = `factory run --resume ${state.run_id}`;
 
   return (
     <div className="grid">
-      <Card wide title="Pipeline" actions={ended
-        ? <button className="btn btn-primary" onClick={rerun} disabled={rerunning}>{rerunning ? "Starting…" : "Rerun"}</button>
-        : <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}>
+      <Card wide title="Pipeline" actions={
+        <>
+          {liveMsg && <span className={state.live ? "live-dot muted small" : "muted small"}>{liveMsg}</span>}
+          {!state.live && !finished && <button className="btn btn-primary" disabled={resuming} onClick={resumeRun}>Resume</button>}
+          {!state.live && ended && <button className="btn" onClick={rerun} disabled={rerunning}>{rerunning ? "Starting…" : "Rerun"}</button>}
+          {state.live && <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}
+        </>
+      }>
         <PhaseStepper phase={state.phase} />
         <div className="pipeline-foot">
           <div className="cmd-line"><span className="muted">Resume</span><code>{resume}</code><CopyButton text={resume} /></div>
           <span className={state.stuck_on ? "warn-text" : "muted"}>stuck on: {state.stuck_on || "nothing"}</span>
         </div>
+        <ErrorText text={resumeError} />
         <ErrorText text={error} />
       </Card>
 
@@ -111,9 +146,9 @@ export function LiveView({ run, hasRuns, onTitle, onStarted }:
         <TaskTable state={state} />
       </Card>
 
-      <Card wide title="Events" actions={<span className="muted small">last {KEEP_EVENTS}</span>}>
-        <EventLog events={events} />
-      </Card>
+      <AgentActivity run={run} live={state.live} />
+
+      <EventsCard run={run} events={events} />
 
       <Card wide title="Screenshots">
         {shots.length ? (
@@ -174,6 +209,49 @@ const EVENT_TONE: Record<string, string> = {
   phase_change: "run", status_report: "run",
 };
 
+/** One event as a line of text; `full` keeps the whole detail (for copying). */
+export function eventLine(e: FactoryEvent, full: boolean): [string, string, string, string] {
+  const who = [e.station, e.task, e.role].filter(Boolean).join("/");
+  const detail = JSON.stringify(e.detail ?? {});
+  const extra = e.type === "model_call"
+    ? `${e.model ?? ""} ${e.tokens_in ?? 0}→${e.tokens_out ?? 0} tok`
+    : full ? detail : detail.slice(0, 300);
+  return [new Date(e.ts).toLocaleTimeString(), e.type, who, extra];
+}
+
+const eventsText = (events: FactoryEvent[]) => events.map((e) => eventLine(e, true).join(" ")).join("\n");
+
+/** Every event of the run: `/api/events` pages them, so follow `next` until it stops moving. */
+async function allEvents(run: string): Promise<FactoryEvent[]> {
+  let after = 0, out: FactoryEvent[] = [];
+  for (;;) {
+    const page = await getJSON<EventsPage>(withRun("/api/events", run, { after }));
+    out = out.concat(page.events);
+    if (page.next === after || page.next >= page.total) return out;
+    after = page.next;
+  }
+}
+
+function EventsCard({ run, events }: { run: string; events: FactoryEvent[] }) {
+  const [msg, flash] = useFlash();
+  const copy = async (list: FactoryEvent[]) =>
+    flash((await copyText(eventsText(list))) ? `copied ${list.length} event(s)` : "copy failed: the browser blocked the clipboard");
+  const copyAll = async () => {
+    try { await copy(await allEvents(run)); } catch (e) { flash(`copy failed: ${(e as Error).message}`); }
+  };
+  return (
+    <Card wide title="Events" actions={
+      <>
+        <span className="muted small" aria-live="polite">{msg || `last ${KEEP_EVENTS}`}</span>
+        <button className="btn btn-sm" title="Copy the events shown, with full detail" disabled={!events.length} onClick={() => copy(events)}>Copy shown</button>
+        <button className="btn btn-sm" title="Copy every event of this run, with full detail" onClick={copyAll}>Copy all</button>
+      </>
+    }>
+      <EventLog events={events} />
+    </Card>
+  );
+}
+
 function EventLog({ events }: { events: FactoryEvent[] }) {
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true); // follow new events while scrolled to the bottom
@@ -188,15 +266,12 @@ function EventLog({ events }: { events: FactoryEvent[] }) {
   return (
     <div className="events" ref={box} onScroll={onScroll}>
       {events.map((e, i) => {
-        const who = [e.station, e.task, e.role].filter(Boolean).join(" / ");
-        const extra = e.type === "model_call"
-          ? `${e.model ?? ""} ${e.tokens_in ?? 0}→${e.tokens_out ?? 0} tok`
-          : JSON.stringify(e.detail ?? {}).slice(0, 300);
+        const [time, , who, extra] = eventLine(e, false);
         return (
           <div className="ev" key={i}>
-            <span className="ev-time">{new Date(e.ts).toLocaleTimeString()}</span>
+            <span className="ev-time">{time}</span>
             <span className={`ev-type tone-${EVENT_TONE[e.type] ?? "idle"}`}>{e.type.replace(/_/g, " ")}</span>
-            <span className="ev-who">{who}</span>
+            <span className="ev-who">{who.replace(/\//g, " / ")}</span>
             <span className="ev-extra">{extra === "{}" ? "" : extra}</span>
           </div>
         );

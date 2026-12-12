@@ -49,10 +49,10 @@ def test_full_test_suite_is_not_available_to_the_builder(tmp_path: Path) -> None
 
 def test_unknown_or_unset_command_denied(tmp_path: Path) -> None:
     ctx = make_ctx(tmp_path, task_check="build")  # build not set
-    with pytest.raises(Denied, match="not set"):
+    with pytest.raises(Denied, match="you can run: none"):
         run_command(ctx, {"name": "build"})
     ctx2 = make_ctx(tmp_path, build="echo b")
-    with pytest.raises(Denied, match="not available"):
+    with pytest.raises(Denied, match="not available; you can run: build[.]"):  # only commands that are set
         run_command(ctx2, {"name": "deploy"})
 
 

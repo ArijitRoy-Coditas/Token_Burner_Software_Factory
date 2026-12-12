@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
 
 from factory import changes
 from factory.budgets import Budget
@@ -47,7 +48,7 @@ from factory.questions import STOP_NOW, escalation_question
 from factory.questions import ask as ask_question
 from factory.reporting.report import write_report
 from factory.reporting.summary import append_decision, write_summary
-from factory.runstore import RunStore, atomic_write_text, read_model_or_none
+from factory.runstore import RunStore, atomic_write_text, lock_run, read_model_or_none
 from factory.sandbox.env import scrubbed_env
 from factory.stations import analyst as analyst_station
 from factory.stations import baseline as baseline_station
@@ -55,6 +56,7 @@ from factory.stations import builder as builder_station
 from factory.stations import intake as intake_station
 from factory.stations import integrate as integrate_station
 from factory.stations import mapper as mapper_station
+from factory.stations import new_project as new_project_station
 from factory.stations import planner as planner_station
 from factory.stations import preflight as preflight_station
 from factory.stations.builder import BuildContext
@@ -97,10 +99,12 @@ class Orchestrator:
         self.sandbox_home = store.sandbox_home
         self.caches = config.home_path() / "caches"
         self.inputs = self._load_inputs()
-        self.vcs = LocalVCS(store.run_id, store.repo_dir, self._git_env(), events=self.events)
+        self.vcs = LocalVCS(store.run_id, store.repo_dir, self._git_env(), events=self.events,
+                            source=self.inputs.repo_source)
         self._plan_tasks: dict[str, Task] = {}
         # injectable for tests: the escalation wait (§16 a) and question polling
         self.sleep = time.sleep
+        self._lock: IO[str] | None = None  # the run lock while working on the run
         self.now = lambda: datetime.now(timezone.utc)
         self.models_back = self._any_model_answers
 
@@ -131,8 +135,10 @@ class Orchestrator:
     def resume(cls, config: FactoryConfig, client: LLMClient, run_id: str,
                skip_doctor: bool = False) -> "Orchestrator":
         store = RunStore.open(config.home_path(), run_id)
+        lock = lock_run(store)  # RunBusy if a process is still working on it: never two at once
         Path(store.stop_file).unlink(missing_ok=True)
         orch = cls(config, store, client)
+        orch._lock = lock
         orch.skip_doctor = skip_doctor
         orch._resume_tasks()
         # marks the restart so the run report leaves out the stopped/killed gap (§6.14)
@@ -156,7 +162,16 @@ class Orchestrator:
 
     def run(self) -> str:
         """Advance the run to a terminal phase (``done``/``failed``/``stopped``).
-        Returns that phase."""
+        Returns that phase. Holds the run lock throughout (``RunBusy`` if taken)."""
+        if self._lock is None:
+            self._lock = lock_run(self.store)
+        try:
+            return self._run_phases()
+        finally:
+            self._lock.close()
+            self._lock = None
+
+    def _run_phases(self) -> str:
         self.budget.start(self._elapsed_seconds())
         handlers = {
             "preflight": self._preflight, "intake": self._intake, "mapping": self._mapping,
@@ -293,6 +308,8 @@ class Orchestrator:
         self.state.stuck_on = self._stuck_on(task)
         self._save()
 
+        self._refresh_new_project()
+
         def on_run(result: AgentResult, _ts=ts) -> None:
             _ts.builder_runs += 1
             self._account(result)
@@ -312,11 +329,30 @@ class Orchestrator:
             self._merge_task_state(ts)
         else:
             ts.status = "failed"
+            ts.branch = result.branch
+            ts.commit = result.commit
             self.state.current_task = None
+            kept = f"; its work is kept on branch {result.branch} in {self.store.repo_dir}" if result.branch else ""
             append_decision(self.store, f"build/{task.id}",
-                            f"task failed after {result.builder_runs} builder run(s)",
+                            f"task failed after {result.builder_runs} builder run(s){kept}",
                             "the gate never passed within the builder-run budget")
             self._save()
+
+    def _refresh_new_project(self) -> None:
+        """A run that started from an empty project: bring commands.json and
+        baseline.json up to the run branch before the next task (§23.17)."""
+        commands = self._commands()
+        if not commands.new_project:
+            return
+        limits = self.config.limits
+        new_project_station.refresh_run(
+            self.store.repo_dir, commands, self._baseline(),
+            commands_path=Path(self.store.commands_json), baseline_path=Path(self.store.baseline_json),
+            install_env=scrubbed_env(self.sandbox_home, caches=self.caches),
+            test_env_for=lambda repo: scrubbed_env(self.sandbox_home, caches=self.caches, workdir=repo),
+            git_env=self._git_env(), timeout=limits.command_timeout_seconds,
+            max_lines=limits.tool_output_max_lines, events=self.events,
+        )
 
     def _merge_task_state(self, ts: TaskState) -> None:
         task = self._plan_tasks[ts.id]
@@ -330,6 +366,9 @@ class Orchestrator:
         self.state.commits += 1
         self.state.current_task = None
         self._save()
+        # Hand each merged task back as it lands, so the code is in the source
+        # repo even if the run stops later (§13, §23.16).
+        self.vcs.push(self.vcs.run_branch)
 
     def _propagate_skips(self) -> None:
         changed = True
@@ -367,7 +406,8 @@ class Orchestrator:
         self.state.stuck_on = None
         self._advance("done")
         write_summary(self.store, self.state, self._acceptance(),
-                      minutes=self.budget.minutes, pr_url=pr_url)
+                      minutes=self.budget.minutes, pr_url=pr_url,
+                      code_location=self.vcs.location(self.vcs.run_branch))
         self._write_report()
 
     def _update_final_tests(self) -> None:
@@ -565,8 +605,9 @@ class Orchestrator:
             detail["traceback"] = trace[-4000:]
         self.events.emit("error", station=self.state.station, detail=detail)
         append_decision(self.store, "orchestrator", "run failed", reason)
+        location = self.vcs.location(self.vcs.run_branch) if self.state.commits else None
         write_summary(self.store, self.state, self._acceptance_or_empty(),
-                      minutes=self.budget.minutes, open_issues=[reason])
+                      minutes=self.budget.minutes, open_issues=[reason], code_location=location)
         self._write_report()
 
     def _graceful_stop(self) -> str:
