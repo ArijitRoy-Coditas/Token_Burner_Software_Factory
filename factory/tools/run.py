@@ -62,6 +62,8 @@ def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
         raise ValueError("run needs a command 'name'")
     if ctx.commands is None:
         raise Denied("no commands are configured for this run")
+    if name in ("mkdir", "md"):
+        return make_folders(ctx, args.get("arg") or args.get("path") or "")
     allowed = _allowed_names(ctx)
     prefix = ""
     if name not in allowed and name in ("test", "test_single", "build", "lint") and "install" in allowed:
@@ -153,3 +155,23 @@ def _format(command: str, result: object) -> str:
     status = f"exit code {result.exit_code}"
     body = result.output or "(no output)"
     return f"$ {command}\n[{status}]\n{body}"
+
+
+def make_folders(ctx: ToolContext, raw: object) -> str:
+    """``mkdir``: create folders in the worktree under the write path policy (§23.49).
+    Harmless (git ignores empty folders), and saves a denied call; write_file would
+    create them anyway."""
+    from factory.sandbox.paths import resolve_write
+
+    if getattr(ctx, "write_base", None) is None:
+        raise Denied("this role cannot create folders")
+    names = [p for p in str(raw).split() if p and not p.startswith("-")]
+    if not names:
+        raise ValueError("mkdir needs a folder path as 'arg'")
+    made = []
+    for name in names[:10]:
+        target = resolve_write(ctx.write_base, name.rstrip("/") or ".")
+        target.mkdir(parents=True, exist_ok=True)
+        made.append(name)
+    return f"created {', '.join(made)} (write_file also creates missing folders itself)"
+

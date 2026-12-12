@@ -417,6 +417,14 @@ class Registry:
         if call.name == "run":  # run {"command": "ls -la"}: a shell habit, not a command name (§23.49)
             args, error = _parse_args(call.arguments)
             name = args.get("name") if not error else None
+            if name in ("mkdir", "md") and ctx.write_base is not None:  # needs no run permission: like write_file
+                from factory.tools.run import make_folders
+                try:
+                    return ToolOutcome(make_folders(ctx, args.get("arg") or args.get("path") or ""))
+                except Denied as exc:
+                    return self._deny(ctx, call, str(exc))
+                except ValueError as exc:
+                    return ToolOutcome(f"error: {exc}")
             if isinstance(name, str) and name in HANDLERS and name != "run":  # run {"name": "diff"}
                 return self.execute(ToolCall(call.id, name, json.dumps(
                     {k: v for k, v in args.items() if k not in ("name", "arg")})), ctx)

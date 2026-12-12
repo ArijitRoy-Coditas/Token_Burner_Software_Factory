@@ -109,6 +109,10 @@ def _shell(command: str, workdir: Path, named: dict[str, str | None]) -> tuple[s
     for name, configured in named.items():
         if configured and text == configured.strip():
             return "run", {"name": name}
+    mk = re.fullmatch(r"\s*mkdir\s+((?:-p\s+)?[\w./ -]+)\s*", text)
+    if mk:  # only a plain "mkdir [-p] dirs": created under the write path policy
+        return "run", {"name": "mkdir", "arg": " ".join(relative_path(d, workdir) for d in mk.group(1).split()
+                                                     if d != "-p")}
     if re.search(r"[<>]|\btee\b|\b(?:rm|mv|cp|chmod|mkdir|touch|sed\s+-i|npm|npx|pnpm|yarn|node|python3?|tsc)\b",
                  text):
         return refusal  # writes, deletes and programs: never translated
