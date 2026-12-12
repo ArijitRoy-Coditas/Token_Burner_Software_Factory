@@ -222,6 +222,8 @@ def run(
     issue: Annotated[str | None, typer.Option(
         help="Use a GitHub issue as the ticket: 80, #80 or its URL (instead of --ticket).")] = None,
     resume: Annotated[str | None, typer.Option(help="Continue the run with this id.")] = None,
+    retry_failed: Annotated[bool, typer.Option("--retry-failed", help="With --resume: failed and skipped tasks get "
+                                               "a fresh try on their saved branches; spec and plan are kept.")] = False,
     create_repo: Annotated[bool, typer.Option("--create-repo", help="New project on GitHub: create a repo under "
                                               "your account, named from the ticket title, and work in it.")] = False,
     public: Annotated[bool, typer.Option("--public/--private", help="With --create-repo: visibility.")] = False,
@@ -255,6 +257,9 @@ def run(
         if resume:
             try:
                 orch = Orchestrator.resume(cfg, client, resume, skip_doctor=skip_doctor)
+                if retry_failed:
+                    retried = orch.retry_failed()
+                    console.print(f"retrying: {', '.join(retried) or 'the final checks'} (spec and plan kept)")
             except RunBusy as exc:
                 console.print(f"[red]{escape(str(exc))}; watch it on the dashboard or stop it first.[/red]")
                 raise typer.Exit(EXIT_CONFIG) from None

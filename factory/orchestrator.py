@@ -558,6 +558,7 @@ class Orchestrator:
             _ts.builder_runs += 1
             self._account(result)
             self._save()
+            self._backup_task(_ts.id)
 
         # build_task continues from the runs already spent (a resumed task keeps
         # its count, §10.6); on_run mirrors each new run into state.
@@ -1109,6 +1110,47 @@ class Orchestrator:
         return any(self.client.ping(name).ok for name in self.config.used_models())
 
     # --- resume -------------------------------------------------------------
+
+    def _backup_task(self, task_id: str) -> None:
+        """Push the task branch (every checkpoint so far) to GitHub as a backup, never to
+        the judged branch: the work survives this laptop (§23.49). Never fails the run."""
+        backup = getattr(self.vcs, "backup", None)
+        if backup is None:
+            return
+        try:
+            backup(builder_station.task_branch(self.store.run_id, task_id))
+        except Exception as exc:  # noqa: BLE001
+            self.events.emit("error", station="build", detail={"reason": f"task backup failed: {exc}"})
+
+    def retry_failed(self) -> list[str]:
+        """``run --resume ID --retry-failed``: failed and skipped tasks go back to pending
+        with a fresh builder budget, continuing on their saved branches, and a failed
+        or partial run goes back to building with a fresh run budget. Spec, answers,
+        plan and every saved file are kept: nothing is planned again (§23.49)."""
+        state = self.state
+        retried = [ts.id for ts in state.tasks if ts.status in ("failed", "skipped")]
+        for ts in state.tasks:
+            if ts.status in ("failed", "skipped"):
+                ts.status, ts.reason, ts.builder_runs, ts.review_rounds = "pending", None, 0, 0
+        if not retried and state.phase not in ("failed", "partial"):
+            return []
+        before = state.phase
+        if state.tasks and before in ("failed", "partial", "final_gate", "building"):
+            state.phase = "building"  # type: ignore[assignment]
+            state.station = _PHASE_STATION.get("building")
+        state.budget_tokens_base = state.tokens.in_ + state.tokens.out
+        state.budget_started_at = self.now()
+        state.final_gate_cycles = 0
+        state.stuck_on = None
+        state.budget_note = None
+        state.current_task = None
+        self.budget = self._fresh_budget()
+        append_decision(self.store, "operator", f"retry of failed work requested (was {before})",
+                        "keep the spec, answers and plan; retry " + (", ".join(retried) or "the final checks"))
+        self.events.emit("phase_change", station="build",
+                         detail={"from": before, "to": state.phase, "reason": "retry-failed"})
+        self._save()
+        return retried
 
     def _resume_tasks(self) -> None:
         for ts in self.state.tasks:

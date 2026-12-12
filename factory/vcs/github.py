@@ -457,6 +457,20 @@ class GitHubVCS(LocalVCS):
             self._log("commit", {"action": "push", "branch": target, "remote": self.github.push_repo,
                                  "ok": ok2, "message": message2})
 
+    def backup(self, branch: str) -> None:
+        """Push a task branch (work in progress) to GitHub under its own name, never to
+        push_branch. Forced: it is only a backup of the factory's own branch."""
+        try:
+            token, _source = find_token(self.config)
+        except GitHubError as exc:
+            self._log("commit", {"action": "backup", "branch": branch, "ok": False, "message": str(exc)})
+            return
+        ref = f"refs/heads/{branch}"
+        ok, message = _git(self.repo_dir, ["push", "--quiet", "--no-verify", "--force", FORK_REMOTE, f"{ref}:{ref}"],
+                           self.env, token, self.web_url)
+        self._log("commit", {"action": "backup", "branch": branch, "remote": self.github.push_repo, "ok": ok,
+                             "message": message if not ok else f"backed up to {self.branch_url(branch)}"})
+
     def _publish(self, branch: str, target: str) -> tuple[bool, str]:
         """Fast-forward ``target`` on GitHub to the run branch plus one trail commit on top."""
         try:
