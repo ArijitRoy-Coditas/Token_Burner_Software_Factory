@@ -1156,6 +1156,7 @@ class Orchestrator:
         for ts in state.tasks:
             if ts.status in ("failed", "skipped"):
                 ts.status, ts.reason, ts.builder_runs, ts.review_rounds = "pending", None, 0, 0
+                self._archive_reviews(ts.id)
         if not retried and state.phase not in ("failed", "partial"):
             return []
         before = state.phase
@@ -1175,6 +1176,21 @@ class Orchestrator:
                          detail={"from": before, "to": state.phase, "reason": "retry-failed"})
         self._save()
         return retried
+
+    def _archive_reviews(self, task_id: str) -> None:
+        """A retried task gets fresh review rounds: earlier reviews (counted from the
+        files) move to ``before-retry-<n>/`` and stay in the trail."""
+        folder = self.store.task_dir(task_id)
+        reviews = sorted(folder.glob("review-*.json"))
+        if not reviews:
+            return
+        n = 1
+        while (folder / f"before-retry-{n}").exists():
+            n += 1
+        target = folder / f"before-retry-{n}"
+        target.mkdir(parents=True)
+        for path in reviews:
+            path.rename(target / path.name)
 
     def _resume_tasks(self) -> None:
         for ts in self.state.tasks:

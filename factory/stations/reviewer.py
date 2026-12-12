@@ -155,6 +155,7 @@ def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str
     )
     review: Review | None = outcome.output  # type: ignore[assignment]
     if review is not None:
+        review = focus_review(review, changed_files(worktree, base, env))
         atomic_write_json(store.review_json(task.id, round_no), review)
     if events is not None:
         events.emit("review", task=task.id, detail={
@@ -165,6 +166,44 @@ def run_review(*, client, store: RunStore, config, task: Task, spec_excerpt: str
             "status": outcome.result.status,
         })
     return ReviewRun(outcome=outcome, review=review, round=round_no)
+
+
+MAX_BLOCKING = 5
+
+
+def changed_files(worktree: Path, base: str, env: Mapping[str, str]) -> set[str]:
+    from factory.gates.integrity import run_git
+
+    proc = run_git(worktree, ["diff", "--name-only", f"{base}..HEAD"], env)
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def focus_review(review: Review, changed: set[str]) -> Review:
+    """Code-enforced review discipline (§23.50; live run 20261212-123251: 100+ "blocking"
+    issues, repeated, on files the task never touched, so no builder run could pass):
+    duplicates are merged, a blocking issue on a file this task did not change becomes
+    minor, and only the first MAX_BLOCKING blocking issues stay blocking. The verdict
+    becomes approve when nothing blocking is left."""
+    seen: set[tuple] = set()
+    issues = []
+    blocking = 0
+    for issue in review.issues:
+        key = (issue.file, issue.line, " ".join(issue.message.split())[:120].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        if issue.severity == "blocking":
+            outside = bool(issue.file) and bool(changed) and issue.file not in changed
+            if outside or blocking >= MAX_BLOCKING:
+                issue = issue.model_copy(update={"severity": "minor"})
+            else:
+                blocking += 1
+        issues.append(issue)
+    verdict = review.verdict if blocking else "approve"
+    try:
+        return review.model_copy(update={"issues": issues, "verdict": verdict})
+    except ValueError:
+        return review
 
 
 def feedback_for_builder(review: Review) -> str:
