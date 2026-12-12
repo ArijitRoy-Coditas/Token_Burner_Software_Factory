@@ -26,6 +26,12 @@ providers:
     api_key_env: FACTORY_NVIDIA2_KEY
     requests_per_minute: 30
     max_concurrent: 1
+  nvidia3:                          # a third NVIDIA key: another 30 requests a minute
+    type: openai
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: FACTORY_NVIDIA3_KEY
+    requests_per_minute: 30
+    max_concurrent: 1
   nvidia:
     type: openai
     base_url: https://integrate.api.nvidia.com/v1
@@ -61,6 +67,16 @@ models:
     structured_finish_schema: true
     price_in: 0
     price_out: 0
+  super120c:                        # the same model on the third key
+    provider: nvidia3
+    id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 131072
+    max_tokens: 8192
+    tool_mode: native
+    nvidia_enable_thinking: false
+    structured_finish_schema: true
+    price_in: 0
+    price_out: 0
   super120_mapper:
     provider: nvidia
     id: nvidia/nemotron-3.5-super-vl-120b-a12b
@@ -72,7 +88,7 @@ models:
     price_out: 0
 default:
   model: coder
-  fallbacks: [super120, super120b, coder]      # each model falls back to the other: a rate limit or a hung endpoint never stalls the run
+  fallbacks: [super120, super120b, super120c, coder]      # each model falls back to the other: a rate limit or a hung endpoint never stalls the run
   engine: native
 roles:
   mapper:
@@ -85,7 +101,7 @@ roles:
     normalize_test_checks: true
   reviewer:
     model: super120                 # the stronger model judges the builder's work (was the default `coder`, which
-                                    # invented a ReferenceError on correct code); fallbacks: super120b, coder
+                                    # invented a ReferenceError on correct code); fallbacks: super120b, super120c, coder
     inline_small_diff: true
   tester:
     compact: true
