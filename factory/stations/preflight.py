@@ -72,7 +72,25 @@ def check_models(config: FactoryConfig, client: LLMClient) -> list[Check]:
             result = client.ping(name)
             status: CheckStatus = "ok" if result.ok else "fail"
             checks.append(Check(label, status, f"{model.id}: {result.detail} ({result.duration_ms} ms)"))
-    return checks
+    return _covered_by_fallbacks(config, client, checks)
+
+
+def _covered_by_fallbacks(config: FactoryConfig, client: LLMClient, checks: list[Check]) -> list[Check]:
+    """A model that did not answer is a warning, not a failure, when every role that
+    uses it has another model in its fallback chain that answered (§23.49): a busy
+    shared endpoint must not stop a run the fallback can carry."""
+    status = {c.name.removeprefix("model "): c.status for c in checks if c.name.startswith("model ")}
+    out = []
+    for check in checks:
+        name = check.name.removeprefix("model ")
+        if check.name.startswith("model ") and check.status == "fail" and "tool_mode" not in check.detail:
+            roles = [r for r in ("mapper", "analyst", "tester", "planner", "builder", "reviewer", "fixer")
+                     if name in client.fallback_chain(config.model_for_role(r))]  # type: ignore[arg-type]
+            if roles and all(any(status.get(m) == "ok" for m in client.fallback_chain(config.model_for_role(r)))
+                             for r in roles):  # type: ignore[arg-type]
+                check = Check(check.name, "warn", check.detail + " (its fallback answered: the run goes on)")
+        out.append(check)
+    return out
 
 
 # --- binaries (AC-1.3) ------------------------------------------------------

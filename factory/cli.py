@@ -316,6 +316,7 @@ def _watch_issues(cfg, client, first, ticket_issue: str | None, minutes: int) ->
             pass
     idle = FloorReporter(first.store, cfg.floor, repo_url=f"https://github.com/{source.push_repo}")
     deadline = time.monotonic() + minutes * 60
+    last = first  # the latest run: its outcome is what the idle heartbeat reports
     console.print(f"watching {escape(ref.full_name)} for new issues (Ctrl+C to stop) …")
     try:
         while time.monotonic() < deadline:
@@ -327,9 +328,14 @@ def _watch_issues(cfg, client, first, ticket_issue: str | None, minutes: int) ->
                 console.print(f"[yellow]issue check failed: {escape(str(exc))}[/yellow]")
                 new = []
             if not new:
-                if cfg.floor.url:  # keeps the finish time: status stays done while idle
+                if cfg.floor.url:  # the last run's real outcome: done keeps the finish time, else blocked
+                    delivered = last.state.phase in ("done", "partial")
                     beat = idle.heartbeat()
-                    beat.update(status="done", stage="ship", now="Watching GitHub issues for new stories")
+                    beat.update(status="done" if delivered else "blocked",
+                                now=("Watching GitHub issues for new stories" if delivered else
+                                     f"Last run ended {last.state.phase}; watching GitHub issues")[:200])
+                    if delivered:
+                        beat["stage"] = "ship"
                     idle.send(beat)
                 time.sleep(60)
                 continue
@@ -349,6 +355,8 @@ def _watch_issues(cfg, client, first, ticket_issue: str | None, minutes: int) ->
                 outcome = orch.run()
             finally:
                 reporter.stop()
+            last = orch
+            idle = FloorReporter(orch.store, cfg.floor, repo_url=f"https://github.com/{source.push_repo}")
             merged = sum(t.status == "merged" for t in orch.state.tasks)
             body = (f"The software factory built this story in run `{orch.store.run_id}`: **{outcome}**, "
                     f"{merged}/{len(orch.state.tasks)} tasks merged and pushed to "
