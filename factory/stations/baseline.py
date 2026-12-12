@@ -8,7 +8,7 @@ what works and the ratchet (§11.2) allows a red baseline.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from factory.config import FactoryConfig
@@ -48,10 +48,11 @@ def run_baseline(
     repo: Path,
     commands: Commands,
     install_env: Mapping[str, str],
-    test_env: Mapping[str, str],
+    test_env: Callable[[], Mapping[str, str]],
     events: EventWriter | None = None,
 ) -> Baseline:
-    """Install, record baseline.json, fill repo_map Baseline. Returns the Baseline."""
+    """Install, record baseline.json, fill repo_map Baseline. Returns the Baseline.
+    ``test_env`` is called after the install: the env puts the new ``.venv`` on PATH."""
     limits = config.limits
     if commands.install:
         result = install_dependencies(
@@ -61,7 +62,7 @@ def run_baseline(
         if events is not None:
             events.emit("dependency", station="baseline", detail=result.event_detail())
 
-    renv = RunEnv(repo, test_env, limits.command_timeout_seconds, limits.tool_output_max_lines)
+    renv = RunEnv(repo, test_env(), limits.command_timeout_seconds, limits.tool_output_max_lines)
     baseline = record_baseline(commands, renv)
     atomic_write_json(Path(store.baseline_json), baseline)
     if Path(store.repo_map_md).exists():

@@ -17,6 +17,7 @@ from factory.budgets import Budget
 from factory.config import FactoryConfig
 from factory.events import EventWriter
 from factory.gates.integrity import run_git
+from factory.install import unlink_dependency_dirs
 from factory.gates.task_gate import GateContext, run_task_gate
 from factory.llm.client import LLMClient
 from factory.models import (
@@ -98,6 +99,7 @@ def spec_excerpt(spec_text: str, covers: list[str]) -> str:
 
 def _remove_worktree(repo: Path, worktree: Path, branch: str, env: Mapping[str, str]) -> None:
     if worktree.exists():
+        unlink_dependency_dirs(worktree)
         run_git(repo, ["worktree", "remove", "--force", str(worktree)], env)
     run_git(repo, ["worktree", "prune"], env)
     run_git(repo, ["branch", "-D", branch], env)

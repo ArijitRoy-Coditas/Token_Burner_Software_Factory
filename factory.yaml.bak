@@ -26,9 +26,9 @@ models:
     id: openai/gpt-oss-20b
     context: 131072
     tool_mode: native
-  nv-deepseek:
+  nv-kimi:
     provider: nvidia
-    id: deepseek-ai/deepseek-v3.2
+    id: moonshotai/kimi-k3.1-pro
     context: 131072
     tool_mode: native
 default:

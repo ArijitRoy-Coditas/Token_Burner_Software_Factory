@@ -122,6 +122,54 @@
     Windows machine 695 pass and 28 fail, the same 28 that fail on a clean HEAD checkout (symlinks, POSIX file modes,
     no ripgrep: the suite targets POSIX).
 
+- Small context windows + New run form (SPEC §8.2, §9.1, §23.13) — NOT yet committed
+  - engines/native.py: prompt budget = 70% of min(context, tokens_per_minute) over the fallback chain; old
+    write_file/edit_file payloads trimmed with tool results; tool result cap = a quarter of the budget (≤ 16000 chars);
+    trimmed results keep their args summary. llm/client.py: max_tokens capped by context too; `prompt_window`,
+    `tool_call_labels`.
+  - frontend NewRunView: Start never disabled, field errors shown on submit, debounced repo-path check restored,
+    StrictMode `alive` bug fixed (button stuck disabled after the first click in dev).
+  - Tests: 4 new (engine 2, client 2), stale path-check dashboard test updated. Windows: 29 fail, all also failing on a
+    clean HEAD (symlinks, POSIX modes, no ripgrep).
+
+- Model agnostic tool calling (SPEC §8.2, §23.14) — NOT yet committed
+  - llm/tool_text.py: json tool mode (tools in the prompt, call parsed from text, history rewritten per request),
+    `<think>` stripping. llm/client.py: per-model mode, auto-switch to json when a server rejects `tools`, native
+    replies with the call in `content` accepted; engine nudges with the parse error. Doctor no longer fails json models.
+  - Tests: tests/test_tool_text.py (14); obsolete "json not built" tests in test_llm_client/test_doctor replaced.
+
+- Buildathon brief alignment (SPEC §5.3, §14, §23.15; REQUIREMENTS FR-22, AC-12.5, AC-15.3) — NOT yet committed
+  - The final brief added: a change request midway, progress posted to a central URL, every human input reported.
+  - factory/changes.py + `factory change <run_id> FILE`; orchestrator absorbs the next CR before its next step
+    (ticket amended, spec/plan archived to change_requests/before-CR-<n>/, unmerged tasks dropped, back to analysing;
+    Planner re-plans only remaining work, ids after the old plan's). `state.change_requests`, `change_request` event.
+  - `status.report_url`: the status thread POSTs JSON (tasks done, stage, cost, commits, tests, tokens, human inputs).
+  - `human_inputs()` from events (operator answers, stops, resumes, CRs) → posted payload + summary.md "Human inputs".
+  - Tests: test_change_request.py (4), test_status.py (+3), test_plan_validation.py (+1). Windows: same failure set
+    as HEAD (28 + test_status CLI run, all pre-existing).
+
+- Windows end-to-end run + fixes (SPEC §23.16) — NOT yet committed
+  - Ran a 2-task practice ticket (textkit: reverse_words, is_palindrome) end to end on Windows with Claude answering
+    as the model through a local OpenAI-compatible relay (json tool mode): mapper → analyst → planner → builder ×2 →
+    gate → merge, run `done`, 9/9 tests, one commit per task.
+  - Fixed: venv layout/`python3` on Windows, executable lookup in the scrubbed env, SYSTEMROOT etc. in the env
+    allowlist, junction fallback for worktree links (+ unlink before worktree removal), baseline env built after
+    install (baseline was empty on every platform without a global pytest), repeat guard on edit results,
+    removed_test_line feedback names the line.
+  - Tests: test_provider_errors (+1), test_install (+1), test_runner_detect / test_dependencies use the platform
+    constants. Windows: 26 fail, all also failing on a clean HEAD (was 29).
+  - Not fixed, for the human: `diff` tool shows only committed work (`base..HEAD`), so a Builder always sees
+    "(no changes)" before the gate; a `failed` run prints "resume with" but resume just reports failed; last Groq
+    run failed in the planner on HTTP 413 (8139 tokens > 8000 TPM: prompt estimate too low for Groq's count).
+
+## Buildathon brief: still open (from the final event brief, in BUILD_PLAN order)
+- M5 Tester + final gate + fixer → "the factory tests its own work" (FR-4, FR-10 Must).
+- M12 Potato / Sunset UI standards packs → "follows code standards"; the brief names both again.
+- M6 Reviewer → "code and security review", "clear handoffs between agents".
+- M8 practice tickets + eval → tune tokens and time before Saturday.
+- On Saturday morning: set `status.report_url` and adapt `status_payload` to the organisers' reporting protocol;
+  add the organisers' free models on the Models page and run `factory doctor`.
+
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.
 Happy path was faithful; the failure, resume and safety paths were not. Fixed five blocking items (recorded in

@@ -153,6 +153,7 @@ Before any agent runs, the factory checks that everything it needs works.
 - AC-12.2 Each question has options, a default, and a deadline (default 10 minutes).
 - AC-12.3 Questions appear on the control screen and via `factory answer <run_id> <qid> "<text>"`.
 - AC-12.4 If the deadline passes, the default is used and logged in `decisions.md`.
+- AC-12.5 Every human input (answers, stops, resumes, change requests) is reported: listed in `summary.md` and in every report posted to the central URL (AC-15.3).
 
 ### FR-13 Written handoffs — Must
 
@@ -181,6 +182,7 @@ stuck on: <reason or "nothing">
 ```
 
 - AC-15.2 Each report is also appended to `status.log` and printed to the console.
+- AC-15.3 If `status.report_url` is set, each report is also POSTed there as JSON: tasks done, stage, cost, commits, tests, tokens, elapsed minutes and human inputs. A failed post never stops the run. (The organisers' central progress URL; their exact protocol is shared on the morning of the event.)
 
 ### FR-16 Control screen — Must
 
@@ -230,6 +232,16 @@ The organisers named two Coditas standards a good factory should know and check 
 - AC-21.5 The Mapper finds how existing tests handle authentication (mock session, test mode, helper) and records it in `repo_map.md`; the Tester must reuse it.
 - AC-21.6 The task gate runs each active pack's checks on the diff (e.g. no new UI library besides Sunset UI; no hand-written login or password handling; Potato config read from env). A failed check sends the task back like any gate failure.
 - AC-21.7 The Reviewer receives active pack rules and must cite the rule for any standards issue.
+
+---
+
+### FR-22 Absorb a change request mid-run — Must
+
+The organisers send a change request while the factory runs; the factory must absorb it.
+
+- AC-22.1 `factory change <run_id> FILE` hands the change request to a running, stopped or done run; it is recorded as a human input.
+- AC-22.2 The run absorbs it before its next task (a done or stopped run on `--resume`): the ticket is amended, the spec is rewritten, already-merged work is kept, and only the remaining work is re-planned and built.
+- AC-22.3 The old spec and plan are kept as a trail; a `change_request` event and a `decisions.md` line record it.
 
 ---
 

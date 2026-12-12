@@ -217,6 +217,7 @@ class RunStore:
     summary_md = _run_file("summary.md")
     report_json = _run_file("report.json")
     stop_file = _run_file("STOP")
+    change_requests_dir = _run_file("change_requests")
     hidden_tests_dir = _run_file("hidden_tests")
     tasks_dir = _run_file("tasks")
     transcripts_dir = _run_file("transcripts")

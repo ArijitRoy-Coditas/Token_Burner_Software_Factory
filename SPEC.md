@@ -48,7 +48,7 @@ software-factory/
   README.md  REQUIREMENTS.md  SPEC.md  ROLE_PROMPTS.md  BUILD_PLAN.md  CLAUDE.md  RUNBOOK.md
   factory/
     __init__.py
-    cli.py                    # typer app: doctor, setup-repo, run, answer, stop, status, dashboard, report, eval
+    cli.py                    # typer app: doctor, setup-repo, run, answer, stop, change, status, dashboard, report, eval
     config.py                 # load + validate factory.yaml
     secrets.py                # the only reader of secret values (§10.3)
     models.py                 # pydantic models for every file contract (§6)
@@ -59,6 +59,7 @@ software-factory/
     budgets.py                # budget tracking + enforcement
     install.py                # dependency install step + worktree links (§10.5)
     questions.py              # ask-human channel (§16)
+    changes.py                # change requests sent in mid-run (§5.3)
     llm/
       client.py               # chat(), retries, fallback, cost (§9)
       ratelimit.py            # token bucket per provider
@@ -149,6 +150,7 @@ software-factory/
     status.md  status.log
     report.json                      # run report (§6.14), written at the end of a run and by `factory report`
     questions.jsonl  answers.jsonl
+    change_requests/CR-<n>.md       # change requests (§5.3); before-CR-<n>/ keeps the spec, plan and analyst/planner transcripts they replaced
     decisions.md
     summary.md
 ```
@@ -213,6 +215,7 @@ Rules:
 - **Ready set:** tasks in `pending`, `gate_failed` or `changes_requested` whose `depends_on` are all `merged` (the last two re-run the builder with their feedback). `approved` tasks wait only for the merge lock.
 - When every task is `merged`, `failed` or `skipped`, the final gate runs on whatever is merged. The fixer receives the gate failures **plus** the list of failed and skipped tasks with their last feedback, and creates fix tasks that redo that scope (§11.7). This counts as a final-gate cycle.
 - Escalation (§16) is only for: all models unavailable, or a blocking question from the analyst.
+- **Change request (FR-22).** `factory change <run_id> FILE` saves `change_requests/CR-<n>.md`. At the top of each loop turn, in phase `analysing`, `planning`, `building` or `done` and with no task `approved` (it merges first), the orchestrator absorbs the next CR with `n > state.change_requests`: appends `## Change request <n>` to `ticket.md`, moves `spec.md`, `acceptance.json`, `plan.json` and the analyst/planner transcripts to `change_requests/before-CR-<n>/`, drops every task that is not `merged`, sets `state.change_requests = n`, emits a `change_request` event, logs it in `decisions.md`, and goes back to `analysing`. The Analyst rewrites the whole spec from the amended ticket. The Planner gets the merged tasks and plans only the remaining work: new ids start after the highest id of the archived plan, new tasks depend only on new tasks, and AC coverage is not required when merged work exists (`validate_plan(first_id, require_coverage)`). `plan.json` = merged tasks + new tasks. A running run absorbs a CR before its next task (an in-flight builder run finishes first); a done or stopped run absorbs it on `--resume`. Every step is idempotent; the state save is the commit point. When M5 lands, the Tester re-runs on the new spec and `final_gate` joins the absorbing phases.
 
 ---
 
@@ -467,6 +470,7 @@ Final gate adds `hidden_tests` (per test: name, passed, message, covers) and `ui
   "cost_usd": 0.0,
   "final_gate_cycles": 0,
   "ci_fix_cycles": 0,
+  "change_requests": 0,
   "open_questions": [],
   "stuck_on": null,
   "started_at": "…", "updated_at": "…"
@@ -483,7 +487,7 @@ One JSON object per line:
 {"ts":"…","run_id":"…","station":"build","task":"T2","role":"builder","type":"model_call","model":"main/model-a","tokens_in":5120,"tokens_out":410,"cost_usd":0,"duration_ms":8123,"detail":{}}
 ```
 
-`type` ∈ `phase_change, model_call, retry, fallback, tool_call, tool_denied, gate_result, review, dependency, commit, merge, question, answer, decision, budget_warning, budget_exceeded, error, status_report`. Tool call `detail` includes tool name, arguments (truncated to 500 chars) and result size. Secrets are redacted (§10.3).
+`type` ∈ `phase_change, model_call, retry, fallback, tool_call, tool_denied, gate_result, review, dependency, commit, merge, question, answer, decision, budget_warning, budget_exceeded, error, status_report, change_request`. Tool call `detail` includes tool name, arguments (truncated to 500 chars) and result size. Secrets are redacted (§10.3).
 
 ### 6.11 Questions
 
@@ -599,6 +603,7 @@ limits:
 status:
   every_seconds: 180
   post_to_github_issue: false
+  report_url: null               # organisers' central progress URL; each report is POSTed there as JSON (§14)
 
 ui_checks:
   enabled: true
@@ -684,9 +689,13 @@ for step in range(max_steps):
 return budget_exceeded
 ```
 
-- **Tool modes.** `native` (required; Saturday's models are expected to support tool calling): OpenAI `tools`/`tool_calls`. `json` (optional, build only if a model needs it): tools are described in the system prompt; the model replies with exactly one fenced JSON block `{"tool": "...", "args": {...}}`. The parser extracts the first balanced JSON object, tolerates trailing commas and code fences, and on failure replies with the parse error (counts as a step).
+- **Tool modes** (per model, `tool_mode` in `factory.yaml`; the factory is model agnostic). `native`: OpenAI `tools`/`tool_calls`. `json`: tools are described in the system prompt; the model replies with one JSON object `{"tool": "...", "args": {...}}` (also accepted: `name`/`arguments`/`parameters`, code fences, prose around it, trailing commas, `args` as a JSON string). The parser (`llm/tool_text.py`) takes the first object naming a known tool; on failure the nudge is the parse error (counts as a step). The agent history is always kept in the native shape and rewritten to plain text per request (`to_text_messages`: tool results become user turns, same-role turns merged), so the fallback chain may mix modes. The client also:
+  - switches a `native` model to `json` for the rest of the process when its server rejects `tools` (HTTP 400 "does not support tools", vLLM "auto tool choice requires …"), retrying at once (`retry` event, `reason: tools_unsupported`);
+  - reads a native reply with no `tool_calls` but a call to a known tool in its `content` as that call (servers without a tool-call parser);
+  - removes `<think>…</think>` blocks from `content` (an unclosed block = empty reply, so the length retry applies).
 - **`finish` tool.** Every role has a `finish` tool whose argument schema is the role's output model. This is how structured output is produced in both tool modes.
-- **Context trimming.** When the estimated tokens exceed 70% of the model's context, replace the oldest tool results (never the system prompt, the user prompt, or the last 6 messages) with `[trimmed: <tool> <args summary>]`.
+- **Context trimming.** The prompt budget is 70% of the smallest window in the job's fallback chain, where a model's window is its `context`, or its provider's `tokens_per_minute` when smaller (one request must fit it). When the estimate exceeds the budget, oldest first (never the system prompt, the user prompt, or the last 6 messages): replace tool results with `[trimmed: <tool> <args summary>]`, and replace `content`/`search`/`replace` strings over 200 characters in earlier `write_file`/`edit_file` call arguments with `[trimmed: <n> characters]` (the arguments stay valid JSON), until it fits.
+- **Tool result cap.** One tool result is cut at `min(16000, budget × 4 / 4)` characters (a quarter of the budget), ending with "… (truncated, N more characters; ask for less, e.g. a smaller line range)".
 - **Schemas without server-side limits.** Tool and `finish` schemas are sent through `tools/registry.relax_schema`: `minimum`/`maximum`, `enum`/`const`, lengths, item counts, `pattern`, `format` and `additionalProperties: false` are removed and written into the property description instead ("max 3", `one of: "a", "b"`), so a provider never rejects a request over them. Code enforces them: tool handlers clamp and say so in the result (`(depth clamped to 3)`, `(start_line clamped to 1)`); `finish` arguments are validated by pydantic and repaired.
 - **Rejected tool call.** `ToolCallRejected` (§9.2) counts as a step and appends a user message with the provider's error text ("The provider rejected your last tool call before it ran: … Call the tool again with arguments that match its schema exactly, or call finish."); a second rejection in a row ends the job `error`. Any other `ModelCallFailed` ends the job `error` at once. `ModelUnavailable` propagates to the orchestrator.
 - **Repeated tool calls.** A tool call whose name + normalised arguments (key order, whitespace, `./x` = `x`, `list_files` path defaults to `.`) equal the previous call's is not run; its result is "You already have this result; use it or finish." A call whose result equals the previous call's result gets the same text instead of the result. Each counts as a repeat; the 4th repeat in a job ends it `error`. Denied calls and `finish` are not repeats (denials have their own limit of 5).
@@ -738,7 +747,7 @@ def chat(model: str, messages: list, tools: list | None, mode: str, role: str, r
 - Resolves logical model → provider, id, settings.
 - Acquires the provider's rate-limit token (token bucket refilled at `requests_per_minute`) and concurrency slot (`max_concurrent`).
 - If the provider sets `tokens_per_minute`: waits until the request's estimate — estimated prompt tokens (4 chars ≈ 1 token, messages + tool schemas) + the request's `max_tokens` — fits next to the tokens used in the last 60 s (sliding window, FIFO like the bucket). After the reply, the estimate is replaced by the actual `usage` (`prompt_tokens + completion_tokens`, estimated if absent); a request that failed counts its estimated prompt only. A request larger than the whole limit waits for an empty window and is sent anyway. The wait is included in `model_call` `detail.rate_wait_ms`.
-- **`max_tokens` cap** (provider with `tokens_per_minute`): before sending, `max_tokens` is lowered to `tokens_per_minute − estimated prompt tokens` if larger (never raised), so one request always fits the limit (some providers, e.g. Groq, reject a request whose prompt + `max_tokens` exceeds it). The cap never goes below 512. If the prompt alone leaves less than 512, nothing is sent: `chat()` raises `ContextTooLargeForProvider` (model, provider, prompt estimate, limit) at once, with no retry or fallback, and writes an `error` event (`detail.reason: context_too_large_for_provider`). The agent loop (§8.2) catches it, trims the context and calls again.
+- **`max_tokens` cap**: before sending, `max_tokens` is lowered to `min(context, tokens_per_minute) − estimated prompt tokens` if larger (small open-weight servers such as vLLM reject prompt + `max_tokens` over the context) (never raised), so one request always fits the limit (some providers, e.g. Groq, reject a request whose prompt + `max_tokens` exceeds it). The cap never goes below 512. If the prompt alone leaves less than 512, nothing is sent: `chat()` raises `ContextTooLargeForProvider` (model, provider, prompt estimate, limit, `limit_name`: `context` or `tokens_per_minute`) at once, with no retry or fallback, and writes an `error` event (`detail.reason: context_too_large_for_provider`). The agent loop (§8.2) catches it, trims the context and calls again.
 - Sends `POST {base_url}/chat/completions` with `temperature` 0.2 (mapper, builder, planner, reviewer, fixer) or 0.4 (analyst, tester), `max_tokens` from config or 4096.
 - Records tokens from `usage`; if absent, estimates with 4 chars ≈ 1 token and marks `estimated: true`.
 - Computes cost from `price_in`/`price_out` (per million tokens).
@@ -937,6 +946,9 @@ A background thread started by `run` (`reporting/status.StatusReporter`). It rep
 1. Load `state.json` (read only; the orchestrator stays the only state writer).
 2. Render the template from AC-15.1 using local time `HH:MM`. `task: <n> of <total>` is `min(merged + 1, total)` while building and `<total> of <total>` when no task is left; the title is the current task's, or the phase name (e.g. `final gate`, `done`) when idle. `tests:` always shows the full suite (baseline tests plus tests added by builders) so the number never jumps; hidden-test results are shown on the dashboard and in `summary.md`. `cost:` two decimals. `station:` is `state.station`, or the phase name when it is null. `stuck on:` is `state.stuck_on` or `nothing`.
 3. Write `status.md`, append to `status.log` (entries separated by a `---` line), print to console, emit a `status_report` event (`detail.text` = the report), and if enabled, post as a GitHub issue comment (M10). A status error never stops the run.
+4. If `status.report_url` is set, POST `status_payload` as JSON (10 s timeout): `team, run_id, at, stage, station, tasks_done, tasks_total, current_task, tests_passing, tests_total, commits, cost_usd, tokens_in, tokens_out, elapsed_minutes, stuck_on, change_requests, human_inputs, human_input_log, status_text`. The event gets `posted: true|false` and `post_error` (the URL is never written to events; it may carry a token). The organisers' exact protocol arrives on Saturday morning: adapt `status_payload` / `http_post` only.
+
+**Human inputs (AC-12.5).** `reporting.status.human_inputs` lists every human input from `events.jsonl`: operator answers (`answer` with `by: operator`), change requests, resumes and STOPs. It goes into the posted payload and a `## Human inputs` section of `summary.md`. Starting the run is the intent, not counted.
 
 `stuck_on` is set by the orchestrator when: a model is unavailable, a question is open, a task is on its last builder run, or a budget is above 80%.
 
@@ -961,6 +973,7 @@ Every run-scoped endpoint takes an optional `?run=<run_id>` (body field `run` fo
 | `GET /api/runs` | every run (id, phase, started/updated) newest first, plus the default run |
 | `GET /api/report?compare=<id,id>` | `{report, compare}`: the §6.14 report and, when `compare` is given, one `CompareRow` per run (this run first) |
 | `POST /api/runs` `{ticket_text, repo_path, create_project}` | New run (below); returns `{launch_id}` |
+| `POST /api/rerun` `{run}` | Rerun: a New run (same checks and launch) with `runs/<id>/ticket.md` and `inputs.json` `repo_source`; 400 if either is missing; returns `{launch_id}`. The live page shows **Rerun** once the run has ended |
 | `GET /api/launch/<launch_id>` | `{status: starting|started|exited, run_id, returncode, log_tail}` |
 
 The live page shows: a station strip (highlight current), task table (id, title, status, builder runs, review rounds), tester status, counters (tests, hidden, commits, tokens, cost, elapsed), latest status block, live event log (last 50, colour by type), question cards with option buttons and an answer box, screenshot thumbnails, a run picker, a link to the run report and the New run form. Polls every 3 s. Resume is a CLI action (`factory run --resume <id>`), shown as a copyable command on the page. All model- or ticket-derived text is inserted as text, never HTML.
@@ -1053,6 +1066,7 @@ Write at least 4 practice tickets: one API feature, one UI page that must work o
 | `factory run … --run-id-file FILE` | (hidden; used by the dashboard New run) write the run id to FILE as soon as it exists |
 | `factory answer <run_id> <qid> "<text>"` | Answer a question |
 | `factory stop <run_id>` | Graceful stop |
+| `factory change <run_id> FILE` | Send a change request into a run (§5.3); a done or stopped run absorbs it on `--resume` |
 | `factory dashboard [--run <run_id>] [--port N]` | Control screen (127.0.0.1); without `--run` it shows the newest run |
 | `factory eval [...]` | Practice evaluation |
 | `factory status <run_id>` | Print latest status report (rendered from state if no report was written yet) |
@@ -1091,7 +1105,7 @@ Required pytest suites (they make the safety claims real):
 - `test_integrity.py`: removed test line, added skip marker, CI file change, deleted test file → violations.
 - `test_ratchet.py`: baseline subset logic, generic runner fallback.
 - `test_plan_validation.py`: cycles, missing coverage, contract dependency rule.
-- `test_json_tool_mode.py` (only if json mode is built): messy model outputs (fences, prose around JSON, trailing commas) parse; garbage returns a parse error.
+- `test_tool_text.py`: messy model outputs (fences, prose around JSON, trailing commas, string args, braces in strings) parse; unknown tool / no call return a parse error; history rewriting; json mode sends no `tools`; native text fallback; automatic switch on "does not support tools" and on vLLM without a tool parser; `<think>` stripping.
 - `test_resume.py`: kill after builder step; resume completes without redoing finished stations.
 - `test_e2e_fake.py`: full run on a tiny fixture repo with FakeLLM in under 2 minutes (NFR-9).
 - `test_status.py`: exact status format, including idle and done states.
@@ -1223,7 +1237,7 @@ Choices made in M1 (model client, doctor) beyond the text above.
 - **Reasoning models:** a separate reasoning field in the reply (`reasoning`, `reasoning_content`, `thinking`) is ignored: only `content` and `tool_calls` are kept, sent back in the history or counted in token estimates.
 - **Truncated empty reply:** no content, no tool call and `finish_reason: length` (the model spent `max_tokens` thinking) is retried once, with no wait, with double `max_tokens`, capped by the model's `context` minus the estimated prompt tokens (`retry` event, `reason: length`, `detail.max_tokens`). If it cannot grow or is truncated again, next model.
 - **Empty reply** (any other): retried once with the reminder as an extra user message (not saved in the history); a second empty reply is returned to the caller, which counts it as a step.
-- **Fallback chain:** the requested model, then `default.fallbacks` in order (duplicates dropped). A model whose `tool_mode` is not `native` is skipped with a fallback event, since json mode is not built.
+- **Fallback chain:** the requested model, then `default.fallbacks` in order (duplicates dropped). Models may use either tool mode (§8.2, §23.14).
 - **Events:** the client writes `model_call` (one per answered request, `model` = logical name, `detail` has `model_id`, `provider`, `estimated`, `rate_wait_ms`), `retry` (`detail.reason` ∈ `rate_limit, server, context_length, length, empty_response`) and `fallback` (`from`, `to`, `reason`) to `runs/<run_id>/events.jsonl`; `run_id` None (doctor) writes nothing. The agent loop must not write a second `model_call`. `ChatResponse` tokens and cost sum every billed request of the call.
 - **Rate limiter:** the bucket holds one token, so requests are spaced 60/rpm seconds apart (no burst). A concurrency slot is held only during the HTTP request, not during backoff sleeps.
 - **Cache:** a hit returns tokens and cost 0 and `cached: true`; empty replies are not cached; doctor pings never use it.
@@ -1363,3 +1377,37 @@ The first real run failed in the Mapper: the model called `list_files` with `dep
 - **`npm --prefix frontend run dev`** serves the page with hot reload and proxies `/api` and `/screenshots` to a running `factory dashboard` on 127.0.0.1 at `FACTORY_DASHBOARD_PORT` from the repo-root `.env` (default 8765; `uv run --env-file .env factory dashboard` starts the backend on the same port), rewriting `Host` and `Origin` so the §15 loopback checks still pass.
 - **Replaced** `static/index.html`, `report.html`, `shell.js`, `shell.css`. `DashboardContext.static_dir` (default `dashboard/static`) lets tests serve a fake build.
 - **Tests.** `test_dashboard.py::test_pages_serve_the_react_build_or_say_how_to_build` (503 without a build, the same `index.html` for `/` and `/report`, assets under `/static/`). The React code itself has no unit tests; `tsc --noEmit` runs on every build and the views were checked in a browser (light, dark, 390 px phone width).
+
+### 23.13 Small context windows (open-weight models)
+- **Prompt budget from the real window.** §8.2 trimming used 70% of `context` only; with Groq (`tokens_per_minute` 8000, context 131072) it never fired and every prompt over the tokens-per-minute limit went through `ContextTooLargeForProvider`, which trims everything older than the last 6 messages at once. The budget now uses `llm.client.prompt_window` (min of context and tokens_per_minute) over the whole fallback chain, so trimming is gradual and a smaller fallback is never sent a prompt sized for the first model.
+- **`max_tokens` capped by context too** (§9.1), not only by tokens_per_minute.
+- **Old write payloads trimmed.** File text the builder wrote stayed in the history for the whole job; earlier `write_file`/`edit_file` payloads are now trimmed with tool results.
+- **Tool result cap scales** with the budget (a quarter of it, at most 16000 characters). Trimmed results keep the args summary (`[trimmed: read_file {"path": …}]`), using the same `tool_call_labels` as `trim_tool_results`.
+- **New run form** (§15): the Start button is never disabled; empty ticket/path, a path that is not a git repo, or an unticked "Create new project here" are shown as messages under the field on submit. The debounced repo-path check (§23.9) is back in the React view. Fixed: under React StrictMode (dev) the view's `alive` ref stayed false after the double mount, so `busy` was never reset and the button stayed disabled after the first click.
+- **Tests.** `test_native_engine.py` (result cap from a small tokens_per_minute; old write payloads trimmed, files on disk whole), `test_llm_client.py` (context cap; prompt too large for context not sent), `test_dashboard.py` path-check test pointed at the React source.
+
+### 23.14 Model agnostic tool calling
+- **json tool mode built** (§8.2): it was configurable but refused by the client and by doctor, and the engine always asked for `native`, so a model without native tool calling (many open-weight models on Ollama, llama.cpp, or vLLM without `--tool-call-parser`) could not run the factory. The mode is now per model (`LLMClient.tool_mode`); `chat()`'s `mode` argument is kept for the §9.1 signature and ignored.
+- **Automatic detection** instead of a Models page field: a server that rejects `tools` switches that model to json mode for the process; `tool_mode: json` in `factory.yaml` forces it.
+- **Native text fallback** and **`<think>` stripping** as in §8.2. `ChatResponse.tool_error` carries the parse error to the agent loop's nudge.
+- Doctor pings json-mode models like any other (it no longer fails them).
+- **Trained-in tool names** (amends §9.2 `tool_use_failed` row and §23.10): open-weight models call tool names they were trained on (Llama `json`, gpt-oss `functions.read_file` / `repo_browser.open_file`); Groq rejects these with HTTP 400 "attempted to call tool 'json' which was not in request.tools". No API lists a model's trained-in names, so `tool_text.resolve_tool_name` maps a name to an *offered* tool (namespace dropped, case ignored, a fixed alias table, e.g. `json`/`final_answer` → `finish`, `open_file`/`cat` → `read_file`, `grep` → `search`); it never resolves to a tool the role was not given, and the registry still checks every call. Used for native `tool_calls`, text calls (also `<function=name>{…}</function>`), and the `failed_generation` of a provider rejection: when only the name was wrong, that call is used instead of raising. A model's **second** `ToolCallRejected` in the process switches it to json mode and retries at once (the provider then stops validating its calls); the first still goes to the agent loop. The loop's rejection note lists the role's tool names.
+
+### 23.15 Buildathon brief alignment (change request, central status URL, human inputs)
+- **Why.** The final event brief adds three things REQUIREMENTS v1.1 did not have: a change request sent in midway that the factory must absorb (FR-22), progress reported to a central URL every few minutes (AC-15.3), and every human input reported (AC-12.5).
+- **Change request in the same run** (§5.3), not a chained second run: mapping and baseline are reused, merged work is kept, and the trail stays in one run directory. Unmerged tasks are dropped rather than kept, because the new spec may change their scope; their branches, transcripts and task folders stay as the trail, and new task ids never reuse them.
+- **No dashboard button** for change requests yet; the CLI is the one way in (`factory change`). A failed run cannot absorb one (it is not resumable).
+- **`summary.md` coverage marks** use each merged task's `covers`; a task merged before a CR keeps the AC ids of the spec it was built for, which the new spec may have renumbered.
+- **Central URL**: no auth header (the protocol is unknown until Saturday); a token in the URL query works and is kept out of events.
+- **Tests.** `test_change_request.py` (done run absorbs a CR on resume and builds only the new task; absorb drops unmerged tasks and is idempotent; empty CR refused; CLI), `test_status.py` (payload posted, failed post never stops the report and hides the URL, no URL no post), `test_plan_validation.py` (re-plan ids and coverage).
+
+
+### 23.16 Windows host fixes (first live end-to-end run on Windows)
+Found by running a practice ticket end to end on Windows (Claude answering as the model through a local OpenAI-compatible relay).
+- **Venv layout** (§10.5): `sandbox/env.VENV_BIN` is `.venv/Scripts` on Windows, `.venv/bin` elsewhere; `runner.VENV_CREATE` uses `python` on Windows (`python3` is a Store stub there). Used by install detection, `workdir_env` and `request_dependency`.
+- **Executable lookup** (§10.2): on Windows `Popen` searches the parent's PATH, not the scrubbed env's, so `execute` resolves `argv[0]` against the env PATH (or the cwd for a relative path) first. Still no shell.
+- **Env allowlist** (§10.3): on Windows also `SYSTEMROOT`, `SYSTEMDRIVE`, `WINDIR`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP` (no secrets; without `SYSTEMROOT` sockets fail, so pip could not install).
+- **Worktree dependency links** (§10.5): a symlink needs admin or Developer Mode on Windows; the fallback is a directory junction. Links are removed (`unlink_dependency_dirs`) before `git worktree remove`, so the delete never follows a junction into the clone's real `.venv`/`node_modules`.
+- **Baseline env** (all platforms): the baseline's test env is built after the install step, so the new `.venv` is on PATH. Before, the baseline ran without the project's pytest and recorded nothing, which left the ratchet (AC-0) with no baseline tests to enforce.
+- **Repeat guard** (§8.2): an identical result from `write_file`/`edit_file` is not treated as a repeat (two different edits both say "edited <path> (1 replacement)").
+- **Integrity feedback** (§11.3): `removed_test_line` now names the first removed line and says that existing test lines, imports included, must stay unchanged.

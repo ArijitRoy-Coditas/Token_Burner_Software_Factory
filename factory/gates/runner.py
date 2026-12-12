@@ -8,6 +8,7 @@ recording ``baseline.json`` (§11.2) for the ratchet.
 """
 
 import json
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -18,6 +19,7 @@ from typing import Any
 
 from factory.models import Baseline, Commands, Runner
 from factory.sandbox.commands import execute, tail
+from factory.sandbox.env import VENV_BIN
 
 JUNIT_DIR = ".factory"
 
@@ -160,7 +162,9 @@ _PY_LOCKFILES: tuple[tuple[str, str], ...] = (
     ("poetry.lock", "poetry install --no-interaction --all-extras"),
     ("Pipfile.lock", "pipenv install --dev --deploy"),
 )
-VENV_CREATE = "python3 -m venv .venv"
+# Windows has no python3 (only a Microsoft Store stub of that name).
+VENV_CREATE = "python -m venv .venv" if os.name == "nt" else "python3 -m venv .venv"
+VENV_PYTHON = f"{VENV_BIN}/python"
 
 
 def _js_install(repo: Path) -> list[str]:
@@ -180,7 +184,7 @@ def _py_install(repo: Path) -> list[str]:
     if not requirements:
         return []
     files = " ".join(f"-r {name}" for name in requirements)
-    return [VENV_CREATE, f".venv/bin/python -m pip install --disable-pip-version-check -q {files}"]
+    return [VENV_CREATE, f"{VENV_PYTHON} -m pip install --disable-pip-version-check -q {files}"]
 
 
 def detect_install(repo: Path) -> list[str]:

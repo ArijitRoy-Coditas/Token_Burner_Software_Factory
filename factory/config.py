@@ -96,6 +96,8 @@ class LimitsConfig(_Section):
 class StatusConfig(_Section):
     every_seconds: Positive = 180
     post_to_github_issue: bool = False
+    # central progress URL (organisers' scoreboard): each report is POSTed there as JSON (§14)
+    report_url: Annotated[str | None, Field(pattern=r"^https?://\S+$")] = None
 
 
 class UiChecksConfig(_Section):

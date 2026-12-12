@@ -121,10 +121,11 @@ def test_partial_usage_estimates_the_missing_part(tmp_path: Path) -> None:
     assert (response.tokens_in, response.tokens_out, response.estimated) == (77, 1, True)
 
 
-def test_json_mode_is_an_extension_point(tmp_path: Path) -> None:
-    with make_client(make_config(tmp_path), Router(main_test=[ok()])) as client:
-        with pytest.raises(NotImplementedError):
-            client.chat("strong", MESSAGES, None, "json", "builder", None)
+def test_mode_argument_does_not_override_the_models_tool_mode(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()])
+    with make_client(make_config(tmp_path), router) as client:
+        client.chat("strong", MESSAGES, None, "json", "builder", None)  # json mode is per model (tool_text tests)
+    assert len(router.requests) == 1
 
 
 def test_no_events_without_run_id(tmp_path: Path) -> None:
@@ -693,3 +694,22 @@ def test_ping_reports_tpm_too_small(tmp_path: Path) -> None:
     with make_client(_cap_config(tmp_path, tpm=100), router) as client:
         result = client.ping("strong")
     assert not result.ok and "tokens_per_minute" in result.detail and router.requests == []
+
+
+# --- max_tokens cap from the model's context (small open-weight models) -----
+
+
+def test_cap_fits_prompt_plus_max_tokens_in_context(tmp_path: Path) -> None:
+    router = Router(second_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None), router) as client:
+        _chat(client, model="other", messages=_prompt(5000))  # context 8000, default max_tokens 4096
+    assert router.bodies()[0]["max_tokens"] == 3000
+
+
+def test_prompt_too_large_for_context_is_not_sent(tmp_path: Path) -> None:
+    router = Router(main_test=[ok()], second_test=[ok()])
+    with make_client(_cap_config(tmp_path, tpm=None), router) as client:
+        with pytest.raises(ContextTooLargeForProvider) as info:
+            _chat(client, model="other", messages=_prompt(8000 - MIN_MAX_TOKENS + 1))
+    assert router.requests == []
+    assert info.value.limit_name == "context" and "'other''s context 8000" in str(info.value)

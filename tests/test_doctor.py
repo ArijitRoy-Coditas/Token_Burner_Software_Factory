@@ -66,13 +66,13 @@ def test_failing_model_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert "404" in checks[1].detail and not passed(checks)
 
 
-def test_json_tool_mode_model_fails(tmp_path: Path) -> None:
+def test_json_tool_mode_model_is_pinged(tmp_path: Path) -> None:
     raw = _fake_raw(tmp_path)
     raw["models"]["m"]["tool_mode"] = "json"
     config = FactoryConfig.model_validate(raw)
     with make_client(config, Router()) as client:
         [check] = check_models(config, client)
-    assert check.status == "fail" and "json" in check.detail
+    assert check.status == "ok"
 
 
 # --- binaries ---------------------------------------------------------------

@@ -13,7 +13,12 @@ One client per process. ``chat()`` tries the requested model, then each of
 - HTTP 400 "tool call validation failed" / ``tool_use_failed`` (the provider
   checked the *model's* tool call against our schema and rejected it): raise
   ``ToolCallRejected`` with the provider's message at once; the agent loop tells
-  the model what was wrong and retries the step once.
+  the model what was wrong and retries the step once. Two exceptions: a call
+  rejected only for its name (the model used a tool name it was trained on, e.g.
+  ``json``) whose ``failed_generation`` resolves to an offered tool is used as that
+  tool (``tool_text.salvage_tool_call``); and a model's second rejection in this
+  process switches it to json tool mode and retries at once, so the provider stops
+  validating its calls.
 - Any other HTTP 4xx, or the API key is not set: ``ModelCallFailed`` at once. No
   retry and **no fallback**: a bad key, an unknown model id or a malformed request
   is not an outage, so it must never become "all models unavailable" (§16 a).
@@ -31,6 +36,15 @@ otherwise (an empty reply cut off by length), ``ModelCallFailed``.
 
 A separate reasoning field in the reply (``reasoning``, ``reasoning_content``,
 ``thinking``) is ignored: it is never content, never sent back in the history.
+``<think>…</think>`` blocks inside ``content`` are removed too.
+
+Model agnostic tool calling (§8.2): a model's ``tool_mode`` is ``native`` (OpenAI
+``tools``) or ``json`` (tools described in the prompt, the call read back from the
+text, ``llm/tool_text.py``). A native model whose server rejects ``tools`` (HTTP 400
+"does not support tools", vLLM without a tool parser) is switched to json mode for
+the rest of the process and the request retried at once. A native reply that carries
+the call as text in ``content`` is read as that call. The history the agent loop
+keeps is always in the native shape, so a fallback may use another mode.
 
 Provider ``tokens_per_minute`` (§9.1): ``max_tokens`` is capped so the estimated
 prompt + ``max_tokens`` fits the limit (never below MIN_MAX_TOKENS). If the prompt
@@ -49,6 +63,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -63,6 +78,13 @@ from factory.llm.cache import ResponseCache, cache_key
 from factory.llm.fake import FakeLLM
 from factory.llm.pricing import cost_usd, estimate_completion_tokens, estimate_prompt_tokens
 from factory.llm.ratelimit import RateLimiter
+from factory.llm.tool_text import (
+    parse_tool_call,
+    resolve_tool_name,
+    salvage_tool_call,
+    strip_think,
+    to_text_messages,
+)
 from factory.models import EventType
 from factory.runstore import RunStore
 
@@ -89,8 +111,12 @@ _CONTEXT_RE = re.compile(
 )
 
 _TOOL_CALL_RE = re.compile(r"tool[ _]call validation failed|tool_use_failed", re.I)
+_NO_TOOLS_RE = re.compile(  # the server cannot take OpenAI ``tools`` for this model
+    r"does not support tools|tools? (?:are|is) not supported|not support(?:ed)? (?:for )?"
+    r"(?:tools|tool calling|function calling)|auto\W{0,2} tool choice requires|"
+    r"function calling is not (?:enabled|supported)", re.I)
 
-FailureKind = Literal["rate_limit", "server", "context", "client", "tool_call"]
+FailureKind = Literal["rate_limit", "server", "context", "client", "tool_call", "no_tools"]
 OUTAGE_KINDS = frozenset({"rate_limit", "server"})  # the only failures that fall back / escalate
 
 
@@ -124,15 +150,20 @@ class ToolCallRejected(ModelCallFailed):
 
 
 class ContextTooLargeForProvider(Exception):
-    """The prompt leaves too little of the provider's ``tokens_per_minute`` for a reply.
-    Not sent and not retried: the caller must trim the context and call again."""
+    """The prompt leaves too little of the provider's ``tokens_per_minute`` (or of the
+    model's ``context``, whichever is smaller) for a reply. Not sent and not retried:
+    the caller must trim the context and call again. ``tokens_per_minute`` holds the
+    binding limit's value; ``limit_name`` says which one it is."""
 
-    def __init__(self, model: str, provider: str, prompt_tokens: int, tokens_per_minute: int, needed: int):
+    def __init__(self, model: str, provider: str, prompt_tokens: int, tokens_per_minute: int, needed: int,
+                 limit_name: str = "tokens_per_minute"):
+        owner = f"model {model!r}'s" if limit_name == "context" else f"provider {provider!r}'s"
         super().__init__(
             f"model {model!r}: estimated prompt of {prompt_tokens} tokens leaves "
-            f"{tokens_per_minute - prompt_tokens} of provider {provider!r}'s tokens_per_minute "
+            f"{tokens_per_minute - prompt_tokens} of {owner} {limit_name} "
             f"{tokens_per_minute}; a reply needs at least {needed}. Trim the context and retry."
         )
+        self.limit_name = limit_name
         self.model = model
         self.provider = provider
         self.prompt_tokens = prompt_tokens
@@ -160,6 +191,7 @@ class ChatResponse:
     cost_usd: float
     duration_ms: int
     cached: bool = False
+    tool_error: str | None = None  # json mode: why no tool call could be read from the reply
 
     @property
     def empty(self) -> bool:
@@ -181,10 +213,12 @@ class PingResult:
 class _Failure(Exception):
     """One failed request, classified for the §9.2 table."""
 
-    def __init__(self, kind: FailureKind, reason: str, retry_after: float | None = None):
+    def __init__(self, kind: FailureKind, reason: str, retry_after: float | None = None,
+                 generation: str = ""):
         super().__init__(reason)
         self.kind = kind
         self.retry_after = retry_after
+        self.generation = generation  # the rejected tool call as the model wrote it (tool_call only)
 
 
 class _ModelFailed(Exception):
@@ -227,6 +261,7 @@ class _Reply:
     duration_ms: int
     rate_wait_ms: int = 0
     finish_reason: str | None = None
+    tool_error: str | None = None
 
     @property
     def truncated_empty(self) -> bool:
@@ -267,15 +302,29 @@ def _summary(arguments: Any, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def trim_tool_results(messages: list[Message], keep_last: int = TRIM_KEEP_LAST) -> int:
-    """Replace every tool result older than the last ``keep_last`` messages with
-    ``[trimmed: <tool> <args summary>]``, in place. System and user prompts are
-    never tool results, so they stay. Returns how many results were trimmed."""
+def prompt_window(config: FactoryConfig, model: str) -> int:
+    """Tokens one request to ``model`` may use (prompt + reply): its context, or its
+    provider's ``tokens_per_minute`` when that is smaller (one request must fit it)."""
+    cfg = config.models[model]
+    tpm = config.providers[cfg.provider].tokens_per_minute
+    return min(cfg.context, tpm) if tpm else cfg.context
+
+
+def tool_call_labels(messages: list[Message]) -> dict[Any, str]:
+    """tool_call_id -> ``<tool> <args summary>``, so a trimmed result still says what it was."""
     calls: dict[Any, str] = {}
     for message in messages:
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
             calls[call.get("id")] = f"{function.get('name', 'tool')} {_summary(function.get('arguments', ''))}"
+    return calls
+
+
+def trim_tool_results(messages: list[Message], keep_last: int = TRIM_KEEP_LAST) -> int:
+    """Replace every tool result older than the last ``keep_last`` messages with
+    ``[trimmed: <tool> <args summary>]``, in place. System and user prompts are
+    never tool results, so they stay. Returns how many results were trimmed."""
+    calls = tool_call_labels(messages)
     trimmed = 0
     for i in range(max(0, len(messages) - keep_last)):
         message = messages[i]
@@ -312,6 +361,59 @@ def _assistant_message(content: Any, tool_calls: list[dict[str, Any]]) -> Messag
     return message
 
 
+def _read_tool_text(reply: _Reply, mode: str, tools: Tools) -> _Reply:
+    """Drop ``<think>`` blocks from the content; when the reply has no native tool call
+    but its text holds one for a known tool, make that the call. In json mode a reply
+    without a readable call gets ``tool_error`` (what the model must fix)."""
+    message = {**reply.message, "content": strip_think(reply.message.get("content"))}
+    names = _tool_names(tools)
+    if names and message.get("tool_calls"):
+        message["tool_calls"] = [_aliased(c, names) for c in message["tool_calls"]]
+    if tools and not message.get("tool_calls") and message["content"]:
+        found, error = parse_tool_call(message["content"], names)
+        if found is not None:
+            found["id"] = f"call_{uuid.uuid4().hex[:12]}"
+            message = {**message, "content": None, "tool_calls": [found]}
+        elif mode == "json":
+            reply.tool_error = error
+    reply.message = message
+    return reply
+
+
+def _tool_names(tools: Tools) -> set[str]:
+    return {str((t.get("function") or {}).get("name")) for t in tools or []}
+
+
+def _aliased(call: dict[str, Any], names: set[str]) -> dict[str, Any]:
+    """``call`` renamed to the offered tool its name stands for (servers that do not
+    validate pass a trained-in name like ``json`` through)."""
+    name = call["function"]["name"]
+    resolved = resolve_tool_name(name, names)
+    if resolved is None or resolved == name:
+        return call
+    return {**call, "function": {**call["function"], "name": resolved}}
+
+
+def _salvaged(failure: _Failure, tools: Tools) -> _Reply | None:
+    """A reply carrying the rejected call under the offered tool's name, or None."""
+    if failure.kind != "tool_call":
+        return None
+    found = salvage_tool_call(failure.generation, _tool_names(tools))
+    if found is None:
+        return None
+    found["id"] = f"call_{uuid.uuid4().hex[:12]}"
+    return _Reply(_assistant_message(None, [found]), None, 0)
+
+
+def _failed_generation(text: str) -> str:
+    try:
+        error = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        return ""
+    generation = error.get("failed_generation") if isinstance(error, dict) else None
+    return generation if isinstance(generation, str) else ""
+
+
 def _classify_status(status: int, text: str, retry_after: float | None) -> _Failure:
     snippet = " ".join(text.split())[:200]
     if status == 429:
@@ -319,7 +421,9 @@ def _classify_status(status: int, text: str, retry_after: float | None) -> _Fail
     if status >= 500:
         return _Failure("server", f"HTTP {status} {snippet}".strip())
     if status == 400 and _TOOL_CALL_RE.search(text):
-        return _Failure("tool_call", _provider_message(text))
+        return _Failure("tool_call", _provider_message(text), generation=_failed_generation(text))
+    if status == 400 and _NO_TOOLS_RE.search(text):
+        return _Failure("no_tools", f"HTTP 400 tools not supported: {snippet}")
     if status == 400 and _CONTEXT_RE.search(text):
         return _Failure("context", f"HTTP 400 context length: {snippet}")
     return _Failure("client", f"HTTP {status} {snippet}".strip())
@@ -410,6 +514,8 @@ class LLMClient:
         self.cache = cache
         self._writers: dict[str, EventWriter] = {}
         self._writers_lock = threading.Lock()
+        self._text_tools: set[str] = set()  # native models found not to take ``tools``: json mode
+        self._rejections: dict[str, int] = {}  # provider-rejected tool calls per model, this process
 
     def close(self) -> None:
         self._http.close()
@@ -436,11 +542,8 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> ChatResponse:
         """Send ``messages`` to ``model`` (falling back per §9.2). ``messages`` may be
-        trimmed in place after a context-length error. ``run_id`` None = no events."""
-        if mode != "native":
-            raise NotImplementedError(
-                f"tool mode {mode!r} is not built; only 'native' is (SPEC §8.2: json mode only if a model needs it)"
-            )
+        trimmed in place after a context-length error. ``run_id`` None = no events.
+        ``mode`` is kept for the §9.1 signature: each model's own tool mode applies."""
         call = _Call(role=role, run_id=run_id, task=task, station=station)
         chain = self.fallback_chain(model)
         reasons: list[str] = []
@@ -542,8 +645,6 @@ class LLMClient:
         self, name: str, messages: list[Message], tools: Tools, call: _Call, max_tokens: int | None
     ) -> ChatResponse:
         cfg = self.config.models[name]
-        if cfg.tool_mode != "native":
-            raise ModelCallFailed(name, f"tool_mode {cfg.tool_mode!r} is not built")
         cached = self._from_cache(name, cfg, messages, tools, call)
         if cached is not None:
             return cached
@@ -554,8 +655,10 @@ class LLMClient:
             try:
                 reply = self._attempt(name, cfg, messages + extra, tools, call.role, limit, None)
             except _Failure as failure:
-                self._recover(name, failure, messages, call, state)
-                continue
+                reply = _salvaged(failure, tools)
+                if reply is None:
+                    self._recover(name, failure, messages, call, state)
+                    continue
             response = self._account(name, cfg, messages + extra, tools, reply, call)
             if reply.truncated_empty:
                 limit = self._grow(name, cfg, limit, messages + extra, tools, call, state)
@@ -575,7 +678,16 @@ class LLMClient:
         raises _ModelFailed (next model); anything else raises ModelCallFailed /
         ToolCallRejected at once (no fallback, never an outage)."""
         if failure.kind == "tool_call":
-            raise ToolCallRejected(name, str(failure)) from failure
+            self._rejections[name] = self._rejections.get(name, 0) + 1
+            if self._rejections[name] < 2 or self.tool_mode(name) == "json":
+                raise ToolCallRejected(name, str(failure)) from failure
+            self._text_tools.add(name)  # the provider keeps refusing its calls: read them as text
+            self._emit_retry(call, name, "tool_calls_rejected", 0.0, {"error": str(failure), "tool_mode": "json"})
+            return
+        if failure.kind == "no_tools" and self.tool_mode(name) == "native":
+            self._text_tools.add(name)  # retried at once, with the tools in the prompt
+            self._emit_retry(call, name, "tools_unsupported", 0.0, {"error": str(failure), "tool_mode": "json"})
+            return
         if failure.kind == "context" and not state.trimmed:
             state.trimmed = True
             count = trim_tool_results(messages)
@@ -617,17 +729,18 @@ class LLMClient:
 
     def _capped_max_tokens(self, name: str, cfg: ModelConfig, messages: list[Message], tools: Tools,
                            limit: int) -> int:
-        """``limit`` capped so prompt + max_tokens fits the provider's tokens_per_minute.
-        Raises ContextTooLargeForProvider when the room left is below MIN_MAX_TOKENS
-        (or below ``limit``, if a request asks for less than that)."""
+        """``limit`` capped so prompt + max_tokens fits the model's context and the
+        provider's tokens_per_minute (small open-weight servers reject a request whose
+        prompt + max_tokens exceeds the context). Raises ContextTooLargeForProvider when
+        the room left is below MIN_MAX_TOKENS (or below ``limit``, if a request asks for less)."""
         tpm = self.config.providers[cfg.provider].tokens_per_minute
-        if tpm is None:
-            return limit
+        limit_name, cap = ("tokens_per_minute", tpm) if tpm is not None and tpm < cfg.context \
+            else ("context", cfg.context)
         prompt = estimate_prompt_tokens(messages, tools)
         needed = min(MIN_MAX_TOKENS, limit)
-        if tpm - prompt < needed:
-            raise ContextTooLargeForProvider(name, cfg.provider, prompt, tpm, needed)
-        return min(limit, tpm - prompt)
+        if cap - prompt < needed:
+            raise ContextTooLargeForProvider(name, cfg.provider, prompt, cap, needed, limit_name)
+        return min(limit, cap - prompt)
 
     def _retry_wait(self, failure: _Failure, retries: dict[str, int]) -> float | None:
         """Seconds to wait before the next try, or None when retries are used up."""
@@ -655,19 +768,25 @@ class LLMClient:
         provider = self.config.providers[cfg.provider]
         limit = max_tokens or cfg.max_tokens or DEFAULT_MAX_TOKENS
         max_tokens = self._capped_max_tokens(name, cfg, messages, tools, limit)
+        mode = self.tool_mode(name)
+        sent = to_text_messages(messages, tools) if mode == "json" and tools else messages
         if provider.type == "fake":
             start = self._clock()
-            message, usage = self._fakes[cfg.provider].reply(role, messages, tools)
-            return _Reply(message, usage, self._ms_since(start))
+            message, usage = self._fakes[cfg.provider].reply(role, sent, tools)
+            return _read_tool_text(_Reply(message, usage, self._ms_since(start)), mode, tools)
         payload: dict[str, Any] = {
             "model": cfg.id,
-            "messages": messages,
+            "messages": sent,
             "temperature": temperature_for(role),
             "max_tokens": max_tokens,
         }
-        if tools:
+        if tools and mode == "native":
             payload["tools"] = tools
-        return self._post(cfg.provider, provider, payload, timeout)
+        return _read_tool_text(self._post(cfg.provider, provider, payload, timeout), mode, tools)
+
+    def tool_mode(self, name: str) -> str:
+        """``json`` if configured, or learned for this model in this process; else ``native``."""
+        return "json" if self.config.models[name].tool_mode == "json" or name in self._text_tools else "native"
 
     def _post(self, name: str, provider: ProviderConfig, payload: dict[str, Any], timeout: float | None) -> _Reply:
         if not provider.base_url or not provider.api_key_env:
@@ -725,7 +844,9 @@ class LLMClient:
              "rate_wait_ms": reply.rate_wait_ms},
             tokens_in=tokens_in, tokens_out=tokens_out, cost_usd=cost, duration_ms=reply.duration_ms,
         )
-        return self._response(name, cfg, reply.message, call, reply.duration_ms)
+        response = self._response(name, cfg, reply.message, call, reply.duration_ms)
+        response.tool_error = reply.tool_error
+        return response
 
     def _response(self, name: str, cfg: ModelConfig, message: Message, call: _Call,
                   duration_ms: int, cached: bool = False) -> ChatResponse:

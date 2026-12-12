@@ -11,6 +11,7 @@ worktrees): a ``node_modules/`` ignore pattern does not match a symlink, so
 without this the commit before each gate (§11.1) would commit the link.
 """
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,6 +87,30 @@ def link_dependency_dirs(clone: Path, worktree: Path) -> list[str]:
         target = Path(worktree) / name
         if not source.is_dir() or source.is_symlink() or target.exists() or target.is_symlink():
             continue
-        target.symlink_to(source.resolve(), target_is_directory=True)
+        _link_dir(source.resolve(), target)
         linked.append(name)
     return linked
+
+
+def _link_dir(source: Path, target: Path) -> None:
+    try:
+        target.symlink_to(source, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi  # symlinks need admin or Developer Mode on Windows; a junction needs neither
+        _winapi.CreateJunction(str(source), str(target))
+
+
+def is_dir_link(path: Path) -> bool:
+    """A symlink, or a Windows junction (``is_symlink`` is False for those)."""
+    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+
+
+def unlink_dependency_dirs(worktree: Path) -> None:
+    """Drop linked dirs before a worktree is deleted, so the delete never follows a
+    junction into the clone's real ``.venv`` / ``node_modules``."""
+    for name in LINKED_DIRS:
+        link = Path(worktree) / name
+        if is_dir_link(link):
+            os.rmdir(link) if os.name == "nt" else link.unlink()

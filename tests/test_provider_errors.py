@@ -214,6 +214,19 @@ def test_identical_result_is_flagged(tmp_path: Path) -> None:
     assert _tool_results(tmp_path)[:2] == ["(empty)", REPEAT_MESSAGE]
 
 
+def test_same_result_of_two_different_edits_is_not_flagged(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\ny = 2\n")
+    fixtures = tmp_path / "fx"
+    write_fixture(fixtures, "builder", 1, {"tool_calls": [tool("edit_file", path="a.py", search="x = 1", replace="x = 3")]})
+    write_fixture(fixtures, "builder", 2, {"tool_calls": [tool("edit_file", path="a.py", search="y = 2", replace="y = 4")]})
+    write_fixture(fixtures, "builder", 3, {"tool_calls": [tool("finish", status="done", summary="ok")]})
+    result = engine_for(make_client(tmp_path, fixtures)).run(builder_job(repo))
+    assert result.status == "done"
+    assert REPEAT_MESSAGE not in _tool_results(tmp_path)[:2]
+
+
 def test_fourth_repeat_ends_the_job(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

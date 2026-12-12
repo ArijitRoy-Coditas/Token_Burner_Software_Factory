@@ -14,6 +14,8 @@ from pathlib import Path
 
 PASS_THROUGH = ("PATH", "LANG", "LC_ALL")
 PASS_IF_SET = ("JAVA_HOME", "GOPATH", "NODE_OPTIONS")
+if os.name == "nt":  # without SYSTEMROOT, Windows sockets (pip, npm, tests) fail; none of these are secrets
+    PASS_IF_SET += ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
 
 # env var -> subdirectory of the caches dir
 CACHE_DIRS = {
@@ -33,6 +35,8 @@ IN_PROJECT_VENVS = {"POETRY_VIRTUALENVS_IN_PROJECT": "true", "PIPENV_VENV_IN_PRO
 # Always set. PYTHONDONTWRITEBYTECODE: a gate's .pyc left in a worktree is trusted
 # by Python on a whole-second mtime + size check, so a quick same-size edit would
 # be tested as stale code; it would also be committed by commit-before-gate.
+# A venv keeps its executables in Scripts/ on Windows, bin/ elsewhere.
+VENV_BIN = ".venv/Scripts" if os.name == "nt" else ".venv/bin"
 FIXED_VARS = {"TERM": "dumb", "CI": "true", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
@@ -53,7 +57,7 @@ def workdir_env(workdir: Path, path: str | None) -> dict[str, str]:
     project pointing at the factory clone, and the worktree's code must win."""
     workdir = Path(workdir)
     venv, node_bin = workdir / ".venv", workdir / "node_modules" / ".bin"
-    prefix = [str(d) for d in (venv / "bin", node_bin) if d.is_dir()]
+    prefix = [str(d) for d in (workdir / VENV_BIN, node_bin) if d.is_dir()]
     env: dict[str, str] = {}
     if prefix:
         env["PATH"] = os.pathsep.join(prefix + ([path] if path else []))

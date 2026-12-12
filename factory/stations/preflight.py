@@ -61,8 +61,6 @@ def check_models(config: FactoryConfig, client: LLMClient) -> list[Check]:
         label = f"model {name}"
         if name not in used:
             checks.append(Check(label, "skip", f"{model.id}: not used by default or roles, not pinged"))
-        elif model.tool_mode != "native":
-            checks.append(Check(label, "fail", f"{model.id}: tool_mode {model.tool_mode!r} is not built yet"))
         else:
             result = client.ping(name)
             status: CheckStatus = "ok" if result.ok else "fail"

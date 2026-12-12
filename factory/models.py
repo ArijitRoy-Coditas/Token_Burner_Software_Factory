@@ -462,9 +462,14 @@ def _check_dependencies(tasks: Sequence[Task], allowed: set[str], scope: str) ->
 
 
 def validate_plan(
-    plan: Plan, criteria: Acceptance | Sequence[AcceptanceCriterion]
+    plan: Plan, criteria: Acceptance | Sequence[AcceptanceCriterion],
+    *, first_id: int = 1, require_coverage: bool = True,
 ) -> list[str]:
-    """Code validation of plan.json (§6.5, AC-5.2). Returns repair messages."""
+    """Code validation of plan.json (§6.5, AC-5.2). Returns repair messages.
+
+    A re-plan after a change request (§5.3) passes ``first_id`` (ids below it are
+    taken by earlier tasks) and, when merged work already covers part of the spec,
+    ``require_coverage=False``."""
     if isinstance(criteria, Acceptance):
         criteria = criteria.criteria
     tasks = plan.tasks
@@ -483,9 +488,13 @@ def validate_plan(
         unknown = [ac for ac in t.covers if ac not in known]
         if unknown:
             errors.append(f"{t.id} covers {', '.join(unknown)}, not in acceptance.json")
+    taken = [t.id for t in tasks if _task_number(t.id) < first_id]
+    if taken:
+        errors.append(f"{', '.join(taken)}: ids below T{first_id} are taken by earlier tasks; "
+                      f"number new tasks from T{first_id}")
     covered = {ac for t in tasks for ac in t.covers}
     for c in criteria:
-        if c.type in PLAN_COVERED_AC_TYPES and c.id not in covered:
+        if require_coverage and c.type in PLAN_COVERED_AC_TYPES and c.id not in covered:
             errors.append(f"{c.id} ({c.type}) is not covered by any task")
     errors += _check_contract_rule(tasks)
     return errors
@@ -794,6 +803,7 @@ class RunState(Contract):
     cost_usd: Annotated[float, Field(ge=0)] = 0.0
     final_gate_cycles: Count = 0
     ci_fix_cycles: Count = 0
+    change_requests: Count = 0  # change requests absorbed so far (§5.3)
     open_questions: list[str] = []
     stuck_on: str | None = None
     started_at: datetime
@@ -805,7 +815,7 @@ class RunState(Contract):
 EventType = Literal[
     "phase_change", "model_call", "retry", "fallback", "tool_call", "tool_denied",
     "gate_result", "review", "dependency", "commit", "merge", "question", "answer",
-    "decision", "budget_warning", "budget_exceeded", "error", "status_report",
+    "decision", "budget_warning", "budget_exceeded", "error", "status_report", "change_request",
 ]
 EVENT_TYPES: tuple[str, ...] = get_args(EventType)
 

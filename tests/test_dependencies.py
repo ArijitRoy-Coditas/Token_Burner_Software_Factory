@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from factory.sandbox.env import VENV_BIN
 from factory.stations import dependencies
 from factory.stations.dependencies import RejectedRequest, check_request, install_requested
 
@@ -93,10 +94,10 @@ def test_python_without_venv_never_installs_into_system_python(tmp_path: Path, n
 
 def test_python_with_venv_installs_into_the_venv(tmp_path: Path, no_execute: list[str]) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
-    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / VENV_BIN).mkdir(parents=True)
     _, ok = install_requested(_ctx(), tmp_path, {}, "requests", "2.32.3")
     assert ok
-    assert [shlex.split(c) for c in no_execute] == [[".venv/bin/python", "-m", "pip", "install", "requests==2.32.3"]]
+    assert [shlex.split(c) for c in no_execute] == [[f"{VENV_BIN}/python", "-m", "pip", "install", "requests==2.32.3"]]
 
 
 def test_npm_install_uses_the_plain_spec(tmp_path: Path, no_execute: list[str]) -> None:

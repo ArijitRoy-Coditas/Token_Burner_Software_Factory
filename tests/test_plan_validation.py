@@ -189,3 +189,12 @@ def test_at_most_twenty_tasks_in_total() -> None:
     existing = [task(f"T{i}") for i in range(1, 17)]
     new = [fix(f"T{i}") for i in range(17, 22)]
     assert "at most 20 tasks in total, this would make 21" in m.validate_fix_tasks(new, existing)
+
+
+def test_replan_after_change_request_numbers_from_first_id_and_relaxes_coverage() -> None:
+    p = plan(task("T4", covers=["AC-1"]), task("T5", deps=["T4"]))
+    assert m.validate_plan(p, CRITERIA, first_id=4, require_coverage=False) == []
+    errors = m.validate_plan(plan(task("T2")), CRITERIA, first_id=4, require_coverage=False)
+    assert any("number new tasks from T4" in e for e in errors)
+    # with coverage required, the uncovered criteria are still reported
+    assert any("not covered" in e for e in m.validate_plan(p, CRITERIA, first_id=4))

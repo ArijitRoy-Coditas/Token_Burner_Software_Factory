@@ -1,6 +1,6 @@
 # Saturday Runbook
 
-Hands-off rule: after the problem is revealed, nobody edits code. We may only start, watch, stop, restart (`--resume`) and answer the factory's questions.
+Hands-off rule: after the problem is revealed, nobody edits code. We may only start, watch, stop, restart (`--resume`), answer the factory's questions and pass on the organisers' change request. Every one of these is a human input; the factory reports each one (status posts, `summary.md`).
 
 ## Morning (before the reveal)
 
@@ -11,6 +11,7 @@ Hands-off rule: after the problem is revealed, nobody edits code. We may only st
    - `models`: the model ids offered. If only one, define one model and delete the `roles` overrides.
    - `limits.max_parallel_agents`: 1 unless the rate limit is generous and the eval showed parallel helps.
    - `github`: enable only if the codebase is on GitHub; put the tokens in `~/.config/factory/secrets.env`.
+   - `status.report_url`: the organisers' central progress URL. If their protocol differs from our JSON (SPEC §14), adapt `status_payload` in `factory/reporting/status.py` before the reveal.
 4. Get the codebase: `factory setup-repo <url>` (GitHub; then open the fork's Actions tab and enable workflows) or clone it yourself. The factory always works on its own copy, so this source stays untouched.
 5. `factory doctor --repo <path>`. Everything must be green. (The baseline is recorded at the start of the run.)
 6. Practice run on the real codebase with a tiny made-up ticket (for example "add a GET /health endpoint that returns {status: ok}"). Check: commits appear, status report every 3 minutes, dashboard works. No reset needed: the run used its own clone. Confirm `cache.enabled: false`.
@@ -28,6 +29,7 @@ Hands-off rule: after the problem is revealed, nobody edits code. We may only st
 | A question card | Answer it on the dashboard (or `factory answer <run_id> Q1 "..."`). Short and specific. |
 | `stuck on: rate limit` for > 5 min | Nothing; it backs off and falls back. If it lasts > 15 min, ask the organisers. |
 | The process crashed | `factory run --resume <run_id>`. |
+| The organisers send a change request | Paste it **exactly as given** into `cr.md`, then `factory change <run_id> cr.md`. A running run absorbs it before its next task; if the run already finished, also `factory run --resume <run_id>`. |
 | It looks stuck in a loop | Check events; budgets will end it. Only `factory stop <run_id>` if it is clearly broken, then `--resume`. |
 
 ## End

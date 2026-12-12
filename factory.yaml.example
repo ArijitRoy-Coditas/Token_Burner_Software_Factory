@@ -54,6 +54,7 @@ limits:
 status:
   every_seconds: 180
   post_to_github_issue: false
+  report_url: null               # organisers' central progress URL; each report is POSTed there as JSON (§14)
 
 ui_checks:
   enabled: true

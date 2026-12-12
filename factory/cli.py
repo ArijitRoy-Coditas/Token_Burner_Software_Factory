@@ -160,7 +160,8 @@ def _status_reporter(orch, cfg):  # noqa: ANN001, ANN202 - Orchestrator, Factory
     def echo(text: str) -> None:
         console.print(text, markup=False, highlight=False)
 
-    return StatusReporter(orch.store, cfg.status.every_seconds, events=orch.events, echo=echo)
+    return StatusReporter(orch.store, cfg.status.every_seconds, events=orch.events, echo=echo,
+                          report_url=cfg.status.report_url)
 
 
 def _start_dashboard(config: Path, cfg, run_id: str) -> None:  # noqa: ANN001 - FactoryConfig
@@ -230,6 +231,33 @@ def stop(
     store = _open_run(cfg, run_id)
     Path(store.stop_file).write_text("stop\n", encoding="utf-8")
     console.print(f"[yellow]STOP written for {escape(run_id)}; it will stop after the current job.[/yellow]")
+
+
+@app.command()
+def change(
+    run_id: Annotated[str, typer.Argument()],
+    file: Annotated[Path, typer.Argument(help="Markdown file with the change request.")],
+    config: ConfigOption = DEFAULT_CONFIG,
+) -> None:
+    """Send a change request into a run; it is absorbed before the run's next step."""
+    from factory.changes import submit_change
+
+    cfg = _load_no_env(config)
+    store = _open_run(cfg, run_id)
+    try:
+        n = submit_change(store, file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(EXIT_FAILURES)
+    phase = store.load_state().phase
+    console.print(f"[green]change request {n} saved for {escape(run_id)}.[/green]")
+    if phase in ("done", "stopped"):
+        console.print(f"the run is not running; absorb it with: factory run --resume {escape(run_id)}")
+    elif phase == "failed":
+        console.print("[yellow]the run failed and cannot absorb it; start a new run with the ticket "
+                      "plus this change request.[/yellow]")
+    else:
+        console.print("a running run absorbs it before its next task; a killed one on --resume.")
 
 
 @app.command()

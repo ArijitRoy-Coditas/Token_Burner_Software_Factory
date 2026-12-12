@@ -12,6 +12,11 @@ Resume (§5.3): a station is skipped when its output files exist and validate;
 still count), ``approved`` tasks merge next (idempotently). Run tokens carry over
 from ``state.json``. The run is resumable after a kill or a graceful ``STOP``; an
 exception inside a station ends the run as ``failed`` with a summary (§20).
+
+Change requests (§5.3, FR-22): before each step the next unabsorbed
+``change_requests/CR-<n>.md`` is folded in — appended to ``ticket.md``, the old
+spec/plan archived, unmerged tasks dropped — and the run goes back to
+``analysing``; the Planner then plans only the remaining work.
 """
 
 import json
@@ -22,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from factory import changes
 from factory.budgets import Budget
 from factory.config import FactoryConfig
 from factory.engines.base import AgentResult
@@ -41,7 +47,7 @@ from factory.questions import STOP_NOW, escalation_question
 from factory.questions import ask as ask_question
 from factory.reporting.report import write_report
 from factory.reporting.summary import append_decision, write_summary
-from factory.runstore import RunStore, read_model_or_none
+from factory.runstore import RunStore, atomic_write_text, read_model_or_none
 from factory.sandbox.env import scrubbed_env
 from factory.stations import analyst as analyst_station
 from factory.stations import baseline as baseline_station
@@ -57,6 +63,7 @@ from factory.vcs.local import LocalVCS
 INPUTS_FILE = "inputs.json"
 MODEL_RETRY_SECONDS = 120  # §16 (a) "keep waiting": retry every 2 minutes …
 MODEL_WAIT_SECONDS = 15 * 60  # … for up to 15 minutes
+CHANGE_PHASES = ("analysing", "planning", "building", "done")  # where a change request is absorbed
 
 _PHASE_STATION = {
     "preflight": "preflight", "intake": "intake", "mapping": "mapper",
@@ -156,6 +163,8 @@ class Orchestrator:
             "analysing": self._analysing, "planning": self._planning, "building": self._building,
         }
         while True:
+            if self._absorb_change():
+                continue
             phase = self.state.phase
             if phase in ("done", "failed", "stopped"):
                 return phase
@@ -212,7 +221,7 @@ class Orchestrator:
             baseline = baseline_station.run_baseline(
                 self.store, self.config, repo=repo, commands=commands,
                 install_env=scrubbed_env(self.sandbox_home, caches=self.caches),
-                test_env=scrubbed_env(self.sandbox_home, caches=self.caches, workdir=repo),
+                test_env=lambda: scrubbed_env(self.sandbox_home, caches=self.caches, workdir=repo),
                 events=self.events,
             )
             self.state.tests.baseline_passing = len(baseline.passing_tests)
@@ -237,6 +246,7 @@ class Orchestrator:
 
     def _planning(self) -> None:
         if read_model_or_none(self.store.plan_json, Plan) is None:
+            done_tasks, first_id = self._replan_inputs()
             acceptance = self._acceptance()
             outcome = planner_station.run_planner(
                 self.client, self.store, self.config, repo=self.store.repo_dir,
@@ -244,7 +254,7 @@ class Orchestrator:
                 acceptance=acceptance,
                 acceptance_text=Path(self.store.acceptance_json).read_text(encoding="utf-8"),
                 repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
-                env=self._git_env(), events=self.events,
+                env=self._git_env(), events=self.events, done_tasks=done_tasks, first_id=first_id,
             )
             self._account(outcome.result)
             if not outcome.ok:
@@ -372,6 +382,53 @@ class Orchestrator:
             self.state.tests.total = len(tests.all_ids)
         self._save()
 
+    # --- change requests (§5.3, FR-22) -------------------------------------
+
+    def _absorb_change(self) -> bool:
+        """Fold the next change request into the run. Every step is idempotent and
+        the state save is the commit point, so a kill half-way just redoes it."""
+        if self.state.phase not in CHANGE_PHASES or any(t.status == "approved" for t in self.state.tasks):
+            return False  # an approved task merges first; it is finished work
+        pending = changes.next_change(self.store, self.state.change_requests)
+        if pending is None:
+            return False
+        n, text = pending
+        ticket = Path(self.store.ticket_md)
+        body = ticket.read_text(encoding="utf-8")
+        section = changes.ticket_section(n, text)
+        if section not in body:
+            atomic_write_text(ticket, body.rstrip("\n") + "\n" + section)
+        archive = changes.archive_dir(self.store, n)
+        archive.mkdir(parents=True, exist_ok=True)
+        transcripts = Path(self.store.transcripts_dir)
+        for path in [Path(self.store.spec_md), Path(self.store.acceptance_json), Path(self.store.plan_json),
+                     *transcripts.glob("analyst-*"), *transcripts.glob("planner-*")]:
+            if path.exists():
+                path.replace(archive / path.name)
+        dropped = [t.id for t in self.state.tasks if t.status != "merged"]
+        self.state.tasks = [t for t in self.state.tasks if t.status == "merged"]
+        self.state.change_requests = n
+        self.state.current_task = None
+        self.state.stuck_on = None
+        self._plan_tasks = {}
+        self.events.emit("change_request", station=self.state.station, detail={
+            "n": n, "text": text[:1000], "from_phase": self.state.phase, "dropped_tasks": dropped})
+        append_decision(self.store, "orchestrator", f"absorbed change request {n}",
+                        f"re-analysing and re-planning; kept {len(self.state.tasks)} merged task(s), "
+                        f"dropped unmerged {', '.join(dropped) or 'none'}")
+        self._advance("analysing")
+        return True
+
+    def _replan_inputs(self) -> tuple[list[Task], int]:
+        """Merged tasks to keep and the first free task number, from the newest plan
+        archived by a change request (``[], 1`` on a first plan)."""
+        merged = {t.id for t in self.state.tasks if t.status == "merged"}
+        for n in range(self.state.change_requests, 0, -1):
+            old = read_model_or_none(changes.archive_dir(self.store, n) / "plan.json", Plan)
+            if old is not None:
+                return [t for t in old.tasks if t.id in merged], max(int(t.id[1:]) for t in old.tasks) + 1
+        return [], 1
+
     # --- blocking question (§16) -------------------------------------------
 
     def _maybe_ask_blocking_question(self, output) -> None:
@@ -461,10 +518,10 @@ class Orchestrator:
 
     def _init_task_states(self) -> None:
         self._load_plan()
-        if not self.state.tasks:
-            self.state.tasks = [
-                TaskState(id=t.id, title=t.title) for t in self._plan_tasks.values()
-            ]
+        known = {t.id for t in self.state.tasks}
+        new = [TaskState(id=t.id, title=t.title) for t in self._plan_tasks.values() if t.id not in known]
+        if new:  # a re-plan after a change request adds to the merged tasks
+            self.state.tasks += new
             self._save()
 
     def _task_state(self, task_id: str) -> TaskState:

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { getJSON, getText, postJSON, withRun } from "../api";
+import { getJSON, getText, postJSON, waitForLaunch, withRun } from "../api";
 import { usePoll } from "../hooks";
 import { pageUrl } from "../router";
 import { ENDED, fmtDur, money, n } from "../format";
@@ -10,13 +10,15 @@ const PHASES = ["preflight", "intake", "mapping", "analysing", "planning", "buil
 const POLL_MS = 3000;
 const KEEP_EVENTS = 50;
 
-export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRuns: boolean; onTitle: (t: string) => void }) {
+export function LiveView({ run, hasRuns, onTitle, onStarted }:
+  { run: string | null; hasRuns: boolean; onTitle: (t: string) => void; onStarted: (runId: string) => void }) {
   const [state, setState] = useState<RunState | null>(null);
   const [status, setStatus] = useState("");
   const [events, setEvents] = useState<FactoryEvent[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [shots, setShots] = useState<string[]>([]);
   const [error, setError] = useState("");
+  const [rerunning, setRerunning] = useState(false);
   const after = useRef(0);
 
   const poll = async () => {
@@ -55,13 +57,25 @@ export function LiveView({ run, hasRuns, onTitle }: { run: string | null; hasRun
     if (!confirm(`Stop run ${run} after the current job? It can be resumed later.`)) return;
     try { await postJSON("/api/stop", { run }); void poll(); } catch (e) { alert((e as Error).message); }
   };
+  const rerun = async () => {
+    if (!confirm(`Start a new run of the same ticket on the same repo as ${run}?`)) return;
+    setRerunning(true);
+    try {
+      const { launch_id } = await postJSON<{ launch_id: string }>("/api/rerun", { run });
+      const runId = await waitForLaunch(launch_id, () => true);
+      if (runId) onStarted(runId);
+    } catch (e) { alert((e as Error).message); }
+    setRerunning(false);
+  };
   const ended = ENDED.includes(state.phase);
   const elapsed = ((ended ? Date.parse(state.updated_at) : Date.now()) - Date.parse(state.started_at)) / 1000;
   const resume = `factory run --resume ${state.run_id}`;
 
   return (
     <div className="grid">
-      <Card wide title="Pipeline" actions={!ended && <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}>
+      <Card wide title="Pipeline" actions={ended
+        ? <button className="btn btn-primary" onClick={rerun} disabled={rerunning}>{rerunning ? "Starting…" : "Rerun"}</button>
+        : <button className="btn btn-danger" onClick={stop}>Stop (graceful)</button>}>
         <PhaseStepper phase={state.phase} />
         <div className="pipeline-foot">
           <div className="cmd-line"><span className="muted">Resume</span><code>{resume}</code><CopyButton text={resume} /></div>

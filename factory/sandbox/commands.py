@@ -15,6 +15,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from shutil import which as _which  # bound at import: tests patch shutil.which
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -87,6 +88,12 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
+def _windows_exe(name: str, cwd: Path, env: Mapping[str, str]) -> str:
+    if "/" in name or "\\" in name:
+        return _which(str(Path(cwd) / name)) or name
+    return _which(name, path=env.get("PATH") or env.get("Path")) or name
+
+
 def execute(
     command: str, cwd: Path, env: Mapping[str, str], timeout: float, max_lines: int = 200
 ) -> CommandResult:
@@ -97,6 +104,8 @@ def execute(
         return CommandResult(command, None, "", error=f"cannot parse command: {exc}")
     if not argv:
         return CommandResult(command, None, "", error="empty command")
+    if os.name == "nt":  # Windows looks argv[0] up in the parent's PATH and cwd, not env's / cwd=
+        argv[0] = _windows_exe(argv[0], cwd, env)
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=dict(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

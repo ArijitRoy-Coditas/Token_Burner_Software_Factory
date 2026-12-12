@@ -23,7 +23,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from factory.install import is_dir_link, unlink_dependency_dirs
 from factory.sandbox.commands import execute, tail
+from factory.sandbox.env import VENV_BIN
 
 if TYPE_CHECKING:
     from factory.stations.builder import BuildContext
@@ -34,9 +36,9 @@ _ADD_TAIL_LINES = 20
 def _copy_before_add(worktree: Path, name: str) -> None:
     """Replace a shared symlinked dependency dir with a real per-worktree copy."""
     link = worktree / name
-    if link.is_symlink():
+    if is_dir_link(link):
         source = link.resolve()
-        link.unlink()
+        unlink_dependency_dirs(worktree)
         if source.is_dir():
             shutil.copytree(source, link, symlinks=True)
 
@@ -92,7 +94,7 @@ def _add_command(worktree: Path, ecosystem: str, name: str, version: str | None)
             "this Python project has no .venv, and the factory never installs into the system Python"
         )
     pip_spec = f"{name}=={version}" if version else name
-    return f".venv/bin/python -m pip install {shlex.quote(pip_spec)}", ".venv"
+    return f"{VENV_BIN}/python -m pip install {shlex.quote(pip_spec)}", ".venv"
 
 
 def install_requested(

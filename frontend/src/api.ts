@@ -1,3 +1,5 @@
+import type { Launch } from "./types";
+
 // fetch helpers. Every POST is JSON: the dashboard refuses anything else (SPEC §15).
 
 export class ApiError extends Error {
@@ -37,6 +39,17 @@ export async function getText(url: string): Promise<string> {
 export const postJSON = <T>(url: string, body: unknown) =>
   fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
     .then((r) => parse<T>(r));
+
+/** Polls a New run / rerun launch until `factory run` has created its run; returns the run id (null if stopped). */
+export async function waitForLaunch(launchId: string, alive: () => boolean): Promise<string | null> {
+  while (alive()) {
+    const l = await getJSON<Launch>(`/api/launch/${launchId}`);
+    if (l.status === "started" && l.run_id) return l.run_id;
+    if (l.status === "exited") throw new Error(`factory run exited (code ${l.returncode}) before creating a run:\n${l.log_tail}`);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return null;
+}
 
 /** `path?run=<run>&…`, the run-scoped query every endpoint takes. */
 export function withRun(path: string, run: string | null, extra: Record<string, string | number> = {}): string {

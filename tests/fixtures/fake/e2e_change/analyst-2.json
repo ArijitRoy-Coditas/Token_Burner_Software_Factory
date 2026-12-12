@@ -1,0 +1,19 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "spec_md": "# Spec: Subtract and multiply\n\n## Goal\nAdd subtract and, per change request 1, multiply to the calculator.\n\n## Users and scenarios\nA developer calls subtract(a, b) or multiply(a, b).\n\n## Functional behaviour\n1. subtract(a, b) returns a - b (AC-1).\n2. multiply(a, b) returns a * b (AC-2).\n\n## API / data changes\nnone\n\n## UI changes\nnone\n\n## Rules that apply\nnone\n\n## Out of scope\nDivision.\n\n## Assumptions\nInputs are numbers.\n",
+        "acceptance": [
+          {"id": "AC-1", "statement": "subtract(a, b) returns a minus b", "type": "logic",
+           "source_quote": "The subtract function returns a minus b", "how_to_verify": "subtract(5, 3) == 2"},
+          {"id": "AC-2", "statement": "multiply(a, b) returns a times b", "type": "logic",
+           "source_quote": "The multiply function returns a times b", "how_to_verify": "multiply(4, 3) == 12"}
+        ],
+        "assumptions": ["Inputs are numbers."],
+        "blocking_question": null
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 150, "completion_tokens": 60}
+}

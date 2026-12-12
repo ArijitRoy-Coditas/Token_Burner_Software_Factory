@@ -124,3 +124,62 @@ def test_nudge_when_no_tool_call(tmp_path: Path) -> None:
     })
     result = engine_for(make_client(tmp_path, fixtures)).run(builder_job(repo))
     assert result.status == "done" and result.steps == 2
+
+
+# --- context budget for small windows (§8.2) ------------------------------------
+
+
+def _small_window_client(tmp_path: Path, fixtures: Path, *, context: int, tpm: int | None = None) -> LLMClient:
+    provider: dict = {"type": "fake", "scenario": SCENARIO}
+    if tpm is not None:
+        provider["tokens_per_minute"] = tpm
+    config = FactoryConfig.model_validate({
+        "team": "t", "home": str(tmp_path / "home"),
+        "providers": {"fake": provider},
+        "models": {"m": {"provider": "fake", "id": "fake/m", "context": context, "max_tokens": 256}},
+        "default": {"model": "m"},
+    })
+    client = LLMClient(config)
+    client._fakes["fake"] = FakeLLM(SCENARIO, root=fixtures)
+    return client
+
+
+def _messages(tmp_path: Path) -> list[dict]:
+    lines = (tmp_path / "transcript.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_tool_result_cap_scales_with_the_window(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "big.py").write_text("".join(f"line_{i} = {i}\n" for i in range(400)))
+    fixtures = tmp_path / "fx"
+    write_fixture(fixtures, "builder", 1, {"tool_calls": [tool("read_file", path="big.py")]})
+    write_fixture(fixtures, "builder", 2, {"tool_calls": [tool("finish", status="done", summary="s")]})
+    # tokens_per_minute 4000 < context: budget 2800 tokens, one result ≤ 2800 chars
+    client = _small_window_client(tmp_path, fixtures, context=128000, tpm=4000)
+    engine_for(client, read_file_max_lines=400).run(builder_job(repo))
+    [result] = [m for m in _messages(tmp_path) if m["role"] == "tool"][:1]
+    assert "truncated" in result["content"] and "smaller line range" in result["content"]
+    assert len(result["content"]) < 2800 + 200
+
+
+def test_old_write_payloads_and_results_are_trimmed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fixtures = tmp_path / "fx"
+    body = "x = 1\n" * 300  # ~1800 chars
+    for n in range(1, 5):
+        write_fixture(fixtures, "builder", n, {"tool_calls": [tool("write_file", path=f"f{n}.py", content=body)]})
+    write_fixture(fixtures, "builder", 5, {"tool_calls": [tool("finish", status="done", summary="s")]})
+    client = _small_window_client(tmp_path, fixtures, context=3000)  # budget 2100 tokens
+    engine = engine_for(client)
+    seen: list[list[dict]] = []
+    real_chat = engine._chat
+    engine._chat = lambda job, messages, schemas: (seen.append([dict(m) for m in messages]),  # type: ignore[method-assign]
+                                                   real_chat(job, messages, schemas))[1]
+    assert engine.run(builder_job(repo)).status == "done"
+    first = seen[-1][2]  # the first assistant turn, sent again with the last request
+    args = json.loads(first["tool_calls"][0]["function"]["arguments"])
+    assert args["path"] == "f1.py" and args["content"] == f"[trimmed: {len(body)} characters]"
+    assert all((repo / f"f{n}.py").read_text() == body for n in range(1, 5))  # the files themselves are whole

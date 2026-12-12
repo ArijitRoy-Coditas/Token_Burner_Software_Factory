@@ -32,7 +32,7 @@ export function App() {
   if (route.page === "new") view = <NewRunView onStarted={started} />;
   else if (route.page === "models") view = <ModelsView />;
   else if (route.page === "report") view = <ReportView key={run ?? ""} run={run} compare={route.compare} runs={runs?.runs ?? []} onTitle={setSubtitle} />;
-  else view = <LiveView key={run ?? ""} run={run} hasRuns={!!runs?.runs.length} onTitle={setSubtitle} />;
+  else view = <LiveView key={run ?? ""} run={run} hasRuns={!!runs?.runs.length} onTitle={setSubtitle} onStarted={started} />;
 
   return (
     <div className={`app ${drawerOpen ? "drawer-open" : ""}`}>

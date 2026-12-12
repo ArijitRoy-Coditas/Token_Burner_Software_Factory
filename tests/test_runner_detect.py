@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory.gates.runner import RUNNERS, detect, detect_build, detect_install, detect_runner
+from factory.gates.runner import RUNNERS, VENV_CREATE, VENV_PYTHON, detect, detect_build, detect_install, detect_runner
 
 
 def _write(repo: Path, files: dict[str, str]) -> Path:
@@ -60,7 +60,7 @@ def test_detect_combines(tmp_path: Path) -> None:
     assert detected.runner == "go" and detected.build == "go build ./..."
 
 
-PIP = ".venv/bin/python -m pip install --disable-pip-version-check -q"
+PIP = f"{VENV_PYTHON} -m pip install --disable-pip-version-check -q"
 
 
 @pytest.mark.parametrize("files,install", [
@@ -74,7 +74,7 @@ PIP = ".venv/bin/python -m pip install --disable-pip-version-check -q"
     ({"pyproject.toml": "", "poetry.lock": ""}, ["poetry install --no-interaction --all-extras"]),
     ({"Pipfile": "", "Pipfile.lock": ""}, ["pipenv install --dev --deploy"]),
     ({"requirements.txt": "", "requirements-dev.txt": ""},
-     ["python3 -m venv .venv", f"{PIP} -r requirements-dev.txt -r requirements.txt"]),
+     [VENV_CREATE, f"{PIP} -r requirements-dev.txt -r requirements.txt"]),
     ({"pyproject.toml": "[project]\nname='x'"}, []),  # no lockfile, no requirements: nothing
     ({"pom.xml": "<project/>"}, []),
     ({"go.mod": "module x"}, []),

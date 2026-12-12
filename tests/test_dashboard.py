@@ -231,6 +231,25 @@ def test_new_run_starts_factory_run_with_same_config(setup, tmp_path: Path,
     assert client.get("/api/launch/000000000000").status_code == 404
 
 
+def test_rerun_starts_same_ticket_on_same_repo(setup, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    resp = client.post("/api/rerun", json={"run": store.run_id})
+    assert resp.status_code == 400 and launcher.calls == []  # no inputs.json yet
+    repo = tmp_path / "target"
+    init_repo(repo, {"a.py": "x = 1\n"})
+    Path(store.ticket_md).write_text("# Same ticket\n", encoding="utf-8")
+    (store.run_dir / "inputs.json").write_text(json.dumps({"repo_source": str(repo)}), encoding="utf-8")
+    resp = client.post("/api/rerun", json={"run": store.run_id})
+    assert resp.status_code == 200, resp.text
+    ticket = ctx.home / "launches" / resp.json()["launch_id"] / "ticket.md"
+    assert ticket.read_text(encoding="utf-8") == "# Same ticket\n"
+    argv = launcher.calls[0][0]
+    assert argv[argv.index("--repo") + 1] == str(repo.resolve())
+    assert client.post("/api/rerun", json={"run": "nope"}).status_code == 404
+
+
 def test_new_run_refuses_missing_api_key(setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, client, _, launcher = setup
     monkeypatch.delenv("FACTORY_TEST_DASH_KEY", raising=False)
@@ -385,7 +404,8 @@ def test_repo_check_never_runs_the_repos_fsmonitor(setup, tmp_path: Path) -> Non
     assert not marker.exists()
 
 
-def test_new_run_page_checks_the_path_as_you_type(setup) -> None:
-    _, client, _, _ = setup
-    page = client.get("/").text
-    assert "/api/repo-check" in page and "setTimeout(checkRepoPath, 400)" in page
+def test_new_run_page_checks_the_path_as_you_type() -> None:
+    # the page is a React shell; the debounced check lives in the New run view's source
+    view = (Path(__file__).resolve().parents[1] / "frontend/src/views/NewRunView.tsx").read_text(encoding="utf-8")
+    assert "/api/repo-check" in view and "}, 400);" in view
+    assert "disabled=" not in view  # problems are shown as messages; the Start button stays enabled

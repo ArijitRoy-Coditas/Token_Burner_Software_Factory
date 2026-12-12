@@ -97,3 +97,26 @@ def test_link_skips_missing_and_existing(tmp_path: Path) -> None:
     assert link_dependency_dirs(clone, wt) == []  # node_modules exists, no .venv in the clone
     assert not (wt / "node_modules").is_symlink() and not (wt / ".venv").exists()
     assert link_dependency_dirs(clone, wt) == []  # idempotent
+
+
+def test_baseline_test_env_is_built_after_the_install(tmp_path: Path) -> None:
+    """The env must see the .venv the install step creates (else pytest is not on PATH)."""
+    from factory.models import Commands
+    from factory.runstore import RunStore
+    from factory.stations.baseline import run_baseline
+    from tests.e2e_helpers import make_config
+
+    clone = _clone(tmp_path / "repo")
+    py = PY.replace("\\", "/")  # shlex.split would eat Windows backslashes
+    commands = Commands(runner="generic", install=[f"{py} -c \"import os; os.makedirs('.venv')\""],
+                        test=f"{py} -c \"pass\"")
+    seen: list[bool] = []
+
+    def test_env() -> dict[str, str]:
+        seen.append((clone / ".venv").is_dir())
+        return scrubbed_env(tmp_path / "home", workdir=clone)
+
+    store = RunStore.create(tmp_path / "home", "b")
+    run_baseline(store, make_config(tmp_path), repo=clone, commands=commands,
+                 install_env=scrubbed_env(tmp_path / "home"), test_env=test_env)
+    assert seen == [True]

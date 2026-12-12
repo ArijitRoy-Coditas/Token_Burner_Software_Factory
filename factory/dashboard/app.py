@@ -324,6 +324,11 @@ def create_app(ctx: DashboardContext) -> FastAPI:
         launch = start_run(ctx, body.ticket_text, body.repo_path, create_project=body.create_project)
         return {"launch_id": launch.id}
 
+    @app.post("/api/rerun")
+    def rerun(body: StopBody) -> dict[str, str]:
+        ticket_text, repo_path = rerun_inputs(_store(ctx, body.run))
+        return {"launch_id": start_run(ctx, ticket_text, repo_path).id}
+
     @app.get("/api/repo-check")
     def repo_check(path: Annotated[str, Query(max_length=4096)] = "") -> dict[str, Any]:
         return inspect_repo_path(ctx, path)
@@ -532,6 +537,17 @@ def start_run(ctx: DashboardContext, ticket_text: str, repo_path: str,
         raise HTTPException(500, f"could not start factory run: {exc}") from exc
     ctx.launches[launch_id] = launch
     return launch
+
+
+def rerun_inputs(store: RunStore) -> tuple[str, str]:
+    """The ticket text and source repo path of an earlier run, for a fresh run of the same ticket."""
+    inputs = store.run_dir / "inputs.json"  # written by Orchestrator.start
+    try:
+        repo_source = json.loads(inputs.read_text(encoding="utf-8"))["repo_source"]
+        ticket_text = Path(store.ticket_md).read_text(encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, f"run {store.run_id} has no ticket or repo path to rerun: {exc}") from exc
+    return ticket_text, str(repo_source)
 
 
 def describe_launch(launch: Launch) -> dict[str, Any]:

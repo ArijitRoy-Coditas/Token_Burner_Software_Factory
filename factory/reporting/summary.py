@@ -12,6 +12,7 @@ from pathlib import Path
 
 from factory.events import read_events
 from factory.models import Acceptance, AcceptanceCriterion, RunState
+from factory.reporting.status import human_inputs
 from factory.runstore import RunStore
 
 PR_PLACEHOLDER = "none (local run)"
@@ -120,6 +121,11 @@ def _render(store, state, criteria, *, minutes, pr_url, open_issues) -> str:
     lines += ["## Decisions and assumptions"]
     decisions = Path(store.decisions_md)
     lines.append(decisions.read_text(encoding="utf-8").rstrip() if decisions.exists() else "- none recorded")
+    lines.append("")
+
+    lines += ["## Human inputs"]
+    inputs = human_inputs(store.events_jsonl)
+    lines += [f"- {i['at'][:16]} {i['kind']}: {i['detail']}" for i in inputs] if inputs else ["- none"]
     lines.append("")
 
     lines += ["## Open issues"]

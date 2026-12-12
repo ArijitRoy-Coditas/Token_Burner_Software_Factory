@@ -1,0 +1,15 @@
+{
+  "tool_calls": [
+    {
+      "name": "finish",
+      "arguments": {
+        "tasks": [
+          {"id": "T2", "title": "Add multiply function", "kind": "feature",
+           "description": "Add multiply(a, b) to calc.py returning a * b, in the style of add and subtract.",
+           "files_hint": ["calc.py"], "depends_on": [], "covers": ["AC-2"], "check": "test", "parallel_safe": false}
+        ]
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 50}
+}

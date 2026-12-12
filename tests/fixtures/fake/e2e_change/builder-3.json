@@ -1,0 +1,7 @@
+{
+  "tool_calls": [
+    {"name": "edit_file", "arguments": {"path": "calc.py", "search": "    return a - b",
+      "replace": "    return a - b\n\n\ndef multiply(a, b):\n    return a * b"}}
+  ],
+  "usage": {"prompt_tokens": 160, "completion_tokens": 40}
+}

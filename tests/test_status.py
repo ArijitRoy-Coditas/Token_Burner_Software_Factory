@@ -165,3 +165,63 @@ def test_cli_run_reports_status_and_writes_run_id_and_report(tmp_path: Path) -> 
 
     printed = CliRunner().invoke(app, ["status", run_id, "--config", str(cfg)])
     assert printed.exit_code == 0 and "task: 1 of 1 · done" in printed.output
+
+
+# --- central progress URL and human inputs (SPEC §14, AC-15.3, AC-12.5) --------
+
+
+def test_report_posts_payload_to_central_url(tmp_path: Path) -> None:
+    from factory.events import EventWriter
+    from tests.report_helpers import event
+
+    store = make_store(tmp_path)
+    save_state(store, phase="building", station="build", current_task="T2", tasks=TASKS, commits=1,
+               cost_usd=0.125, tests={"baseline_passing": 3, "passing": 4, "total": 5}, change_requests=1)
+    event(store, 10, "answer", detail={"id": "Q1", "answer": "B", "by": "operator"})
+    event(store, 11, "answer", detail={"id": "Q2", "answer": "A", "by": "timeout"})  # not a human input
+    event(store, 12, "change_request", detail={"n": 1, "text": "Also add multiply"})
+    event(store, 13, "phase_change", detail={"phase": "building", "reason": "resumed"})
+    posts: list[tuple[str, dict]] = []
+    reporter = StatusReporter(store, 180, events=EventWriter(store.events_jsonl, store.run_id),
+                              echo=lambda _: None, clock=lambda: NOW,
+                              report_url="https://central.example/report", post=lambda u, p: posts.append((u, p)))
+    text = reporter.report_once()
+
+    [(url, payload)] = posts
+    assert url == "https://central.example/report"
+    assert payload["team"] == "agent-grid" and payload["stage"] == "building"
+    assert (payload["tasks_done"], payload["tasks_total"], payload["current_task"]) == (1, 3, "Pricing page")
+    assert (payload["tests_passing"], payload["tests_total"], payload["commits"]) == (4, 5, 1)
+    assert payload["cost_usd"] == 0.125 and payload["status_text"] == text
+    assert payload["human_inputs"] == 3
+    assert [i["kind"] for i in payload["human_input_log"]] == ["answer", "change_request", "resume"]
+    json.dumps(payload)  # serialisable
+    [ev] = [e for e in read_events(store.events_jsonl) if e.type == "status_report"]
+    assert ev.detail["posted"] is True
+
+
+def test_failed_post_never_stops_the_report_and_hides_the_url(tmp_path: Path) -> None:
+    from factory.events import EventWriter
+
+    store = make_store(tmp_path)
+    save_state(store, phase="mapping", station="mapper")
+    url = "https://central.example/report?key=sekret"
+
+    def boom(u: str, _p: dict) -> None:
+        raise RuntimeError(f"502 for url {u}")
+
+    reporter = StatusReporter(store, 180, events=EventWriter(store.events_jsonl, store.run_id),
+                              echo=lambda _: None, clock=lambda: NOW, report_url=url, post=boom)
+    assert reporter.report_once() is not None
+    assert Path(store.status_md).exists()
+    [ev] = [e for e in read_events(store.events_jsonl) if e.type == "status_report"]
+    assert ev.detail["posted"] is False and "sekret" not in ev.detail["post_error"]
+
+
+def test_no_url_means_no_post(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    save_state(store, phase="mapping", station="mapper")
+    posts: list = []
+    StatusReporter(store, 180, echo=lambda _: None, clock=lambda: NOW,
+                   post=lambda u, p: posts.append(u)).report_once()
+    assert posts == []

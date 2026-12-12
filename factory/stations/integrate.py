@@ -19,6 +19,7 @@ from pathlib import Path
 from factory.events import EventWriter
 from factory.gates.integrity import run_git, run_git_checked
 from factory.gates.task_gate import GIT_USER
+from factory.install import unlink_dependency_dirs
 from factory.models import Task
 
 FACTORY_EMAIL = "factory@local"  # the author of every factory commit (GIT_USER)
@@ -106,5 +107,6 @@ def _discard_partial_merge(repo: Path, env: Mapping[str, str]) -> None:
 
 def _remove_worktree(repo: Path, worktree: Path | None, env: Mapping[str, str]) -> None:
     if worktree is not None and worktree.exists():
+        unlink_dependency_dirs(worktree)
         run_git(repo, ["worktree", "remove", "--force", str(worktree)], env)
         run_git(repo, ["worktree", "prune"], env)

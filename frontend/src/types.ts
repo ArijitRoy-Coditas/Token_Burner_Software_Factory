@@ -66,6 +66,14 @@ export interface Launch {
   log_tail: string;
 }
 
+/** GET /api/repo-check; "error" is the form's own state when the check itself failed. */
+export interface RepoCheck {
+  state: "blank" | "missing" | "empty" | "git" | "not_git" | "not_dir" | "error";
+  path: string;
+  files: number | null;
+  message: string;
+}
+
 export interface ModelRow { name: string; id: string | null; context: number | null }
 export interface Provider {
   name: string;

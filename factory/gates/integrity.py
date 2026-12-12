@@ -304,7 +304,9 @@ def check_integrity(
             removed = diff.get(path, DiffFile(path)).removed
             if removed:
                 add("removed_test_line", path,
-                    f"{len(removed)} line(s) removed from a test that existed at baseline")
+                    f"{len(removed)} line(s) removed from a test that existed at baseline "
+                    f"(existing test lines must stay unchanged, imports too; add new lines instead), "
+                    f"first: {removed[0].strip()[:120]!r}")
 
     # Added skip markers, in any changed file.
     for dfile in diff.values():
