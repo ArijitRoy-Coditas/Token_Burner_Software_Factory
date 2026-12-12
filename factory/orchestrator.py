@@ -543,6 +543,7 @@ class Orchestrator:
             spec_text=Path(self.store.spec_md).read_text(encoding="utf-8"),
             repo_map_text=Path(self.store.repo_map_md).read_text(encoding="utf-8"),
             sandbox_home=self.sandbox_home, caches=self.caches, events=self.events, budget=self.budget,
+            on_checkpoint=self._backup_task_soon,
         )
 
     def _build_one(self, task: Task) -> None:
@@ -1110,6 +1111,19 @@ class Orchestrator:
         return any(self.client.ping(name).ok for name in self.config.used_models())
 
     # --- resume -------------------------------------------------------------
+
+    BACKUP_EVERY_S = 60.0
+
+    def _backup_task_soon(self, task_id: str) -> None:
+        """After a checkpoint: back the task branch up, at most once a minute, so work in
+        progress is on GitHub while the builder is still working (§23.49)."""
+        now = time.monotonic()
+        last = getattr(self, "_last_backup", {})
+        if now - last.get(task_id, 0.0) < self.BACKUP_EVERY_S:
+            return
+        last[task_id] = now
+        self._last_backup = last
+        self._backup_task(task_id)
 
     def _backup_task(self, task_id: str) -> None:
         """Push the task branch (every checkpoint so far) to GitHub as a backup, never to
