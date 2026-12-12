@@ -259,7 +259,8 @@ def run(
                 orch = Orchestrator.resume(cfg, client, resume, skip_doctor=skip_doctor)
                 if retry_failed:
                     retried = orch.retry_failed()
-                    console.print(f"retrying: {', '.join(retried) or 'the final checks'} (spec and plan kept)")
+                    console.print(f"retrying: {', '.join(retried)} (spec and plan kept)" if retried
+                                  else "nothing failed: resuming as it was")
             except RunBusy as exc:
                 console.print(f"[red]{escape(str(exc))}; watch it on the dashboard or stop it first.[/red]")
                 raise typer.Exit(EXIT_CONFIG) from None

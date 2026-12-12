@@ -63,6 +63,13 @@ def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
     if ctx.commands is None:
         raise Denied("no commands are configured for this run")
     allowed = _allowed_names(ctx)
+    prefix = ""
+    if name not in allowed and name in ("test", "test_single", "build", "lint") and "install" in allowed:
+        # A new project not installed yet: install first, as the gate would (§23.49).
+        prefix = _install(ctx) + "\n\n"
+        allowed = _allowed_names(ctx)
+        if name not in allowed:
+            return prefix + f"{name!r} is still not available after the install: add a {name!r} script to package.json"
     if name not in allowed:
         listed = ", ".join(sorted(allowed)) or "none (no commands are set for this repo yet)"
         hint = " write_file creates any missing folders itself." if name in ("mkdir", "touch", "md") else ""
@@ -74,7 +81,7 @@ def run_command(ctx: ToolContext, args: dict[str, object]) -> str:
     result = execute(
         command, ctx.workdir, ctx.env, ctx.command_timeout_s, ctx.tool_output_max_lines
     )
-    return _format(command, result)
+    return prefix + _format(command, result)
 
 
 def _install(ctx: ToolContext) -> str:
