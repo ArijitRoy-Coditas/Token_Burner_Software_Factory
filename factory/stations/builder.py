@@ -420,6 +420,15 @@ def _review_step(ctx: BuildContext, task: Task, gate: GateResult, worktree: Path
             append_decision(ctx.store, who, f"approved by review round {rounds}",
                             "the last review approved; minor notes: " + reviewer_station.notes_text(last))
             return _ReviewStep("approved", rounds)
+        if last is not None and ctx.config.limits.review_exhausted == "approve_with_notes":
+            # AC-7.3: after the review rounds, a passing gate is enough; the open review
+            # issues are logged as known follow-ups (decisions.md, FACTORY.md). The final
+            # gate and QA still check the whole app (§23.50).
+            open_issues = "; ".join(f"{i.file or ''}:{i.line or ''} {i.message[:160]}"
+                                    for i in last.issues if i.severity == "blocking")
+            append_decision(ctx.store, who, f"approved with notes after {rounds} review rounds (gate passed)",
+                            "open review issues, logged as follow-ups: " + (open_issues or "none")[:1500])
+            return _ReviewStep("approved", rounds)
         why = ("the last review asked for changes" if last is not None
                else f"review-{rounds}.json is missing or unreadable")
         reason = f"review rounds exhausted ({rounds}/{max_rounds}) without approval: {why}"

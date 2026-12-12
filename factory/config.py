@@ -147,6 +147,9 @@ class LimitsConfig(_Section):
     agent_max_steps: Positive = 15
     task_max_builder_runs: Positive = 5
     review_max_rounds: NonNegative = 2
+    # After the last review round with the gate passed (AC-7.3): approve with the open
+    # issues logged, or fail the task. A missing or unreadable review always fails.
+    review_exhausted: Literal["approve_with_notes", "fail"] = "approve_with_notes"
     final_gate_max_cycles: NonNegative = 3
     ci_fix_max_cycles: NonNegative = 2
     max_questions: NonNegative = 3
