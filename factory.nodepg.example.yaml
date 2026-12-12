@@ -94,6 +94,7 @@ limits:
   run_max_tokens: 4000000
   agent_max_steps: 16
   builder_max_steps: 32
+  review_max_rounds: 3              # focused reviews converge (89 -> 5 -> 2 blocking issues in a live run)
   task_max_builder_runs: 4          # a first-task project skeleton needs room to fix its manifest
   max_questions: 4                  # the Analyst's questions (escalation counts too)
   question_timeout_minutes: 10      # then the recommended default is used

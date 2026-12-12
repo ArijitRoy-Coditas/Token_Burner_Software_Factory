@@ -189,9 +189,12 @@ def focus_review(review: Review, changed: set[str]) -> Review:
     blocking = 0
     for issue in review.issues:
         key = (issue.file, issue.line, " ".join(issue.message.split())[:120].lower())
-        if key in seen:
-            continue
+        spot = (issue.file, issue.line) if issue.severity == "blocking" and issue.file and issue.line else None
+        if key in seen or (spot is not None and spot in seen):
+            continue  # the same text, or a second blocking issue on the same line
         seen.add(key)
+        if spot is not None:
+            seen.add(spot)
         if issue.severity == "blocking":
             outside = bool(issue.file) and bool(changed) and issue.file not in changed
             if outside or blocking >= MAX_BLOCKING:
