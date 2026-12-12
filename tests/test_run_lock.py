@@ -1,6 +1,7 @@
 """One process per run (SPEC §23.14): the run lock, resume refused while a run is
 live, `factory run` reading the secrets file, and the dashboard Resume button."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +56,8 @@ def test_a_killed_process_leaves_the_run_unlocked(tmp_path: Path) -> None:
         assert proc.stdout is not None and proc.stdout.readline().strip() == "locked"
         assert run_is_live(store) is True
     finally:
+        if sys.platform == "win32":  # a venv python.exe is a launcher: kill its interpreter child too
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
         proc.kill()
         proc.wait()
     assert run_is_live(store) is False
@@ -162,6 +165,65 @@ def test_page_has_a_resume_button() -> None:
     src = ui_source("views/LiveView.tsx")
     assert '"/api/resume"' in src and ">Resume</button>" in src
     assert "!state.live && !finished" in src  # only for a run no process works on that can be resumed
+
+
+# --- dashboard Run again (a failed run cannot be resumed, §23.14) ----------------------------
+
+
+def _save_inputs(tmp_path: Path, store: RunStore) -> tuple[Path, Path]:
+    repo = tmp_path / "source"
+    make_repo(repo)
+    ticket = make_ticket(tmp_path / "t.md")
+    (Path(store.run_dir) / "inputs.json").write_text(
+        json.dumps({"repo_source": str(repo), "ticket_path": str(ticket)}), encoding="utf-8")
+    return repo, ticket
+
+
+def test_run_again_starts_a_new_run_with_the_same_ticket_and_repo(setup, tmp_path: Path,  # noqa: F811
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    repo, ticket = _save_inputs(tmp_path, store)
+    _set_phase(store, "failed")
+    resp = client.post("/api/rerun", json={"run": store.run_id})
+    assert resp.status_code == 200, resp.text
+    launch_dir = ctx.home / "launches" / resp.json()["launch_id"]
+    argv, _, _ = launcher.calls[0]
+    assert argv[1:] == ["-m", "factory.cli", "run", "--ticket", str(launch_dir / "ticket.md"),
+                        "--repo", str(repo.resolve()), "--config", str(ctx.config_path), "--no-dashboard",
+                        "--run-id-file", str(launch_dir / "run_id")]
+    assert (launch_dir / "ticket.md").read_text(encoding="utf-8").strip() == ticket.read_text(encoding="utf-8").strip()
+    assert store.load_state().phase == "failed"  # the failed run is left as it was
+
+
+@pytest.mark.parametrize("phase, live, inputs, message", [
+    ("building", False, True, "only a failed run"),
+    ("done", False, True, "only a failed run"),
+    ("failed", True, True, "already running"),
+    ("failed", False, False, "no saved ticket and repo"),
+])
+def test_run_again_refused(setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+                           phase: str, live: bool, inputs: bool, message: str) -> None:
+    _, client, store, launcher = setup
+    monkeypatch.setenv("FACTORY_TEST_DASH_KEY", "k")
+    if inputs:
+        _save_inputs(tmp_path, store)
+    _set_phase(store, phase)
+    held = lock_run(store) if live else None
+    try:
+        resp = client.post("/api/rerun", json={"run": store.run_id})
+    finally:
+        if held is not None:
+            held.close()
+    assert resp.status_code == 409 and message in resp.json()["detail"]
+    assert launcher.calls == []
+
+
+def test_page_has_a_run_again_button_and_no_resume_command_for_finished_runs() -> None:
+    src = ui_source("views/LiveView.tsx")
+    assert '"/api/rerun"' in src and ">Run again</button>" in src
+    assert '!state.live && state.phase === "failed"' in src
+    assert '{!finished && <div className="cmd-line"><span className="muted">Resume</span>' in src
 
 
 # --- dashboard Re-check (§23.38) ------------------------------------------------------------

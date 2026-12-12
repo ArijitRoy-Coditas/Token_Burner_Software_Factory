@@ -182,6 +182,10 @@ pre.status { margin: 0; white-space: pre-wrap; font: 12.5px/1.55 var(--mono); ba
 .provider { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; background: var(--surface-2); }
 .provider-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .provider h3 { margin: 0; font-size: 15px; }
+.provider-actions { display: flex; align-items: center; gap: 8px; }
+.key-edit { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.key-edit input { flex: 1 1 260px; max-width: 420px; }
+.key-edit .error-text { flex-basis: 100%; margin: 0; }
 .test-cell { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .model-row { display: grid; grid-template-columns: 2fr 1.2fr 110px 36px; gap: 8px; margin-bottom: 8px; }
 .roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }

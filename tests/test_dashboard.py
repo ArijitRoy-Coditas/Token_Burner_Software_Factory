@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -411,7 +412,8 @@ def test_events_can_be_copied_shown_or_all() -> None:
                     reason="node or frontend/node_modules missing (npm --prefix frontend ci)")
 def test_ui_type_checks() -> None:
     """The dashboard UI compiles (tsc --noEmit, as `npm run build` does first)."""
-    result = subprocess.run([str(FRONTEND / "node_modules" / ".bin" / "tsc"), "--noEmit", "-p", str(FRONTEND)],
+    tsc = FRONTEND / "node_modules" / ".bin" / ("tsc.cmd" if sys.platform == "win32" else "tsc")
+    result = subprocess.run([str(tsc), "--noEmit", "-p", str(FRONTEND)],
                             capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
 

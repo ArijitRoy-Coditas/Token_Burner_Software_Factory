@@ -60,6 +60,7 @@ NOT_BUILT_PAGE = """<!doctype html><meta charset="utf-8"><title>Factory control 
 npm --prefix frontend run build</pre>
 <p>then reload this page.</p></body>"""
 MAX_TICKET_BYTES = 100_000
+RUN_INPUTS_FILE = "inputs.json"  # orchestrator.INPUTS_FILE: the ticket path and repo a run started from
 LOG_TAIL_CHARS = 4000
 EVENTS_PAGE = 500
 TRANSCRIPT_PAGE = 300
@@ -359,6 +360,11 @@ def create_app(ctx: DashboardContext) -> FastAPI:
     @app.post("/api/resume")
     def resume(body: ResumeBody) -> dict[str, str]:
         launch = resume_run(ctx, body.run)
+        return {"launch_id": launch.id}
+
+    @app.post("/api/rerun")
+    def rerun(body: ResumeBody) -> dict[str, str]:
+        launch = rerun_run(ctx, body.run)
         return {"launch_id": launch.id}
 
     @app.get("/api/screenshots")
@@ -827,6 +833,27 @@ def resume_run(ctx: DashboardContext, run_id: str) -> Launch:
     argv = [sys.executable, "-m", "factory.cli", "run", "--resume", store.run_id,
             "--config", str(ctx.config_path), "--no-dashboard", "--run-id-file", str(launch.run_id_file)]
     return _spawn(ctx, launch, argv, config)
+
+
+def rerun_run(ctx: DashboardContext, run_id: str) -> Launch:
+    """Start a new run with a failed run's ticket and repo (§23.14: a failed run cannot be
+    resumed). Goes through the same checks as New run; the failed run is left as it is."""
+    store = _store(ctx, run_id)
+    if run_is_live(store):
+        raise HTTPException(409, f"run {store.run_id} is already running")
+    phase = store.load_state().phase
+    if phase != "failed":
+        raise HTTPException(409, f"run {store.run_id} is {phase}; only a failed run can be run again")
+    try:
+        inputs = json.loads((Path(store.run_dir) / RUN_INPUTS_FILE).read_text(encoding="utf-8"))
+        repo, ticket_path = str(inputs["repo_source"]), Path(str(inputs["ticket_path"]))
+        if ticket_path.stat().st_size > MAX_TICKET_BYTES:
+            raise HTTPException(400, f"the ticket is larger than {MAX_TICKET_BYTES} bytes")
+        ticket_text = ticket_path.read_text(encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(409, f"run {store.run_id} has no saved ticket and repo to run again "
+                                 f"({exc.__class__.__name__}); start a new run") from exc
+    return start_run(ctx, ticket_text, repo)
 
 
 def recheck_run(ctx: DashboardContext, run_id: str) -> Launch:
