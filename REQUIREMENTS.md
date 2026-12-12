@@ -1,6 +1,6 @@
 # Software Factory — Requirements
 
-**Event:** Coditas AI FwD Buildathon, Saturday 12 December 2026
+**Event:** AI FwD Buildathon, Saturday 12 December 2026
 **Status:** v1.1 (frozen Friday 11 December, 2pm)
 **Read with:** `SPEC.md` (how to build it), `ROLE_PROMPTS.md` (what each agent is told), `BUILD_PLAN.md` (build order)
 
@@ -37,7 +37,7 @@ Criteria in order of weight. Criterion 1 counts "by far" the most.
 | Rank | Criterion | Requirements that answer it |
 | --- | --- | --- |
 | 1 | The feature works (hidden tests pass, nothing earlier breaks) | FR-4, FR-5, FR-8, FR-9, FR-10 |
-| 2 | Coditas standards (their rules, full build process) | FR-2, FR-7, FR-9, FR-21 |
+| 2 | Organiser standards (their rules, full build process) | FR-2, FR-7, FR-9, FR-21 |
 | 3 | Runs alone (no person touching code) | FR-11, FR-12, NFR-1 |
 | 4 | Agent team (clear jobs, clear handoffs) | FR-3 to FR-7, FR-13 |
 | 5 | Checks itself (tests and reviews its own work) | FR-4, FR-7, FR-8, FR-9 |
@@ -219,9 +219,9 @@ stuck on: <reason or "nothing">
 - AC-20.2 After each run it applies that ticket's **judge tests** from `practice/judge_tests/<ticket>/` (never visible to the factory) and records pass rate, tokens, cost and minutes.
 - AC-20.3 Prints a scoreboard and writes `eval/results.jsonl`, so we can compare configs (single model vs multi model, native vs OpenCode, sequential vs parallel).
 
-### FR-21 Coditas standards packs — Must
+### FR-21 Organiser standards packs — Must
 
-The organisers named two Coditas standards a good factory should know and check on its own: **Potato** (Login with Coditas, docs: https://potato.coditas.org/docs/auth/overview) and **Sunset UI** (component library, docs: https://sunset-ui.therixai.com/docs/getting-started). Each standard must have three answers: what the rule is, where it is written, who checks it.
+The organisers named two standards a good factory should know and check on its own: **Potato** (the organisers' single sign-on; docs in the organisers' materials) and **Sunset UI** (component library, docs: https://sunset-ui.therixai.com/docs/getting-started). Each standard must have three answers: what the rule is, where it is written, who checks it.
 
 - AC-21.1 The factory ships a standards pack per standard: `standards/<name>/SKILL.md` (what to do and not do, with a correct usage example, under 500 words) and `standards/<name>/checks.yaml` (machine checks, SPEC §22).
 - AC-21.2 The SKILL.md content is written from the official docs above, not from memory. Each rule cites the doc page it comes from.

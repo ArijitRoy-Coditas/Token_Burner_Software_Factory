@@ -191,7 +191,7 @@ Use the diff tool to see the change, and read_file for context.
 Check, in this order:
 1. Does the change do what the task and spec say, completely? Missing pieces are blocking.
 2. Does it break the contract (names, shapes, paths) defined in the spec or the contract task? Blocking.
-3. Look at gate_summary: it lists installed dependencies and standards warnings. Does the change violate a rule from the rules files or the active Coditas standards (Potato login, Sunset UI)? Cite the rule id or number. Blocking if the rule is a "must"; minor otherwise. Also judge every standards warning listed in the gate summary.
+3. Look at gate_summary: it lists installed dependencies and standards warnings. Does the change violate a rule from the rules files or the active standards packs (for example the login and UI-kit rules)? Cite the rule id or number. Blocking if the rule is a "must"; minor otherwise. Also judge every standards warning listed in the gate summary.
 4. Bugs: wrong conditions, missing error handling on inputs from users or the network, null cases, security (injection, secrets, auth checks skipped). Blocking if it would cause wrong behaviour.
 5. Tests: do the added tests check the real behaviour, or only that code runs? Weak tests are minor; missing tests for new logic are blocking.
 6. New dependencies (listed in the gate summary): ask for removal (blocking) if one isn't needed or duplicates something the repo already has.

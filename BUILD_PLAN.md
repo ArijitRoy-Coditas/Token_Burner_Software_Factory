@@ -152,14 +152,14 @@ Implement milestone M5:
 
 ---
 
-## M12 — Coditas standards packs
+## M12 — Organiser standards packs
 
 Steps 1–3 need no factory code: run them in a separate Claude Code session any time. Step 4 needs M3 and M4.
 
 **Prompt:**
 ```
 Read REQUIREMENTS.md FR-21 and SPEC §22.
-1. Read the official docs yourself: Potato (Login with Coditas) https://potato.coditas.org/docs/auth/overview and every linked page needed for integration and testing; Sunset UI https://sunset-ui.therixai.com/docs/getting-started and its component list.
+1. Read the official docs yourself: Potato (the organisers' single sign-on; docs linked in the organisers' materials) and every linked page needed for integration and testing; Sunset UI https://sunset-ui.therixai.com/docs/getting-started and its component list.
 2. Write standards/potato/SKILL.md and standards/sunset-ui/SKILL.md in the exact section format of SPEC §22.1, under 500 words each, every rule linking the doc page it comes from. Use only facts from the docs; if something is unclear, write it as an open question at the end instead of guessing.
 3. Write standards/<name>/checks.yaml per SPEC §22.2 with the real package names, import paths and auth helpers from the docs.
 4. Implement gates/standards.py (three check kinds, block vs warn), Mapper activation with full vs guidance levels per §22.3 (code appends SKILL.md to repo_map Rules), and test_standards.py with fixture diffs.

@@ -101,7 +101,7 @@ software-factory/
       harness.py              # factory eval (§18)
   prompts/                    # one file per role, see ROLE_PROMPTS.md
     mapper.md analyst.md tester.md planner.md builder.md reviewer.md fixer.md
-  standards/                  # Coditas standards packs (§22)
+  standards/                  # organiser standards packs (§22)
     potato/SKILL.md  potato/checks.yaml
     sunset-ui/SKILL.md  sunset-ui/checks.yaml
   vendor/axe.min.js
@@ -1180,7 +1180,7 @@ Required pytest suites (they make the safety claims real):
 
 ## 22. Standards packs (FR-21)
 
-A standards pack teaches the factory one Coditas standard and checks it. Two packs ship for Saturday: `potato` (Login with Coditas) and `sunset-ui` (component library).
+A standards pack teaches the factory one organiser standard and checks it. Two packs ship for Saturday: `potato` (single sign-on) and `sunset-ui` (component library).
 
 ### 22.1 `SKILL.md`
 

@@ -1,6 +1,6 @@
 # Software Factory
 
-Ticket in, tested and committed code out, with no person touching the code in between. Built for the Coditas AI FwD Buildathon (Saturday 12 December 2026).
+Ticket in, tested and committed code out, with no person touching the code in between. Built for the AI FwD Buildathon (Saturday 12 December 2026).
 
 ## The idea in one picture
 
@@ -27,7 +27,7 @@ ticket → map the code → spec + acceptance criteria → hidden tests (Tester,
 | `CLAUDE.md` | Rules for the coding agent that builds this repo |
 | `RUNBOOK.md` | What to do on Saturday |
 
-Coditas standards (Potato login, Sunset UI) live as standards packs in `standards/`, written by Claude Code from the official docs (BUILD_PLAN M12).
+The organisers' standards (Potato login, Sunset UI) live as standards packs in `standards/`, written by Claude Code from the official docs (BUILD_PLAN M12).
 
 ## Getting started
 

@@ -70,7 +70,7 @@ all 3 attempts pass. 1,177 tests pass.
   secrets.env), `--watch-issues` for new stories, relative test ids (Jest absolute-path bug), package agent rules
   (e.g. the UI kit's agents/llms.txt) in repo_map. Environment: gh 2.107 in ~/.local/bin, Node 22.24 + pnpm 10.34
   via nvm (default still 20: put ~/.nvm/versions/node/v22.24.0/bin first on PATH for runs).
-- Live: Mini HRMS from scratch on github.com/ArijitRoy-Coditas/mini-hrms (run 20261212-113629), push to main.
+- Live: Mini HRMS from scratch on the operator's GitHub account (repo mini-hrms) (run 20261212-113629), push to main.
 
 **Next, in order:**
 0. `sudo apt install gh && gh auth login`; run with `--config factory.nodepg.example.yaml`;
