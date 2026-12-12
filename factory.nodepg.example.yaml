@@ -108,8 +108,8 @@ roles:
     compact_batch_size: 1
 limits:
   max_parallel_agents: 1
-  run_max_minutes: 120
-  run_max_tokens: 4000000
+  run_max_minutes: 1440             # effectively no run time limit (operator, 12 Dec): the models are free
+  run_max_tokens: 10000000000       # effectively no token limit (operator, 12 Dec): free models, ~1.5M tokens a task
   agent_max_steps: 16
   builder_max_steps: 32
   review_max_rounds: 3              # focused reviews converge (89 -> 5 -> 2 blocking issues in a live run)
