@@ -20,7 +20,7 @@ at the end of every builder run; a resumed task continues on its existing branch
 worktree is removed only after its work is committed, and its branch is kept.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +98,9 @@ class BuildContext:
     caches: Path
     events: EventWriter
     budget: Budget
+    # Called with the task id after each checkpoint commit (the orchestrator backs the
+    # task branch up to GitHub, throttled; §23.49).
+    on_checkpoint: Callable[[str], None] | None = None
 
     @property
     def run_branch(self) -> str:
@@ -276,7 +279,12 @@ def build_task(ctx: BuildContext, task: Task, on_builder_run, prior_runs: int = 
     new_project_fp: str | None = None  # manifests installed in this worktree (new-project runs)
 
     def save(note: str) -> None:
-        checkpoint(worktree, task.id, note, git_env, ctx.events)
+        sha = checkpoint(worktree, task.id, note, git_env, ctx.events)
+        if sha and ctx.on_checkpoint is not None:
+            try:
+                ctx.on_checkpoint(task.id)
+            except Exception:  # noqa: BLE001 - a backup never stops the builder
+                pass
 
     feedback: str | None = (
         "This task was interrupted earlier and is continuing." if continued else None

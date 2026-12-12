@@ -389,6 +389,9 @@ def _manifest_note(ctx: ToolContext, raw: str) -> str:
         return ""
 
 
+SHELL_PROGRAMS = frozenset({"ls", "cat", "head", "tail", "wc", "nl", "less", "more", "find", "grep", "rg",
+                            "tree", "dir", "egrep", "pwd"})
+
 _PATH_TOOLS = frozenset({"read_file", "write_file", "edit_file", "list_files", "search"})
 
 
@@ -417,12 +420,23 @@ class Registry:
         if call.name == "run":  # run {"command": "ls -la"}: a shell habit, not a command name (§23.49)
             args, error = _parse_args(call.arguments)
             name = args.get("name") if not error else None
+            if name in ("mkdir", "md") and ctx.write_base is not None:  # needs no run permission: like write_file
+                from factory.tools.run import make_folders
+                try:
+                    return ToolOutcome(make_folders(ctx, args.get("arg") or args.get("path") or ""))
+                except Denied as exc:
+                    return self._deny(ctx, call, str(exc))
+                except ValueError as exc:
+                    return ToolOutcome(f"error: {exc}")
             if isinstance(name, str) and name in HANDLERS and name != "run":  # run {"name": "diff"}
                 return self.execute(ToolCall(call.id, name, json.dumps(
                     {k: v for k, v in args.items() if k not in ("name", "arg")})), ctx)
             if not error and isinstance(name, str) and name in ("run", "shell", "bash", "command", "exec") \
                     and isinstance(args.get("arg"), str):
                 args = {"command": args["arg"]}
+            elif not error and isinstance(name, str) and name in SHELL_PROGRAMS:
+                # run {"name": "head", "arg": "src/x.ts"}: a shell program as a command name
+                args = {"command": f"{name} {args.get('arg') or args.get('path') or ''}".strip()}
             if not error and isinstance(args.get("command"), str) and not args.get("name"):
                 foreign_call = ToolCall(call.id, "run_shell_command", call.arguments)
                 return self._foreign(foreign_call, args, ctx) or self._deny(ctx, call, "run needs a command 'name'")

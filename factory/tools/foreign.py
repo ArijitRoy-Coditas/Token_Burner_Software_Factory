@@ -34,7 +34,7 @@ _ROOT_PREFIXES = ("/workspace/", "/repo/", "/app/", "/project/", "/code/", "/src
 _SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".factory", "dist", "build", "coverage"}
 GLOB_MAX = 200
 NO_SHELL = ("There is no shell. Use read_file to look at a file, list_files or glob to find files, search to "
-            "find text{run}. The factory builds and tests your work at the gate after you call finish; do not "
+            "find text{run}; write_file creates missing folders itself. The factory builds and tests your work at the gate after you call finish; do not "
             "repeat this call.")
 
 
@@ -109,6 +109,10 @@ def _shell(command: str, workdir: Path, named: dict[str, str | None]) -> tuple[s
     for name, configured in named.items():
         if configured and text == configured.strip():
             return "run", {"name": name}
+    mk = re.fullmatch(r"\s*mkdir\s+((?:-p\s+)?[\w./ -]+)\s*", text)
+    if mk:  # only a plain "mkdir [-p] dirs": created under the write path policy
+        return "run", {"name": "mkdir", "arg": " ".join(relative_path(d, workdir) for d in mk.group(1).split()
+                                                     if d != "-p")}
     if re.search(r"[<>]|\btee\b|\b(?:rm|mv|cp|chmod|mkdir|touch|sed\s+-i|npm|npx|pnpm|yarn|node|python3?|tsc)\b",
                  text):
         return refusal  # writes, deletes and programs: never translated
@@ -128,6 +132,8 @@ def _shell(command: str, workdir: Path, named: dict[str, str | None]) -> tuple[s
         if tool == "head" and lines:
             out.update(start_line=1, end_line=lines)
         return "read_file", out
+    if tool == "pwd":
+        return "list_files", {"path": "."}
     if tool in ("ls", "tree", "dir"):
         return "list_files", {"path": relative_path(files[0], workdir) if files else "."}
     if tool == "find":

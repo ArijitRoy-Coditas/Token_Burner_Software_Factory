@@ -83,6 +83,9 @@ SERVER_BACKOFF_S = (2, 4, 8)
 JITTER_MAX_S = 1.0
 RETRY_AFTER_MAX_S = 120.0
 REQUEST_TIMEOUT_S = 300.0
+SLOW_MODEL_COOLDOWN_S = 300.0
+QUICK_FALLBACK_429_RETRIES = 2  # with a fallback model: two short retries on 429, then switch
+RATE_LIMIT_COOLDOWN_S = 60.0  # a rate-limited model is tried after its fallbacks for this long  # a model that timed out is tried after its fallbacks for this long
 PING_TIMEOUT_S = 60.0
 PING_MAX_TOKENS = 256  # room for reasoning models to think before answering
 PING_PROMPT = "Reply with the word OK"
@@ -497,7 +500,7 @@ class LLMClient:
                 f"tool mode {mode!r} is not built; only 'native' is (SPEC §8.2: json mode only if a model needs it)"
             )
         call = _Call(role=role, run_id=run_id, task=task, station=station)
-        chain = self.fallback_chain(model)
+        chain = self._cooled(self.fallback_chain(model))
         reasons: list[str] = []
         all_outages = True
         for i, name in enumerate(chain):
@@ -518,6 +521,10 @@ class LLMClient:
             except _ModelFailed as exc:
                 reasons.append(f"{name}: {exc}")
                 all_outages = all_outages and exc.outage
+                if "timeout" in str(exc).lower() and i + 1 < len(chain):
+                    self._slow_until[name] = time.monotonic() + SLOW_MODEL_COOLDOWN_S
+                elif "429" in str(exc) and i + 1 < len(chain):
+                    self._slow_until[name] = time.monotonic() + RATE_LIMIT_COOLDOWN_S
                 if i + 1 < len(chain):
                     self._emit("fallback", call, name, {"from": name, "to": chain[i + 1], "reason": str(exc)})
         if all_outages:
@@ -525,6 +532,16 @@ class LLMClient:
         failed = ModelCallFailed(chain[-1], "every model failed: " + "; ".join(reasons))
         self._emit("error", call, chain[-1], {"reason": "model_call_failed", "error": str(failed)})
         raise failed
+
+    def _cooled(self, chain: list[str]) -> list[str]:
+        """A model that just timed out goes to the back of the chain for a while, so a
+        hung shared endpoint does not stall every call (§23.49). Never drops a model."""
+        now = time.monotonic()
+        slow = getattr(self, "_slow_until", None)
+        if slow is None:
+            self._slow_until = slow = {}
+        ready = [m for m in chain if slow.get(m, 0) <= now]
+        return ready + [m for m in chain if m not in ready]
 
     def fallback_chain(self, model: str) -> list[str]:
         if model not in self.config.models:
@@ -688,7 +705,15 @@ class LLMClient:
         return min(limit, tpm - prompt)
 
     def _retry_wait(self, failure: _Failure, retries: dict[str, int]) -> float | None:
-        """Seconds to wait before the next try, or None when retries are used up."""
+        """Seconds to wait before the next try, or None when retries are used up.
+        A timeout is not retried on the same model: the fallback is tried at once
+        (a hung endpoint would cost REQUEST_TIMEOUT_S per retry, §23.49)."""
+        if failure.kind == "server" and str(failure).lower().startswith("timeout") \
+                and len(self.config.default.fallbacks) > 0:
+            return None
+        if failure.kind == "rate_limit" and self.config.default.fallbacks \
+                and retries.get("rate_limit", 0) >= QUICK_FALLBACK_429_RETRIES:
+            return None  # another provider is waiting: use it instead of a long backoff (§23.49)
         schedule = {"rate_limit": RATE_LIMIT_BACKOFF_S, "server": SERVER_BACKOFF_S}.get(failure.kind)
         if schedule is None:
             return None

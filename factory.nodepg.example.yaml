@@ -38,8 +38,8 @@ models:
   super120:
     provider: nvidia
     id: nvidia/nemotron-3.5-super-vl-120b-a12b
-    context: 32768
-    max_tokens: 4096
+    context: 131072
+    max_tokens: 8192
     tool_mode: native
     nvidia_enable_thinking: false   # Super thinks by default; on, it burns the reply budget
     structured_finish_schema: true
@@ -56,11 +56,13 @@ models:
     price_out: 0
 default:
   model: coder
-  fallbacks: [super120]             # a second provider: a rate limit on one never stalls the run
+  fallbacks: [super120, coder]      # each model falls back to the other: a rate limit or a hung endpoint never stalls the run
   engine: native
 roles:
   mapper:
     model: coder
+  builder:
+    model: super120                 # ~6x faster output (112 vs 18 tokens/s measured); coder is its fallback
   analyst:
     indexed_sources: true
   planner:
