@@ -77,6 +77,14 @@ models:
     structured_finish_schema: true
     price_in: 0
     price_out: 0
+  kimi:                             # last-resort backup on NVIDIA when Super (3 keys) and coder all fail
+    provider: nvidia3
+    id: moonshotai/kimi-k3.1-pro
+    context: 131072
+    max_tokens: 8192
+    tool_mode: native
+    price_in: 0
+    price_out: 0
   super120_mapper:
     provider: nvidia
     id: nvidia/nemotron-3.5-super-vl-120b-a12b
@@ -88,7 +96,7 @@ models:
     price_out: 0
 default:
   model: coder
-  fallbacks: [super120, super120b, super120c, coder]      # each model falls back to the other: a rate limit or a hung endpoint never stalls the run
+  fallbacks: [super120, super120b, super120c, coder, kimi]      # each model falls back to the other: a rate limit or a hung endpoint never stalls the run
   engine: native
 roles:
   mapper:
@@ -101,7 +109,7 @@ roles:
     normalize_test_checks: true
   reviewer:
     model: super120                 # the stronger model judges the builder's work (was the default `coder`, which
-                                    # invented a ReferenceError on correct code); fallbacks: super120b, super120c, coder
+                                    # invented a ReferenceError on correct code); fallbacks: super120b, super120c, coder, kimi
     inline_small_diff: true
   tester:
     compact: true
