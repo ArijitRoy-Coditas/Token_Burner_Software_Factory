@@ -1,5 +1,54 @@
 # Progress (update at the end of every milestone)
 
+## HANDOFF — 12 Dec 2026 (read this first on another laptop)
+
+**Goal of this session:** test the factory on a real, open, easy GitHub issue it had never seen, to judge our chances.
+Issue: [lumen482/sysguard#80](https://github.com/lumen482/sysguard/issues/80) "Show threshold defaults in --help"
+(small pure-Python CLI repo, 52 files, 284 tests, numbered acceptance criteria). Model: Nemotron 3.5 Super 120B on
+NVIDIA's free endpoint, config `factory.nvidia-qa.example.yaml` (unchanged). Branch `buildathon/readiness-dec11`.
+
+**Result: run 5 `20261212-084950-docs-good-fi-a7cb` = done.** Every task gated and merged; 290/290 tests; QA passed the
+behaviour criterion from `python -m sysguard --help`; 58 model calls, ~503 K tokens in, $0. The delivered diff
+(`sysguard/cli.py` 6 `help=` strings in the issue's exact format `(finite 0 < N <= 100; default …)` + a parametrized
+test in `tests/test_help_checks.py`) is what a maintainer asked for. One review nit: the constants are floats, so
+help prints `default 20.0`, where the issue's example says `default 20`.
+
+**Runs 1–4 failed, each on a different factory gap; all fixed in this commit (SPEC §23.40–§23.43):**
+1. §23.40 Mapper never finished (630 reads, made-up line ranges): agent loop now caps calls per reply (8), refuses
+   re-reads, caps Mapper at 25 files, warns 2 steps before the limit, last step offers only finish.
+   New `limits` keys: `agent_max_calls_per_step`, `mapper_max_files_read`.
+2. §23.41 Baseline 0 passing: a Python repo without `.venv` had no PYTHONPATH (`import sysguard` failed). Now any
+   repo with pyproject.toml/setup.py/setup.cfg gets it.
+3. §23.42 Analyst quotes rejected 3× for dropping GitHub markdown (backticks, links): exact span is restored.
+4. §23.43 QA could not test a CLI: new QA tool `run_command` (project's own program only: `python -m <module>`,
+   `python <file>.py`, `node <file>`; no -c, no test runners). Criteria "about the change, not behaviour"
+   (test-first, which files changed, suite green) are left to gates/review when their statement says so
+   (`CHANGE_WORDS`) and QA passed ≥1 behaviour criterion. Verdict turn shows long outputs (16 K budget).
+   Run 5 ran on the earlier count-based rule and still passed via the bug lifecycle ("not a bug" agreed);
+   the final wording rule (in this commit) is tested offline but NOT yet run live.
+
+Tests: 1,170 pass (`uv run pytest -q -o addopts=""`). New: tests/test_engine_bounds.py, tests/test_qa_cli.py,
++2 in test_env.py, +2 in test_analyst_json_fields.py.
+
+**Run data is local to the first laptop** (`.factory/nvidia-qa/runs/`, gitignored). To reproduce on any laptop:
+```
+gh repo clone lumen482/sysguard /tmp/sysguard
+gh issue view 80 -R lumen482/sysguard --json title,body -q '"# "+.title+"\n\n"+.body' > /tmp/sysguard-80.md
+uv run --frozen factory doctor --config factory.nvidia-qa.example.yaml --repo /tmp/sysguard
+uv run --frozen factory run --config factory.nvidia-qa.example.yaml --repo /tmp/sysguard --ticket /tmp/sysguard-80.md --no-dashboard
+```
+Needs `FACTORY_NVIDIA_KEY` in `~/.config/factory/secrets.env` (RUNBOOK.md "teammate" section). The dashboard must
+use the same `--config` as the run, or it reads another `home:` and shows no runs.
+
+**Next, in order:**
+1. Rerun sysguard#80 once on this commit to confirm the wording rule passes QA in one cycle (no bug round).
+2. Medium issue next: [akshaysharma1088/dataranger#169](https://github.com/akshaysharma1088/dataranger/issues/169)
+   (read `.jsonl` in 3–4 files, DuckDB, 17 MB repo) — tests multi-file changes and bigger context.
+3. Rate limit is a contest risk: run 4 died on NVIDIA HTTP 429 (30 req/min free key, no fallback). Consider a
+   second key/provider as fallback (≤120B model cap) and cutting wasted bug-loop calls.
+4. Not done: the Reviewer is not told which criteria QA left to it; fix tasks that change nothing still cost a
+   full cycle (run 3 spent ~370 K tokens that way).
+
 ## Done
 - M0 skeleton, config, contracts, secrets — tag m0-done
 - M1 model client, rate limiter, retries/fallback, cache, FakeLLM, doctor — tag m1-done
@@ -195,6 +244,27 @@
   - Self-review (SPEC §23.22): each required AC needs an executed, name-tied, non-skipped hidden test; non-zero
     exit with only passes fails; hidden targets never replace an existing file or go through a symlink; model-facing
     failures give the exception class only (no assertion values). tests/test_tester_gate.py now 12.
+
+- Agent bounds in code (SPEC §23.40) — branch buildathon/readiness-dec11, NOT yet committed
+  - First real third-party issue (lumen482/sysguard#80, "show threshold defaults in --help"): run 20261212-021553
+    failed in the Mapper (16 steps, 630 read_file calls, 492 K tokens, 3.6 min, no code).
+  - engines/native.py: ≤ 8 calls run per reply, no re-read of a result still in context (one more after trimming),
+    Mapper ≤ 25 distinct files, steps-left note, finish-only last step. New limits keys
+    `agent_max_calls_per_step`, `mapper_max_files_read`.
+  - Tests: tests/test_engine_bounds.py (8). 1133 → 1141 passed.
+  - Rerun 20261212-081031: Mapper finished in 6 steps, but baseline 0 passing (no .venv → no PYTHONPATH →
+    `import sysguard` failed). Stopped it. sandbox/env.py now sets PYTHONPATH for any Python project (§23.41).
+    Tests: test_env.py (+2). 1141 → 1143 passed.
+  - Same run, Analyst: sound spec but 10–11 quotes rejected 3× for dropping the issue's markdown (backticks, links).
+    stations/analyst.py `restore_markdown_quote` copies the literal span when unique (§23.42). Tests: +2.
+  - factory.yaml.example gained the two new limits keys (test_config compares it with SPEC §7).
+  - Run 20261212-081736: correct change (cli.py help strings + test, 290/290), but run failed: QA could not test
+    a CLI (only HTTP / function repr). QA tool `run_command` (project's own program only) and "about the change"
+    criteria left to gates when QA passed at least as many (§23.43). Tests: tests/test_qa_cli.py (19). 1145 → 1164.
+  - Run 20261212-084024: run_command worked and QA's first finish was right, but evidence-per-criterion repair,
+    pytest retries and the 240-char verdict-turn lines turned it into 0/8. Fixed (§23.43 addendum, +5 tests).
+  - Run 20261212-084950: QA passed AC-2 from --help, left 3 change criteria; count rule failed it 1 vs 3. Rule now
+    keyed on the criterion's wording (CHANGE_WORDS) + at least one pass (§23.43).
 
 ## M4 fresh-eyes review (second session)
 Reviewed the uncommitted M4 work against BUILD_PLAN M4 and SPEC §5.3, §10.5, §10.6, §11.1, §12, §16, §20, §21.

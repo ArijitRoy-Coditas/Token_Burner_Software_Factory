@@ -174,6 +174,7 @@ def run_mapper(
                        "tracked_summary": tracked_summary(files)},
         workdir=repo, write_base=None, env=env, transcript_ident="mapper",
         max_steps=config.limits.agent_max_steps, events=events,
+        max_files_read=config.limits.mapper_max_files_read,
     )
     if outcome.output is None:
         return outcome

@@ -49,6 +49,8 @@ limits:
   question_timeout_minutes: 10
   tool_output_max_lines: 200
   read_file_max_lines: 400
+  agent_max_calls_per_step: 8     # §23.40
+  mapper_max_files_read: 25       # §23.40
   command_timeout_seconds: 600
 
 status:

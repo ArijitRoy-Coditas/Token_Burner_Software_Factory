@@ -87,6 +87,7 @@ def sync_from_qa(book: BugBook, report: QAReport, statements: dict[str, str], re
         return notes
     evidence = {e.id: e for e in report.evidence}
     required = set(required)
+    required -= report.left_to_gates(required, statements)  # about the change: the gates check it (§23.43)
     ruled_out = waived(book)
     for r in report.results:
         cited = [evidence[i] for i in r.evidence if i in evidence]

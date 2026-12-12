@@ -27,8 +27,8 @@ from factory.stations.agents import AgentOutcome, run_role
 from factory.tools.qa import QASession
 
 QA_KICKOFF = ("Begin now. You cannot read files: test the finished software as a user. First start the app "
-              "with start_app (or, for a library with no app, use call_function), then check each acceptance "
-              "criterion, and call finish with your verdicts.")
+              "with start_app (or, for a library with no app, use call_function; for a command-line program, "
+              "use run_command), then check each acceptance criterion, and call finish with your verdicts.")
 REQUIRED_TYPES = ("api", "logic")
 CHECKED_TYPES = ("api", "logic", "ui")
 FILES_MAX = 60
@@ -46,7 +46,9 @@ class QARun:
 QA_STEPS_PER_CRITERION = 3
 QA_STEPS_CAP = 80
 EVIDENCE_LINES_MAX = 120
-EVIDENCE_LINE_CHARS = 240
+EVIDENCE_LINE_CHARS = 240  # the least an action's line gets
+EVIDENCE_OUTPUT_MAX = 3000  # the most one action's output gets (a --help page, §23.43)
+EVIDENCE_BUDGET_CHARS = 16000  # all distinct outputs together
 
 
 def qa_steps(configured: int, criteria: int) -> int:
@@ -55,9 +57,23 @@ def qa_steps(configured: int, criteria: int) -> int:
 
 
 def verdicts_kickoff(evidence: Sequence[QAEvidence]) -> str:
-    """The finish-only turn after QA ran out of steps: its recorded evidence, newest last."""
-    lines = [f"{e.id} [{e.criterion or '-'}] expected: {e.expect[:80]} | {e.request} -> {e.output}"[:EVIDENCE_LINE_CHARS]
-             for e in evidence[-EVIDENCE_LINES_MAX:]]
+    """The finish-only turn after QA ran out of steps: its recorded evidence, newest last.
+    An output identical to an earlier one is shown once ("same output as E1"); the
+    distinct outputs share EVIDENCE_BUDGET_CHARS, so a long --help page is not cut
+    to one line (§23.43)."""
+    shown = list(evidence[-EVIDENCE_LINES_MAX:])
+    first: dict[str, str] = {}
+    for e in shown:
+        first.setdefault(e.output, e.id)
+    per_output = max(EVIDENCE_LINE_CHARS, min(EVIDENCE_OUTPUT_MAX, EVIDENCE_BUDGET_CHARS // (len(first) or 1)))
+    lines = []
+    for e in shown:
+        head = f"{e.id} [{e.criterion or '-'}] expected: {e.expect[:80]} | {e.request[:160]} -> "
+        if first[e.output] != e.id:
+            lines.append(head + f"same output as {first[e.output]}")
+        else:
+            cut = len(e.output) > per_output
+            lines.append(head + e.output[:per_output] + (" …(cut)" if cut else ""))
     return ("Your steps are used up and you have no tools now. Using ONLY the evidence you recorded, listed below, "
             "call finish with a verdict for every api and logic criterion, citing evidence ids. Mark a criterion "
             "not_testable (with the reason) if the evidence does not show it.\n\nRecorded evidence:\n"
@@ -167,13 +183,17 @@ def _unanswered_surprises(output: QAOutput, evidence: Sequence[QAEvidence]) -> l
     return errors
 
 
-def qa_row(report: QAReport, required: Sequence[str], waived: Iterable[str] = ()) -> GateCheck:
+def qa_row(report: QAReport, required: Sequence[str], waived: Iterable[str] = (),
+           statements: Mapping[str, str] | None = None) -> GateCheck:
     """The final-gate ``qa`` row: passes only when every required criterion passed
     and no criterion failed (a not_testable ui criterion does not fail it).
-    ``waived`` criteria were ruled "not a bug" (§11.9) and never fail it."""
+    ``waived`` criteria were ruled "not a bug" (§11.9) and never fail it; nor do
+    criteria QA left to the gates as about the change (QAReport.left_to_gates, §23.43)."""
     waived = set(waived)
     if report.status != "done":
         return GateCheck(name="qa", passed=False, output_tail=f"QA did not finish: {report.note or report.status}")
+    to_gates = report.left_to_gates(required, statements or {})
+    waived |= to_gates
     by_id = {e.id: e for e in report.evidence}
     verdicts = {r.id: r for r in report.results}
     lines: list[str] = []
@@ -185,8 +205,13 @@ def qa_row(report: QAReport, required: Sequence[str], waived: Iterable[str] = ()
             continue
         lines.append(_issue_line(r, by_id))
     passing = sum(r.verdict == "pass" for r in report.results)
+    if to_gates:
+        lines_out = lines + [f"left to test gates and review (about the change, not behaviour): "
+                             f"{', '.join(sorted(to_gates))}"]
+    else:
+        lines_out = lines
     return GateCheck(name="qa", passed=not lines, passing=passing, total=len(report.results),
-                     output_tail="\n".join(lines) or None)
+                     output_tail="\n".join(lines_out) or None)
 
 
 def _issue_line(r: QAVerdict, by_id: Mapping[str, QAEvidence]) -> str:
@@ -254,7 +279,7 @@ def run_qa(client: LLMClient, store: RunStore, config: FactoryConfig, *, workdir
     path = qa_report_path(store, cycle)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, report)
-    row = qa_row(report, required, waived)
+    row = qa_row(report, required, waived, {c.id: c.statement for c in criteria})
     if events is not None:
         events.emit("gate_result", station="qa", role="qa",
                     detail={"qa": True, "passed": row.passed, "passing": row.passing, "total": row.total})

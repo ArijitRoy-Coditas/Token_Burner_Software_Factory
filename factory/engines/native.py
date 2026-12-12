@@ -23,6 +23,16 @@ Repeats (§8.2): a tool call identical (normalised) to the previous one, or a
 non-writing call whose result equals the previous result, is answered with REPEAT_MESSAGE instead
 of its result (an identical call is not run again). The MAX_REPEATS-th repeat
 in a job ends it.
+
+Bounds (§23.40, live run 20261212-021553): a reply's tool calls beyond
+``job.max_calls_per_step`` are answered NOT_RUN (finish is always handled). A
+read-only call (read_file, list_files, search) identical to one already answered
+in this job gets ALREADY_HAVE while its result is still in context; once that
+result was trimmed it may run once more, then READ_TOO_OFTEN. A write clears this
+memory (files may have changed). read_file of a new path past
+``job.max_files_read`` distinct files gets FILE_CAP. None of these count as
+repeats or denials. With STEPS_WARNING steps or fewer left the model is told how
+many remain, and the last step offers only the finish tool.
 """
 
 import posixpath
@@ -75,6 +85,18 @@ UNPARSED_REPLY = ("The provider could not read your last reply as a tool call.\n
                   "Reply with exactly one tool call: a tool name from this list and JSON arguments: {names}.\n"
                   "To return your result, call finish with it as the arguments.")
 MAX_REJECTED_IN_A_ROW = 3  # the 3rd rejected tool call in a row ends the job
+READ_TOOLS = frozenset({"read_file", "list_files", "search"})
+MAX_READS_OF_SAME_CALL = 2  # a trimmed result may be fetched once more
+STEPS_WARNING = 2  # warn the model when this many steps or fewer are left
+NOT_RUN = ("Not run: at most {limit} tool calls run per step and this was call {n}. "
+           "Make fewer calls at a time; ask again next step if you still need it.")
+ALREADY_HAVE = "Not run: you already have this result (above). Use it or call finish."
+READ_TOO_OFTEN = ("Not run: you fetched this {times} times already. "
+                  "Work from what you learned, or call finish.")
+FILE_CAP = ("Not run: you have read {limit} files, the most this job may read. "
+            "Use what you have learned and call finish.")
+STEPS_LEFT = ("Step budget: {left} step(s) left. Call finish now with what you have; "
+              "on the last step only the finish tool is offered.")
 _UNKNOWN_TOOL_RE = re.compile(r"attempted to call tool '([^']+)' which was not in request\.tools")
 _UNPARSED_RE = re.compile(r"could not be parsed|output_parse_failed", re.I)
 _SCHEMA_TOOL_RE = re.compile(r"parameters for tool (\S+) did not match schema")
@@ -90,6 +112,8 @@ class _State:
     rejected_in_a_row: int = 0
     last_call: str | None = None  # normalised signature of the previous tool call
     last_result: str | None = None
+    seen_reads: dict[str, tuple[int, int]] = field(default_factory=dict)  # signature -> (message index, times run)
+    files_read: set[str] = field(default_factory=set)
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd: float = 0.0
@@ -150,8 +174,10 @@ class NativeEngine:
         context_tokens = self._context_tokens(job.model)
         steps = 0
         while steps < job.max_steps:
+            left = job.max_steps - steps
+            step_schemas = schemas[-1:] if left == 1 and schemas else schemas  # finish is last
             try:
-                resp = self._chat(job, state.messages, schemas)
+                resp = self._chat(job, state.messages, step_schemas)
             except ContextTooLargeForProvider:
                 if trim_tool_results(state.messages, TRIM_KEEP_LAST) == 0:
                     return self._result(job, "error", None, steps, state, start,
@@ -198,6 +224,11 @@ class NativeEngine:
                 nudge: Message = {"role": "user", "content": NUDGE}
                 state.messages.append(nudge)
                 transcript.write(nudge)
+            left = job.max_steps - steps
+            if 0 < left <= STEPS_WARNING:
+                note: Message = {"role": "user", "content": STEPS_LEFT.format(left=left)}
+                state.messages.append(note)
+                transcript.write(note)
             self._maybe_trim(state.messages, schemas, context_tokens)
         return self._result(job, "budget_exceeded", None, steps, state, start,
                             f"reached max_steps ({job.max_steps}) without finishing")
@@ -216,12 +247,20 @@ class NativeEngine:
     ) -> AgentResult | None:
         finished = False
         output: BaseModel | None = None
+        ran = 0
         for call in calls:
             signature = _signature(call)
             if call.name != FINISH_NAME and signature is not None and signature == state.last_call:
                 state.repeats += 1  # identical to the previous call: not run again
                 self._append_tool_result(state.messages, call, REPEAT_MESSAGE, transcript)
                 continue
+            if call.name != FINISH_NAME:
+                ran += 1
+                bounded = self._bounded(job, state, call, signature, ran)
+                if bounded is not None:
+                    self._append_tool_result(state.messages, call, bounded, transcript)
+                    continue
+            remembered = False
             outcome = self.registry.execute(call, ctx)
             if outcome.is_finish:
                 obj, error = _validate_finish(job.output_model, outcome.finish_args or {})
@@ -246,7 +285,11 @@ class NativeEngine:
                     else:
                         state.last_result = content
                     state.last_call = signature
+                    remembered = self._remember(state, call, signature)
             self._append_tool_result(state.messages, call, content, transcript)
+            if remembered and signature is not None:
+                _, times = state.seen_reads[signature]
+                state.seen_reads[signature] = (len(state.messages) - 1, times)
 
         if finished:
             self._write_output(job, output)
@@ -261,6 +304,43 @@ class NativeEngine:
             return self._result(job, "error", None, steps, state, start,
                                 f"repeated the same tool call or result {state.repeats} times; stopped the job")
         return None
+
+    def _bounded(
+        self, job: AgentJob, state: _State, call: ToolCall, signature: str | None, n: int
+    ) -> str | None:
+        """The "not run" answer for a call over this job's bounds, or None to run it."""
+        if n > job.max_calls_per_step:
+            return NOT_RUN.format(limit=job.max_calls_per_step, n=n)
+        name = _tool_name(call)
+        if name in READ_TOOLS and signature is not None and signature in state.seen_reads:
+            index, times = state.seen_reads[signature]
+            if not _is_trimmed(state.messages, index):
+                return ALREADY_HAVE
+            if times >= MAX_READS_OF_SAME_CALL:
+                return READ_TOO_OFTEN.format(times=times)
+        if name == "read_file" and job.max_files_read is not None:
+            path = _call_path(call)
+            if path is not None and path not in state.files_read and len(state.files_read) >= job.max_files_read:
+                return FILE_CAP.format(limit=job.max_files_read)
+        return None
+
+    def _remember(self, state: _State, call: ToolCall, signature: str | None) -> bool:
+        """Record a call that ran (not denied): reads for the repeat bounds; a write
+        forgets earlier reads, since files may have changed. True if a read was
+        recorded (its result's message index is set once appended)."""
+        name = _tool_name(call)
+        if name in WRITE_TOOLS:
+            state.seen_reads.clear()
+            return False
+        if name not in READ_TOOLS or signature is None:
+            return False
+        _, times = state.seen_reads.get(signature, (-1, 0))
+        state.seen_reads[signature] = (-1, times + 1)
+        if name == "read_file":
+            path = _call_path(call)
+            if path is not None:
+                state.files_read.add(path)
+        return True
 
     def _append_tool_result(
         self, messages: list[Message], call: ToolCall, content: str, transcript: _Transcript
@@ -442,6 +522,31 @@ def _format_validation(exc: ValidationError) -> str:
         msg = str(error["msg"]).removeprefix("Value error, ")
         lines.append(f"- {loc}: {msg}")
     return "\n".join(lines)
+
+
+def _tool_name(call: ToolCall) -> str:
+    """Our name for the call's tool (a known foreign alias mapped back)."""
+    alias = resolve_alias(call.name, {})
+    return alias[0] if alias else call.name
+
+
+def _is_trimmed(messages: list[Message], index: int) -> bool:
+    if not 0 <= index < len(messages):
+        return True
+    content = messages[index].get("content")
+    return isinstance(content, str) and content.startswith("[trimmed")
+
+
+def _call_path(call: ToolCall) -> str | None:
+    """read_file's path, normalised as in _signature; None if absent or unparsable."""
+    try:
+        args = json.loads(call.arguments or "{}")
+    except (ValueError, TypeError):
+        return None
+    path = args.get("path") if isinstance(args, dict) else None
+    if not isinstance(path, str) or not path.strip():
+        return None
+    return posixpath.normpath(path.strip())
 
 
 def _call_labels(messages: list[Message]) -> dict[Any, str]:

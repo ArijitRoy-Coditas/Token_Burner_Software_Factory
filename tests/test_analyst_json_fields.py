@@ -194,3 +194,45 @@ def test_spec_example_filter_keeps_requirements_and_drops_labeled_generated_exam
 
     spec = "# Spec: slugify\n\n## Rules\n- Preserve base characters.\n   - how_to_verify: inaccurate example\n"
     assert spec_without_generated_verification(spec) == "# Spec: slugify\n\n## Rules\n- Preserve base characters.\n"
+
+
+def test_restore_markdown_quote_copies_the_literal_github_span():
+    """lumen482/sysguard#80 (live run 20261212-081031, §23.42): the Analyst quoted
+    the issue without its backticks and link syntax; 11 criteria were rejected."""
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import restore_markdown_quote
+
+    ticket = (
+        "Add the default to each of the six threshold help strings, sourced from the new named constants in "
+        "[cli.py](https://github.com/lumen482/sysguard/blob/main/sysguard/cli.py) (`DEFAULT_WARN_MEMORY` = 20, "
+        "`DEFAULT_CRITICAL_MEMORY` = 10).\n\n"
+        "1. Test first: assert the six default substrings in help; watch them fail on current `main`.\n"
+        "2. Implementation touches only `help=` strings — no defaults, validation or evaluator logic changes.\n"
+        "4. No JSON schema change (`schema_version` stays `1`); link the commit/PR in a comment here.\n"
+    )
+
+    def crit(quote: str) -> AcceptanceCriterion:
+        return AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": quote})
+
+    quotes = {
+        "sourced from the new named constants in cli.py (DEFAULT_WARN_MEMORY = 20,":
+            "sourced from the new named constants in [cli.py](https://github.com/lumen482/sysguard/blob/main/"
+            "sysguard/cli.py) (`DEFAULT_WARN_MEMORY` = 20,",
+        "DEFAULT_CRITICAL_MEMORY = 10": "`DEFAULT_CRITICAL_MEMORY` = 10",
+        "watch them fail on current main.": "watch them fail on current `main`.",
+        "Implementation touches only help= strings": "Implementation touches only `help=` strings",
+        "No JSON schema change (schema_version stays 1)": "No JSON schema change (`schema_version` stays `1`)",
+    }
+    repaired = restore_markdown_quote([crit(q) for q in quotes], ticket)
+    assert [c.source_quote for c in repaired] == list(quotes.values())
+    assert check_source_quotes(repaired, ticket) == []
+
+
+def test_restore_markdown_quote_never_changes_words_or_guesses():
+    from factory.models import AcceptanceCriterion
+    from factory.stations.analyst import restore_markdown_quote
+
+    ticket = "Always keep `schema_version` at `1`, and keep `schema_version` at `1` later."
+    ambiguous = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "keep schema_version at 1"})
+    altered = AcceptanceCriterion.model_validate({**CRITERIA[0], "source_quote": "Keep schema_version at 2."})
+    assert restore_markdown_quote([ambiguous, altered], ticket) == [ambiguous, altered]

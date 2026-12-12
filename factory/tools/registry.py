@@ -45,7 +45,7 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "reviewer": ("list_files", "read_file", "search", "diff"),
     "fixer": ("list_files", "read_file", "search"),
     # §23.30: black-box only. No file tools: the QA agent never reads the source.
-    "qa": ("start_app", "restart_app", "http_request", "call_function"),
+    "qa": ("start_app", "restart_app", "http_request", "call_function", "run_command"),
     "ba": (),  # §11.9: rules on disputed bugs from the ticket, finish only
     "qa_review": (),  # §11.9: QA's answer to "not a bug", finish only
 }
@@ -362,7 +362,7 @@ FINISH_ONLY_DENIAL = (
 QA_DENIAL = (
     ". You test as a user and never read code. Start the app with start_app (the ticket's start command, "
     "with {port} and {data_dir}), then use http_request; for a library, use call_function on a module from "
-    "project_files."
+    "project_files; for a command-line program, use run_command (python -m <module> …)."
 )
 
 

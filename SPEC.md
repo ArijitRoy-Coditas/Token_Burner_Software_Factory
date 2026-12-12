@@ -597,6 +597,8 @@ limits:
   question_timeout_minutes: 10
   tool_output_max_lines: 200
   read_file_max_lines: 400
+  agent_max_calls_per_step: 8     # §23.40
+  mapper_max_files_read: 25       # §23.40
   command_timeout_seconds: 600
 
 status:
@@ -1655,3 +1657,32 @@ The re-check worked as built: T7, stopped only by the budget, was rebuilt, revie
 - **Prompt.** About three actions per criterion. For an optional nullable field, check that it can be set and cleared with null. (The one independent check this run missed: `PATCH {"due_date": null}` answers 400.)
 - **Evidence that contradicts QA's own expectation must be judged.** `surprise(e)`: an `http_request` whose recorded `expect` names exactly one HTTP status while the app answered another. Each such action must be cited by its criterion's verdict, and a pass citing it needs a `reason`; otherwise a station repair. The second live re-check ended `done` (QA 19/19, about 67 K tokens), but QA had sent `{"due_date": null}`, expected 201, got 400, cited it nowhere and passed. The independent check still finds that bug (27/28).
 - Tests: `tests/test_qa_agent.py::test_qa_out_of_steps_still_gives_verdicts_from_its_evidence` (FakeLLM scenario `e2e_qa_steps`), `::test_qa_may_not_drop_evidence_that_contradicts_its_own_expectation`.
+
+### 23.40 Agent bounds are code, not prompt text (live run 20261212-021553)
+
+First run on a real third-party repo (lumen482/sysguard issue #80, 52 tracked files, about 3.7 K lines). The Mapper never finished: 16 steps, 630 read_file calls (up to 75 in one reply, mostly line ranges past the end of a 310-line file, `checks.py` asked 284 times), 492 K input tokens, run failed in 3.6 min. The prompt's "Read at most 25 files" was the only limit. Now, in `engines/native.py`, for every role:
+- **Calls per step.** At most `limits.agent_max_calls_per_step` (8) non-finish calls of one reply run; the rest are answered "Not run …". A finish in the same reply is always handled.
+- **No re-reads.** A read-only call (`read_file`, `list_files`, `search`, normalised as for repeats) already answered in this job gets "Not run: you already have this result" while its result is in context. After its result was trimmed it may run once more (`MAX_READS_OF_SAME_CALL` = 2 in all), then "Not run: you fetched this …". A write (`WRITE_TOOLS`) clears this memory.
+- **Files read.** `AgentJob.max_files_read` caps distinct `read_file` paths (other ranges of an opened file are allowed). The Mapper sets it from `limits.mapper_max_files_read` (25); other roles: no cap.
+- **Last steps.** With 2 or fewer steps left a user note says how many; the last step offers only the finish tool.
+- None of these answers counts as a repeat or a denial, so they never end a job by themselves.
+- Tests: `tests/test_engine_bounds.py` (8), including a replay of the live pattern.
+
+### 23.41 A Python project with nothing to install still imports itself (live run 20261212-081031)
+
+After §23.40 the Mapper finished on lumen482/sysguard in 6 steps, but the baseline had 0 passing tests: every test module failed `import sysguard`. The repo has no dependencies, so no install ran and there was no `.venv`, and `workdir_env` set `PYTHONPATH` only with a `.venv`. The issue's own command, `python3 -m pytest`, works because `-m` puts the current folder on the path. Now `PYTHONPATH` is the workdir (and `src/` first, if present) when there is a `.venv` **or** a `pyproject.toml`, `setup.py` or `setup.cfg`. `VIRTUAL_ENV` is still set only with a `.venv`. Tests: `tests/test_env.py::test_python_project_without_venv_can_import_itself`, `::test_python_project_tests_import_the_package`.
+
+### 23.42 Quotes of a GitHub issue may drop its markdown (live run 20261212-081031)
+
+The same run's Analyst wrote a sound spec for sysguard#80, but 10–11 of its criteria were rejected three times: it quoted `DEFAULT_CRITICAL_MEMORY = 10` where the issue says `` `DEFAULT_CRITICAL_MEMORY` = 10 ``, `cli.py` where it says `[cli.py](https://…)`, `current main.` for ``current `main`.``. `restore_markdown_quote` (stations/analyst.py, after the case repair) removes inline-code ticks, `**`/`__` and link targets from both ticket and quote; when the quote then matches exactly one place, the literal ticket span is copied in (widened to whole inline code). Words, punctuation and case must already agree; single `*`/`_` are kept (identifiers); the strict substring check (§6.3) is unchanged and still runs. Replayed on the live outputs: attempts 2 and 3 now pass; attempt 1 keeps one rejection (a quote the model cut with "..."). Tests: `tests/test_analyst_json_fields.py::test_restore_markdown_quote_*` (2).
+
+### 23.43 QA can test a command-line tool; change criteria go to the gates (live run 20261212-081736)
+
+With §23.40–42, run 20261212-081736 on lumen482/sysguard#80 built a correct change (6 `help=` strings + a parametrized test, 290/290 tests), but the run failed: QA could only start an HTTP app, send requests or call a function and see its repr. It called `build_parser()` four times, saw `ArgumentParser(...)`, never the `--help` text, and every pass ended 0/4; three bug cycles changed nothing (about 370 K tokens).
+- **`run_command` (tools/qa.py).** Runs the project's own program once: `python -m <module>` (a tracked `.py`, package `__init__.py` or `__main__.py`), `python <tracked file>.py` or `node <tracked .js/.mjs/.cjs>`, then arguments. Refused: `-c` or any flag before the target, another module or file, an untracked file, an absolute, `~` or `..` path, any other launcher, and anything the §10.2 danger check refuses. `shlex.split`, no shell, the scrubbed env, its own session, `CALL_TIMEOUT_S`, optional stdin (≤ 2,000 chars). Evidence (`action: run_command`): `exit <code>`, stdout and stderr, each ≤ 4,000 chars. A criterion and an expectation come first, as for every checking action.
+- **Criteria about the change, not behaviour** (files touched, test-first, coverage, suite green). The QA prompt tells QA to mark them not_testable with the reason "about the change, not behaviour". `QAReport.left_to_gates(required)` lists the required criteria with that reason, but only when QA passed at least as many required criteria in the same pass, and the pass is `done`. Those neither fail the QA row (its output says they are left to test gates and review) nor open bugs (`bugs.sync_from_qa`). Any other not_testable reason still fails a required criterion.
+- Not done: the Reviewer is not yet told which criteria were left to it.
+- Tests: `tests/test_qa_cli.py` (19).
+- Live run 20261212-084024 used `run_command` (13 × `python -m sysguard --help`) and QA's first finish quoted the right help lines, but cited E1 (made for AC-1) for AC-2..AC-7 and was sent back; the repair then retried `python -m pytest` for "existing test stays green" until the repeat limit, and the verdict turn cut each 2,477-char help page to 240 chars, so every criterion became not_testable. Now: the verdict turn shows an output once ("same output as E1") and gives distinct outputs a 16,000-char budget (240–3,000 each); `run_command` refuses test runners (`pytest`, `unittest`, `coverage`, …, or a `test*`/`tests/` file) with what to do instead (not_testable, "about the change, not behaviour"); the prompt says each criterion needs its own action even when one command answers several. Tests: `tests/test_qa_cli.py` (+5).
+- Live run 20261212-084950: QA passed AC-2 from `--help` evidence and marked AC-1 (test-first), AC-3 (only `help=` strings changed) and AC-5 (existing test stays green) "about the change"; the rule "at least as many passes as criteria left" failed the run 1 vs 3. The rule is now about the criterion, not a count: `left_to_gates(required, statements)` leaves a not_testable required criterion to the gates when its reason says "about the change", its own statement is about tests or the change (`CHANGE_WORDS`: test, test suite, coverage, implementation, modif…, diff, commit, refactor…, lint…, changes only, touches only), and QA passed at least one required criterion in that finished pass. A behaviour criterion can never be left this way. `qa_row` takes the statements (no statements: nothing is left).
+

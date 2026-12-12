@@ -152,6 +152,8 @@ class LimitsConfig(_Section):
     question_timeout_minutes: Positive = 10
     tool_output_max_lines: Positive = 200
     read_file_max_lines: Positive = 400
+    agent_max_calls_per_step: Positive = 8
+    mapper_max_files_read: Positive = 25
     command_timeout_seconds: Positive = 600
 
 

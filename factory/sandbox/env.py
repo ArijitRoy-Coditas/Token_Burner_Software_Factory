@@ -46,11 +46,17 @@ def cache_env(caches: Path) -> dict[str, str]:
     return env
 
 
+PYTHON_PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
+
+
 def workdir_env(workdir: Path, path: str | None) -> dict[str, str]:
     """Put ``workdir``'s installed ``.venv/bin`` and ``node_modules/.bin`` first on
-    ``PATH``. With a ``.venv``, also set ``VIRTUAL_ENV`` and put the workdir (and its
-    ``src/``) on ``PYTHONPATH``: the venv may hold an editable install of the
-    project pointing at the factory clone, and the worktree's code must win."""
+    ``PATH``. With a ``.venv``, also set ``VIRTUAL_ENV``. With a ``.venv`` or a Python
+    project file (PYTHON_PROJECT_FILES), put the workdir (and its ``src/``) on
+    ``PYTHONPATH``: the venv may hold an editable install of the project pointing
+    at the factory clone, and the worktree's code must win; a project with nothing
+    to install has no venv, and its tests must still import it, as
+    ``python -m pytest`` would (§23.41)."""
     workdir = Path(workdir)
     venv, node_bin = workdir / ".venv", workdir / "node_modules" / ".bin"
     prefix = [str(d) for d in (venv / "bin", node_bin) if d.is_dir()]
@@ -59,6 +65,7 @@ def workdir_env(workdir: Path, path: str | None) -> dict[str, str]:
         env["PATH"] = os.pathsep.join(prefix + ([path] if path else []))
     if venv.is_dir():
         env["VIRTUAL_ENV"] = str(venv)
+    if venv.is_dir() or any((workdir / name).is_file() for name in PYTHON_PROJECT_FILES):
         roots = [workdir / "src", workdir] if (workdir / "src").is_dir() else [workdir]
         env["PYTHONPATH"] = os.pathsep.join(str(r) for r in roots)
     return env

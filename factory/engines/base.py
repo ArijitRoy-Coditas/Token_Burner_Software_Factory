@@ -24,6 +24,8 @@ class AgentJob:
     output_model: type[BaseModel] | None  # pydantic model the final answer must match
     output_path: Path | None
     transcript_path: Path | None = None  # where the engine writes the step-by-step transcript
+    max_calls_per_step: int = 8  # tool calls run from one reply; the rest are answered "not run" (§23.40)
+    max_files_read: int | None = None  # distinct files read_file may open in this job; None = no cap
 
     @property
     def read_only(self) -> bool:

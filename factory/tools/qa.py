@@ -11,7 +11,12 @@ The QA agent never reads source code. It may only:
   a scratch directory under ``.factory/`` that survives a restart);
 - ``http_request``: one request to that app on 127.0.0.1 (a path, never a URL);
 - ``call_function``: call a function of a module that is a file in the worktree,
-  with JSON arguments, in a subprocess with a timeout.
+  with JSON arguments, in a subprocess with a timeout;
+- ``run_command``: run the project's own command-line program once (``python -m
+  <project module> …``, ``python <project file>.py …`` or ``node <project file>``),
+  with optional stdin, and see its exit code, stdout and stderr (§23.43). No
+  ``-c``, no other module or file, no absolute or ``..`` path; ``shlex.split``,
+  never a shell; the scrubbed env, its own process group and a timeout.
 
 Every action except a (re)start names the acceptance criterion it checks and what
 it expects **before** it runs, and code records the action and its real output as
@@ -42,6 +47,14 @@ METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
 BODY_MAX_CHARS = 1500
 LOG_TAIL_CHARS = 1500
 CALL_TIMEOUT_S = 15.0
+CLI_OUTPUT_CHARS = 4000  # a --help page is often longer than an HTTP body
+STDIN_MAX_CHARS = 2000
+CLI_LAUNCHERS = frozenset({"python", "python3", "node"})
+_NODE_SUFFIXES = (".js", ".mjs", ".cjs")
+TEST_RUNNERS = frozenset({"pytest", "unittest", "coverage", "nose", "nose2", "tox", "doctest"})
+RUN_TESTS_REFUSED = ("running tests is not your job: the factory's test gates already ran the suite. For a criterion "
+                     "about tests, coverage or which code changed, give verdict not_testable with the reason "
+                     "'about the change, not behaviour', and check the criteria about behaviour by using the program.")
 _DOTTED = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 _AC = re.compile(r"^AC-\d+$")
 _MARK = "<<QA-RESULT>>"
@@ -151,12 +164,25 @@ class QASession:
             if argv[0] not in ALLOWED_LAUNCHERS:
                 raise QAToolError(f"start command must begin with one of {sorted(ALLOWED_LAUNCHERS)}, "
                                   f"not {argv[0]!r}")
-            for token in argv[1:]:
-                bare = token.split("=", 1)[-1]
-                if bare.startswith(("/", "~")) or ".." in Path(bare).parts:
-                    raise QAToolError(f"start command may not use the path {token!r}: use a repo-relative path "
-                                      "or {data_dir}")
+            _check_paths(argv[1:], "start command")
         return argv
+
+    def module_files(self, module: str) -> list[str]:
+        """The project files that ``module`` names (``pkg.mod`` → ``pkg/mod.py`` or
+        ``pkg/mod/__init__.py``); empty if it is not a tracked file of this project."""
+        rel = Path(*module.split("."))
+        candidates = [rel.with_suffix(".py").as_posix(), (rel / "__init__.py").as_posix(),
+                      (rel / "__main__.py").as_posix()]
+        exists = [c for c in candidates if (self.workdir / c).is_file()]
+        if self.project_files is not None:
+            exists = [c for c in exists if c in self.project_files]
+        return exists
+
+    def project_file(self, path: str) -> bool:
+        clean = Path(path).as_posix()
+        if not (self.workdir / clean).is_file():
+            return False
+        return self.project_files is None or clean in self.project_files
 
     def _wait_ready(self, shown: str, log: Path) -> str:
         deadline = time.monotonic() + self.start_timeout_s
@@ -178,6 +204,13 @@ class QASession:
                           f"Command: {shown}. The factory chose port {self._port}; the command must listen on "
                           "it, so write {port} where the port goes (it is also in the PORT environment "
                           f"variable).\nlog:\n{tail}")
+
+
+def _check_paths(tokens: list[str], what: str) -> None:
+    for token in tokens:
+        bare = token.split("=", 1)[-1]
+        if bare.startswith(("/", "~")) or ".." in Path(bare).parts:
+            raise QAToolError(f"{what} may not use the path {token!r}: use a repo-relative path or {{data_dir}}")
 
 
 _PORT_FLAGS = ("--port", "-p")
@@ -311,10 +344,7 @@ def call_function(ctx: Any, args: dict[str, Any]) -> str:
         raise QAToolError("module must be a dotted module name such as calc or pkg.util")
     if not isinstance(function, str) or not _DOTTED.match(function) or "." in function or function.startswith("_"):
         raise QAToolError("function must be a public function name such as clamp")
-    rel = Path(*module.split("."))
-    candidates = [rel.with_suffix(".py").as_posix(), (rel / "__init__.py").as_posix()]
-    exists = [c for c in candidates if (session.workdir / c).is_file()]
-    if not exists or (session.project_files is not None and not set(exists) & session.project_files):
+    if not [f for f in session.module_files(module) if not f.endswith("__main__.py")]:
         raise QAToolError(f"module {module!r} is not a file of this project; call the project's own code only")
     call_args = args.get("args") if isinstance(args.get("args"), list) else []
     call_kwargs = args.get("kwargs") if isinstance(args.get("kwargs"), dict) else {}
@@ -341,11 +371,81 @@ def call_function(ctx: Any, args: dict[str, Any]) -> str:
     return f"{ev.id}: {request} -> {output}"
 
 
+def _cli_argv(session: QASession, command: str) -> list[str]:
+    """The argv of a project CLI invocation, or QAToolError saying what is allowed."""
+    allowed = ("run the project's own program: python -m <project module> [args], python <project file>.py "
+               "[args] or node <project file> [args]")
+    if reason := dangerous_reason(command):
+        raise QAToolError(f"command refused: {reason}")
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise QAToolError(f"cannot parse command: {exc}") from exc
+    if len(argv) < 2 or argv[0] not in CLI_LAUNCHERS:
+        raise QAToolError(allowed)
+    if argv[0] == "node":
+        target, rest = argv[1], argv[2:]
+        if not target.endswith(_NODE_SUFFIXES) or not session.project_file(target):
+            raise QAToolError(f"{target!r} is not a script of this project; " + allowed)
+    elif argv[1] == "-m":
+        if len(argv) < 3 or not _DOTTED.match(argv[2]) or not session.module_files(argv[2]):
+            shown = argv[2] if len(argv) > 2 else ""
+            if shown.split(".")[0] in TEST_RUNNERS:
+                raise QAToolError(RUN_TESTS_REFUSED)
+            raise QAToolError(f"module {shown!r} is not part of this project; " + allowed)
+        target, rest = argv[2], argv[3:]
+    else:
+        target, rest = argv[1], argv[2:]
+        if Path(target).name.startswith("test") or "tests" in Path(target).parts:
+            raise QAToolError(RUN_TESTS_REFUSED)
+        if target.startswith("-") or not target.endswith(".py") or not session.project_file(target):
+            raise QAToolError(f"{target!r} is not a Python file of this project; " + allowed)
+    _check_paths([target, *rest], "command")
+    return argv
+
+
+def run_command(ctx: Any, args: dict[str, Any]) -> str:
+    session = _session(ctx)
+    criterion, expect = _intent(args)
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise QAToolError("pass command, e.g. python -m tool --help")
+    argv = [a.replace("{data_dir}", str(session.data_dir)) for a in _cli_argv(session, command.strip())]
+    stdin = args.get("stdin")
+    stdin = str(stdin)[:STDIN_MAX_CHARS] if stdin is not None else None
+    launcher = shutil.which(argv[0], path=session.env.get("PATH"))
+    if launcher is None and argv[0] == "python":
+        launcher = shutil.which("python3", path=session.env.get("PATH"))
+    if launcher is None:
+        raise QAToolError(f"{argv[0]} is not on the app's PATH")
+    request = " ".join(shlex.quote(a) for a in [argv[0], *argv[1:]]) + (" (stdin given)" if stdin else "")
+    try:
+        proc = subprocess.run([launcher, *argv[1:]], cwd=session.workdir, env=dict(session.env), input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=CALL_TIMEOUT_S, start_new_session=True)
+        output = (f"exit {proc.returncode}\nstdout:\n{_clip(proc.stdout)}\nstderr:\n{_clip(proc.stderr)}")
+    except subprocess.TimeoutExpired:
+        output = f"timed out after {CALL_TIMEOUT_S:.0f}s"
+    except OSError as exc:
+        output = f"failed: cannot run {argv[0]}: {exc}"
+    ev = session.record("run_command", request, output, criterion, expect)
+    return f"{ev.id}: {request} -> {output}"
+
+
+def _clip(text: str) -> str:
+    if not text:
+        return "(empty)"
+    if len(text) <= CLI_OUTPUT_CHARS:
+        return text.rstrip()
+    return text[:CLI_OUTPUT_CHARS].rstrip() + f"\n… ({len(text) - CLI_OUTPUT_CHARS} more characters)"
+
+
 HANDLERS = {
     "start_app": start_app,
     "restart_app": restart_app,
     "http_request": http_request,
     "call_function": call_function,
+    "run_command": run_command,
 }
 
 _STR = {"type": "string"}
@@ -380,6 +480,16 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "properties": {**_INTENT, "module": _STR, "function": _STR,
                            "args": {"type": "array", "items": {}}, "kwargs": {"type": "object"}},
             "required": ["criterion", "expect", "module", "function"],
+        },
+    },
+    "run_command": {
+        "description": ("Run the project's own command-line program once and see its exit code, stdout and stderr: "
+                        "python -m <project module> [args], python <project file>.py [args] or node <project file> "
+                        "[args]. Optional stdin text."),
+        "parameters": {
+            "type": "object",
+            "properties": {**_INTENT, "command": _STR, "stdin": _STR},
+            "required": ["criterion", "expect", "command"],
         },
     },
 }

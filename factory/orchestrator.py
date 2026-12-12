@@ -730,8 +730,10 @@ class Orchestrator:
         report = read_model_or_none(latest, QAReport) if latest else None
         if report is None:
             return result
-        required = [c.id for c in self._acceptance().criteria if c.type in qa_station.REQUIRED_TYPES]
-        row = qa_station.qa_row(report, required, bugbook.waived(bugbook.load(self.store)))
+        criteria = self._acceptance().criteria
+        required = [c.id for c in criteria if c.type in qa_station.REQUIRED_TYPES]
+        row = qa_station.qa_row(report, required, bugbook.waived(bugbook.load(self.store)),
+                                {c.id: c.statement for c in criteria})
         checks = [row if c.name == "qa" else c for c in result.checks]
         return _recompute(result.model_copy(update={"checks": checks}))
 

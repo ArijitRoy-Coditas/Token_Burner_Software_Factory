@@ -738,7 +738,7 @@ class QAEvidence(Contract):
     ``expect`` is what the agent said it expected, written before the action ran."""
 
     id: Annotated[str, Field(pattern=r"^E\d+$")]
-    action: Literal["start_app", "restart_app", "http_request", "call_function"]
+    action: Literal["start_app", "restart_app", "http_request", "call_function", "run_command"]
     criterion: AcId | None = None
     expect: str = ""
     request: str
@@ -769,6 +769,28 @@ class QAReport(Contract):
     evidence: list[QAEvidence] = []
     status: Literal["done", "invalid", "skipped"] = "done"
     note: str = ""
+
+    def left_to_gates(self, required: Iterable[str], statements: Mapping[str, str]) -> set[str]:
+        """Required criteria QA marked not_testable as "about the change, not behaviour"
+        whose own statement is about tests or the code change (CHANGE_WORDS: test-first,
+        coverage, which code was modified, the suite stays green): the test gates and
+        review check those (§23.43). Only in a finished pass where QA passed at least
+        one required criterion with evidence, so QA must have used the software, and
+        it can never call a behaviour criterion untestable to get past it."""
+        required = set(required)
+        if self.status != "done":
+            return set()
+        if not any(r.verdict == "pass" and r.id in required for r in self.results):
+            return set()
+        return {r.id for r in self.results if r.id in required and r.verdict == "not_testable"
+                and CHANGE_NOT_BEHAVIOUR in " ".join(r.reason.lower().split())
+                and CHANGE_WORDS.search(statements.get(r.id, ""))}
+
+
+CHANGE_NOT_BEHAVIOUR = "about the change"
+CHANGE_WORDS = re.compile(
+    r"\b(?:tests?|test suite|coverage|implementation|modif\w*|diffs?|commits?|refactor\w*|lint\w*|"
+    r"changes only|touch(?:es)? only)\b", re.IGNORECASE)
 
 
 class FinalGateResult(GateResult):

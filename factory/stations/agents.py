@@ -81,6 +81,7 @@ def run_role(
     finish_only: bool = False,
     qa_session: object | None = None,
     kickoff: str | None = None,
+    max_files_read: int | None = None,
 ) -> AgentOutcome:
     """Render, run and (station-level) repair one agent job."""
     limits = config.limits
@@ -97,6 +98,7 @@ def run_role(
             tools=["finish"] if finish_only or (repairs and finish_only_repair) else _tools(role, commands, task_check),
             max_steps=max_steps, output_model=output_model, output_path=None,
             transcript_path=store.transcript(role, transcript_ident, n),
+            max_calls_per_step=limits.agent_max_calls_per_step, max_files_read=max_files_read,
         )
 
         def factory(j: AgentJob, _ctx=(commands, task_check, env, diff_base, dependency_handler, events,

@@ -91,3 +91,31 @@ def test_workdir_without_installs_changes_nothing(tmp_path: Path) -> None:
     (tmp_path / "wt").mkdir()
     env = scrubbed_env(tmp_path / "home", source=SOURCE, workdir=tmp_path / "wt")
     assert env["PATH"] == "/usr/bin:/bin" and "VIRTUAL_ENV" not in env and "PYTHONPATH" not in env
+
+
+def test_python_project_without_venv_can_import_itself(tmp_path: Path) -> None:
+    """lumen482/sysguard: no dependencies, so no install and no .venv; its tests
+    import the package from the repo root (live run 20261212-081031, §23.41)."""
+    work = tmp_path / "wt"
+    work.mkdir()
+    (work / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    env = scrubbed_env(tmp_path / "home", source=SOURCE, workdir=work)
+    assert env["PYTHONPATH"] == str(work)
+    assert env["PATH"] == "/usr/bin:/bin" and "VIRTUAL_ENV" not in env
+
+
+def test_python_project_tests_import_the_package(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    work = tmp_path / "wt"
+    (work / "pkg").mkdir(parents=True)
+    (work / "tests").mkdir()
+    (work / "setup.cfg").write_text("[metadata]\nname = pkg\n")
+    (work / "pkg" / "__init__.py").write_text("VALUE = 1\n")
+    (work / "tests" / "test_pkg.py").write_text("from pkg import VALUE\n\ndef test_value():\n    assert VALUE == 1\n")
+    env = scrubbed_env(tmp_path / "home", source=SOURCE, workdir=work)
+    proc = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                           "--rootdir", str(work), str(work / "tests")],
+                          cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

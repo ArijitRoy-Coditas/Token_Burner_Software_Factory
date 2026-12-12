@@ -87,6 +87,70 @@ def restore_unambiguous_ticket_case(criteria: list[AcceptanceCriterion], ticket:
     return out
 
 
+_MD_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
+_MD_MARKS = re.compile(r"`+|\*\*|__")
+
+
+def _strip_markdown(text: str) -> tuple[str, list[int]]:
+    """``text`` without inline code ticks, bold marks and link targets
+    (``[cli.py](https://…)`` → ``cli.py``), and for each kept character its
+    index in ``text``. Single ``*``/``_`` stay: identifiers use them."""
+    keep: list[int] = []
+    i = 0
+    while i < len(text):
+        link = _MD_LINK.match(text, i)
+        if link:
+            keep.extend(range(link.start(1), link.end(1)))
+            i = link.end()
+            continue
+        mark = _MD_MARKS.match(text, i)
+        if mark:
+            i = mark.end()
+            continue
+        keep.append(i)
+        i += 1
+    return "".join(text[k] for k in keep), keep
+
+
+def restore_markdown_quote(criteria: list[AcceptanceCriterion], ticket: str) -> list[AcceptanceCriterion]:
+    """Copy the literal ticket span for a quote that differs from it only by
+    markdown formatting (a GitHub issue's backticks and links, §23.42).
+
+    The quote must match exactly one place in the ticket with formatting removed
+    on both sides. Words, punctuation and case must already agree; the strict
+    substring validator still runs on the restored span.
+    """
+    source = normalise_whitespace(ticket)
+    if len(source) > 32000:
+        return criteria
+    plain, where = _strip_markdown(source)
+    out = []
+    for criterion in criteria:
+        quote = normalise_whitespace(criterion.source_quote or "")
+        if 2 <= len(quote.split()) and len(quote) <= 1000 and quote not in source:
+            bare = normalise_whitespace(_strip_markdown(quote)[0])
+            first = plain.find(bare) if bare else -1
+            if first >= 0 and plain.find(bare, first + 1) < 0:
+                literal = source[where[first]:where[first + len(bare) - 1] + 1]
+                literal = _close_marks(source, where[first], literal)
+                criterion = criterion.model_copy(update={"source_quote": literal})
+        out.append(criterion)
+    return out
+
+
+def _close_marks(source: str, start: int, literal: str) -> str:
+    """Widen a span that starts or ends inside inline code to its ticks, so the
+    quote reads as it does in the ticket (`` `main` `` rather than `` main` ``)."""
+    end = start + len(literal)
+    if source.count("`", 0, start) % 2 == 1:  # starts inside code: take the opening tick
+        start = source.rfind("`", 0, start)
+    if source.count("`", start, end) % 2 == 1:  # ends inside code: take the closing tick
+        close = source.find("`", end)
+        if close >= 0:
+            end = close + 1
+    return source[start:end]
+
+
 def quote_repair_feedback(criteria: list[AcceptanceCriterion], ticket: str) -> list[str]:
     """Retain strict validation and supply a bounded, literal repair hint.
 
@@ -147,6 +211,7 @@ def run_analyst(
     def validate(output: AnalystOutput) -> list[str]:  # type: ignore[override]
         output.acceptance = resolve_indexed_quotes(list(output.acceptance), index, problem)
         output.acceptance = restore_unambiguous_ticket_case(list(output.acceptance), problem)
+        output.acceptance = restore_markdown_quote(list(output.acceptance), problem)
         errors = quote_repair_feedback(list(output.acceptance), problem)
         if errors and index:
             errors.append("Choose the relevant valid source ID from the supplied index for each rejected quote.")
