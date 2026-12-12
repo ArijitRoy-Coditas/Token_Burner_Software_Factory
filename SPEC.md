@@ -1786,3 +1786,8 @@ Killing a run (or a command timeout) during `npm install` left `node_modules/@je
 - `install.run_install` replaces `execute` for every install command (`install_dependencies`, the builder's `run install`, `request_dependency`). For a JS installer (npm/pnpm/yarn/bun, folder from `--prefix/--dir/--cwd`): when an installed package's `package.json` is empty or not JSON, `node_modules` is cleared before the install; when the install fails (not a timeout) with a corruption sign (`Invalid Version`, `ENOTEMPTY`, `EJSONPARSE`, `Cannot find module` …), it is cleared and the command runs once more.
 - A symlinked `node_modules` (linked from the clone) is only unlinked, never deleted through the link.
 - Tests: tests/test_install_heal.py.
+
+### 23.54 The same model on several keys takes calls in turn (live run 20261212-123251, 12 Dec)
+NVIDIA returned 429 on the first key at 8 calls a minute (configured 30) while the third key had no calls: every call started on the first key, and two short retries per 429 cost about 12% of the run's time.
+- `LLMClient._spread`: when the chain starts with a model that also appears in the chain on another provider (same `id`, `context` and `max_tokens`), those models are rotated per call (round-robin); the rest of the chain keeps its order. `fallback_chain` itself is unchanged (preflight reads it). The 429 cool-down (`_cooled`) still applies on top.
+- Tests: tests/test_key_spread.py.

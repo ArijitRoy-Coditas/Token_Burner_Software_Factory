@@ -500,7 +500,7 @@ class LLMClient:
                 f"tool mode {mode!r} is not built; only 'native' is (SPEC §8.2: json mode only if a model needs it)"
             )
         call = _Call(role=role, run_id=run_id, task=task, station=station)
-        chain = self._cooled(self.fallback_chain(model))
+        chain = self._cooled(self._spread(self.fallback_chain(model)))
         reasons: list[str] = []
         all_outages = True
         for i, name in enumerate(chain):
@@ -532,6 +532,22 @@ class LLMClient:
         failed = ModelCallFailed(chain[-1], "every model failed: " + "; ".join(reasons))
         self._emit("error", call, chain[-1], {"reason": "model_call_failed", "error": str(failed)})
         raise failed
+
+    def _spread(self, chain: list[str]) -> list[str]:
+        """The same model on several keys (same id, context and max_tokens, other
+        provider) takes calls in turn, so no single key hits its rate limit while the
+        others sit idle (§23.54). The rest of the chain keeps its order."""
+        models = self.config.models
+        first = models[chain[0]]
+        siblings = [m for m in chain if models[m].id == first.id and models[m].context == first.context
+                    and models[m].max_tokens == first.max_tokens]
+        if len({models[m].provider for m in siblings}) < 2:
+            return chain
+        with self._writers_lock:
+            turn = getattr(self, "_turn", 0)
+            self._turn = turn + 1
+        n = turn % len(siblings)
+        return siblings[n:] + siblings[:n] + [m for m in chain if m not in siblings]
 
     def _cooled(self, chain: list[str]) -> list[str]:
         """A model that just timed out goes to the back of the chain for a while, so a
